@@ -1,0 +1,26 @@
+[project]
+name = "maavideo2copilot"
+version = "0.1.0"
+description = "把明日方舟通关视频转换为 MAA 作业的离线工具（非 MAA 官方项目）"
+readme = "README.md"
+license = "AGPL-3.0-only"
+license-files = ["LICENSE"]
+requires-python = ">=3.11"
+dependencies = [
+    "platformdirs>=4",
+]
+
+[project.scripts]
+mv2c = "maavideo2copilot.cli:main"
+
+[dependency-groups]
+dev = [
+    "pytest>=8",
+]
+
+[build-system]
+requires = ["uv_build>=0.9,<0.12"]
+build-backend = "uv_build"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

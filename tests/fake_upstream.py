@@ -1,0 +1,189 @@
+"""本地 HTTP 假上游：模拟 GitHub 的 commits API 和 raw 文件，只放合成的小文件。"""
+
+import hashlib
+import json
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import unquote
+
+from maavideo2copilot.resources import GAMEDATA, MAA
+from maavideo2copilot.resources import upstream as up
+
+RAID_STAGE_FILE = "act56side_ex04#f#-activities-act56side-level_act56side_ex04.json"
+NORMAL_STAGE_FILE = "act56side_ex04-activities-act56side-level_act56side_ex04.json"
+
+# 工单规定的“最新”：MAA 是 dev-v2 分支，游戏数据是默认分支（GitHub 的 HEAD）。
+# 这里写死，不引用生产代码的常量，改错分支时测试才会失败。
+LATEST_REFS = {
+    "MaaAssistantArknights/MaaAssistantArknights": "dev-v2",
+    "Kengxxiao/ArknightsGameData": "HEAD",
+}
+
+
+def _varint(n: int) -> bytes:
+    out = bytearray()
+    while True:
+        byte, n = n & 0x7F, n >> 7
+        if n:
+            out.append(byte | 0x80)
+        else:
+            out.append(byte)
+            return bytes(out)
+
+
+def onnx_bytes(tag: str) -> bytes:
+    """最小的 ONNX ModelProto：ir_version 加一个填充过的 graph 字段。"""
+    graph = tag.encode().ljust(1100, b"\0")
+    return b"\x08\x07" + b"\x3a" + _varint(len(graph)) + graph
+
+
+def _json(data: object) -> bytes:
+    return json.dumps(data, ensure_ascii=False).encode()
+
+
+def _stage_entry(stage_id: str, code: str, filename: str) -> dict:
+    return {
+        "stageId": stage_id,
+        "levelId": "activities/act56side/level_act56side_ex04",
+        "code": code,
+        "name": "硬纸箱",
+        "width": 3,
+        "height": 2,
+        "filename": filename,
+    }
+
+
+def maa_files(tag: str) -> dict[str, bytes]:
+    """一个合成的 MAA 提交。tag 写进关卡地图和协议文档，用来区分版本。"""
+    stages = {f"main_{i:02d}": _stage_entry(f"main_{i:02d}", f"0-{i}", f"main_{i:02d}.json") for i in range(10)}
+    stages["act56side_ex04#f#"] = _stage_entry("act56side_ex04#f#", "DS-EX-4", RAID_STAGE_FILE)
+    stages["act56side_ex04"] = _stage_entry("act56side_ex04", "DS-EX-4", NORMAL_STAGE_FILE)
+    tile = {"buildableType": 1, "heightType": 0, "tileKey": "tile_road"}
+    stage_map = {
+        "code": "DS-EX-4",
+        "name": f"硬纸箱 {tag}",
+        "stageId": "act56side_ex04#f#",
+        "levelId": "activities/act56side/level_act56side_ex04",
+        "width": 3,
+        "height": 2,
+        "tiles": [[tile] * 3 for _ in range(2)],
+        "view": [[0.0, -7.1, -11.5], [1.2, -7.6, -12.3]],
+    }
+    chars = {
+        f"char_9{i:02d}_filler": {"name": f"填充{i}", "position": "RANGED", "profession": "SNIPER", "rangeId": ["3-1"]}
+        for i in range(10)
+    }
+    chars["char_102_texas"] = {
+        "name": "德克萨斯",
+        "position": "MELEE",
+        "profession": "PIONEER",
+        "rangeId": ["1-1", "1-1", "1-1"],
+    }
+    return {
+        up.STAGE_INDEX: _json(stages),
+        up.TILE_DIR + RAID_STAGE_FILE: _json(stage_map),
+        up.TILE_DIR + NORMAL_STAGE_FILE: _json(stage_map),
+        up.BATTLE_DATA: _json({"chars": chars, "ranges": {"1-1": [[0, 0], [1, 0]], "3-1": [[0, 0]]}}),
+        up.DETECTOR_MODEL: onnx_bytes(f"det {tag}"),
+        up.OCR_DET_MODEL: onnx_bytes(f"ocr-det {tag}"),
+        up.OCR_REC_MODEL: onnx_bytes(f"ocr-rec {tag}"),
+        up.OCR_KEYS: "\n".join(chr(0x4E00 + i) for i in range(120)).encode(),
+        up.COPILOT_PROTOCOL: f"# 战斗流程协议 {tag}\n".encode(),
+    }
+
+
+def gamedata_files(tag: str) -> dict[str, bytes]:
+    """一个合成的游戏数据提交。tag 写进德克萨斯二技能的名字。"""
+    chars = {f"char_9{i:02d}_filler": {"name": f"填充{i}", "skills": []} for i in range(10)}
+    chars["char_102_texas"] = {
+        "name": "德克萨斯",
+        "skills": [{"skillId": "skcom_charge_cost[3]"}, {"skillId": "skchr_texas_2"}],
+    }
+    skills = {f"sk_filler_{i}": {"levels": [{"name": f"填充技能{i}"}]} for i in range(10)}
+    skills["skcom_charge_cost[3]"] = {"levels": [{"name": "冲锋号令·γ型"}]}
+    skills["skchr_texas_2"] = {"levels": [{"name": f"剑雨 {tag}"}]}
+    skills["skchr_amiya2_1"] = {"levels": [{"name": "影霄"}]}
+    patch = {"patchChars": {"char_1001_amiya2": {"name": "阿米娅", "skills": [{"skillId": "skchr_amiya2_1"}]}}}
+    return {
+        up.CHARACTER_TABLE: _json(chars),
+        up.CHAR_PATCH_TABLE: _json(patch),
+        up.SKILL_TABLE: _json(skills),
+    }
+
+
+class FakeUpstream:
+    def __init__(self):
+        self.commits: dict[tuple[str, str], dict[str, bytes]] = {}
+        self.refs: dict[tuple[str, str], str] = {}
+        self.requests: list[str] = []
+        # 文件路径 -> （实际发出的字节数，"content-length" 或 "chunked"）：发到一半断开连接。
+        self.cut_off: dict[str, tuple[int, str]] = {}
+        # 文件路径 -> 重定向目标。
+        self.redirects: dict[str, str] = {}
+        self._server = ThreadingHTTPServer(("127.0.0.1", 0), self._handler())
+        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
+        self._thread.start()
+        port = self._server.server_address[1]
+        self.api_url = f"http://127.0.0.1:{port}/api"
+        self.raw_url = f"http://127.0.0.1:{port}/raw"
+
+    def publish(self, upstream: up.Upstream, files: dict[str, bytes], ref: str | None = None) -> str:
+        """把 files 作为一个新提交放到 ref（默认是上游的“最新”分支）上，返回其 SHA。"""
+        digest = hashlib.sha1(upstream.repo.encode())
+        for path in sorted(files):
+            digest.update(path.encode() + b"\0" + files[path])
+        sha = digest.hexdigest()
+        self.commits[(upstream.repo, sha)] = dict(files)
+        self.refs[(upstream.repo, ref or LATEST_REFS[upstream.repo])] = sha
+        return sha
+
+    def publish_both(self, tag: str) -> tuple[str, str]:
+        return self.publish(MAA, maa_files(tag)), self.publish(GAMEDATA, gamedata_files(tag))
+
+    def stop(self) -> None:
+        """停止服务，之后的请求都会被拒绝连接。"""
+        if self._thread.is_alive():
+            self._server.shutdown()
+            self._server.server_close()
+            self._thread.join()
+
+    def _handler(self):
+        fake = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                fake.requests.append(self.path)
+                path = unquote(self.path)
+                body = None
+                file_path = None
+                if path.startswith("/api/repos/"):
+                    owner, repo, _commits, ref = path.removeprefix("/api/repos/").split("/", 3)
+                    if self.headers.get("Accept") == "application/vnd.github.sha":
+                        sha = fake.refs.get((f"{owner}/{repo}", ref))
+                        body = sha.encode() if sha else None
+                elif path.startswith("/raw/"):
+                    owner, repo, sha, file_path = path.removeprefix("/raw/").split("/", 3)
+                    if file_path in fake.redirects:
+                        self.send_response(302)
+                        self.send_header("Location", fake.redirects[file_path])
+                        self.end_headers()
+                        return
+                    body = fake.commits.get((f"{owner}/{repo}", sha), {}).get(file_path)
+                if body is None:
+                    self.send_error(404)
+                    return
+                self.send_response(200)
+                sent, framing = fake.cut_off.get(file_path, (len(body), "content-length"))
+                if framing == "chunked":
+                    self.send_header("Transfer-Encoding", "chunked")
+                    self.end_headers()
+                    self.wfile.write(f"{len(body):x}\r\n".encode() + body[:sent])
+                    return
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body[:sent])
+
+            def log_message(self, *args):
+                pass
+
+        return Handler
