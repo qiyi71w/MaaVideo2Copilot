@@ -113,3 +113,15 @@ def test_stage_evidence_frame_shows_the_winning_code():
     guess = guess_stage(samples, samples[10], FakeStages())
     assert guess.stage[0].value == "act56side_ex04"
     assert guess.title.reading.title == "DS-EX-4"
+
+
+def test_fade_frame_between_title_and_battle_keeps_the_opening_title():
+    samples = opening(
+        (Screen.FORMATION, None, 3),
+        (Screen.TRANSITION, "DS-EX-4", 8),
+        (Screen.OTHER, None, 1),  # 标题淡出、HUD 还没出现的明亮过渡帧
+        (Screen.BATTLE, None, 10),
+    )
+    guess = guess_stage(samples, samples[12], FakeStages())
+    assert guess.stage[0].value == "act56side_ex04"
+    assert guess.title.reading.title == "DS-EX-4"

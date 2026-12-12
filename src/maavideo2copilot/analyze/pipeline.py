@@ -37,6 +37,9 @@ from maavideo2copilot.resources import Resources, StageInfo
 
 SCAN_FPS = 5  # 平时的扫描帧率
 _TITLE_AFTER_START = 3.0  # 对局开始后还在读关卡标题的时长（秒），标题会叠在战斗画面上淡出
+_OPENING_BEFORE_START = 15.0  # 开场转场最长的时长（秒）
+# 开场转场里可能出现的画面状态：标题、黑场，以及标题淡出后 HUD 还没出现的过渡帧。
+_OPENING_SCREENS = (Screen.TRANSITION, Screen.OTHER)
 _RAID_SUFFIX = "#f#"
 DRAFT_FILE = "draft.json"
 
@@ -123,11 +126,12 @@ class StageGuess:
 
 
 def opening_titles(samples: Sequence[Scanned], start: Scanned) -> list[Scanned]:
-    """开场标题的读数：对局第一个战斗帧之前紧挨着的那段转场画面，以及战斗开始后
-    _TITLE_AFTER_START 秒内叠在战斗画面上的标题。选关画面等更早的画面不算。"""
+    """开场标题的读数：对局第一个战斗帧之前的开场转场，以及战斗开始后 _TITLE_AFTER_START 秒内
+    叠在战斗画面上的标题。开场转场从第一个战斗帧往前数，遇到编队界面等其他画面、或者超过
+    _OPENING_BEFORE_START 秒就结束，所以选关画面上读到的代号不算。"""
     run = []
     for s in reversed([s for s in samples if s.index < start.index]):
-        if s.reading.screen != Screen.TRANSITION:
+        if s.reading.screen not in _OPENING_SCREENS or start.time - s.time > _OPENING_BEFORE_START:
             break
         run.append(s)
     after = [

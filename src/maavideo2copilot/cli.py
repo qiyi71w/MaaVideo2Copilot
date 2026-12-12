@@ -151,27 +151,20 @@ def _check_output_dir(out: Path, force: bool) -> None:
 def _publish(staging: Path, out: Path, force: bool) -> None:
     """把暂存目录里的草稿和证据图写进输出目录。
 
-    先核对冲突，有冲突就什么都不写：同名的子目录是符号链接（不沿链接写到输出目录之外），
-    或者同名位置的类型不对（该是文件的地方是目录，或者反过来）。文件用 _write_new 逐个写入，
-    目标是符号链接时只替换链接本身；不加 force 时不覆盖已有文件。草稿最后写。
+    暂存目录里只有文件，全部写在输出目录这一层，不经过输出目录里已有的任何子目录。
+    先核对冲突：同名位置是目录时什么都不写。文件用 _write_new 逐个写入，目标是符号链接时
+    只替换链接本身；不加 force 时不覆盖已有文件。草稿最后写。
     """
     _check_output_dir(out, force)
-    entries = sorted(staging.rglob("*"), key=lambda p: (p.name == DRAFT_FILE, p))
+    files = sorted(staging.iterdir(), key=lambda p: (p.name == DRAFT_FILE, p.name))
     try:
-        for src in entries:
-            dest = out / src.relative_to(staging)
-            if dest.is_symlink():
-                if src.is_dir():
-                    raise _OutputProblem(f"输出目录里的 {dest} 是符号链接，不会沿链接写入")
-            elif dest.exists() and dest.is_dir() != src.is_dir():
-                kind = "目录" if dest.is_dir() else "文件"
-                raise _OutputProblem(f"输出目录里已有同名的{kind}：{dest}，没有覆盖")
+        for src in files:
+            dest = out / src.name
+            if dest.is_dir() and not dest.is_symlink():
+                raise _OutputProblem(f"输出目录里已有同名的目录：{dest}，没有覆盖")
         out.mkdir(parents=True, exist_ok=True)
-        for src in entries:
-            dest = out / src.relative_to(staging)
-            if src.is_dir():
-                dest.mkdir(exist_ok=True)
-                continue
+        for src in files:
+            dest = out / src.name
             try:
                 _write_new(dest, src.read_bytes(), force)
             except FileExistsError:

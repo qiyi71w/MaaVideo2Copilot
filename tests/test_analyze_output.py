@@ -6,6 +6,7 @@ import pytest
 
 from maavideo2copilot import cli
 
+IMAGE = "deploy-01-grid.jpg"
 NEW_IMAGE = b"new evidence"
 
 
@@ -18,8 +19,7 @@ class FakeVideo:
 
 
 def fake_analyze(video, staging, source, resources):
-    (staging / "evidence").mkdir()
-    (staging / "evidence" / "deploy-01-grid.jpg").write_bytes(NEW_IMAGE)
+    (staging / IMAGE).write_bytes(NEW_IMAGE)
     (staging / "draft.json").write_text('{"format": 1}', "utf-8")
     return {"copilot": {"actions": [{"type": "Deploy"}], "stage_name": "act56side_ex04"}, "pending": []}
 
@@ -44,33 +44,19 @@ def test_writes_draft_and_evidence_into_new_directory(tmp_path, run):
     code, stdout = run(out)
     assert code == 0
     assert (out / "draft.json").read_text("utf-8") == '{"format": 1}'
-    assert (out / "evidence" / "deploy-01-grid.jpg").read_bytes() == NEW_IMAGE
+    assert (out / IMAGE).read_bytes() == NEW_IMAGE
     assert "部署动作 1 个" in stdout
 
 
 def test_force_overwrites_same_name_files_and_keeps_others(tmp_path, run):
     out = tmp_path / "out"
-    (out / "evidence").mkdir(parents=True)
-    (out / "evidence" / "deploy-01-grid.jpg").write_bytes(b"old")
+    out.mkdir()
+    (out / IMAGE).write_bytes(b"old")
     (out / "notes.txt").write_text("用户的笔记")
     code, _ = run(out, "--force")
     assert code == 0
-    assert (out / "evidence" / "deploy-01-grid.jpg").read_bytes() == NEW_IMAGE
+    assert (out / IMAGE).read_bytes() == NEW_IMAGE
     assert (out / "notes.txt").read_text() == "用户的笔记"
-
-
-def test_force_does_not_follow_directory_symlink_out_of_output(tmp_path, run):
-    outside = tmp_path / "outside"
-    outside.mkdir()
-    (outside / "deploy-01-grid.jpg").write_bytes(b"user")
-    out = tmp_path / "out"
-    out.mkdir()
-    (out / "evidence").symlink_to(outside, target_is_directory=True)
-    code, stdout = run(out, "--force")
-    assert code == 1
-    assert "符号链接" in stdout
-    assert (outside / "deploy-01-grid.jpg").read_bytes() == b"user"
-    assert not (out / "draft.json").exists()
 
 
 def test_force_replaces_file_symlink_itself_not_its_target(tmp_path, run):
@@ -86,7 +72,44 @@ def test_force_replaces_file_symlink_itself_not_its_target(tmp_path, run):
     assert (out / "draft.json").read_text("utf-8") == '{"format": 1}'
 
 
-def test_force_refuses_directory_where_draft_file_goes(tmp_path, run):
+def test_link_planted_after_the_checks_is_replaced_not_followed(tmp_path, run, monkeypatch):
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / IMAGE).write_bytes(b"user")
+    out = tmp_path / "out"
+    out.mkdir()
+    original = cli._write_new
+
+    def racing(path, data, force):
+        if path.name == IMAGE and not path.is_symlink():  # 检查之后、写入之前，有人放了一个指向外部的链接
+            path.symlink_to(outside / IMAGE)
+        return original(path, data, force)
+
+    monkeypatch.setattr(cli, "_write_new", racing)
+    code, _ = run(out, "--force")
+    assert code == 0
+    assert (outside / IMAGE).read_bytes() == b"user"
+    assert (out / IMAGE).read_bytes() == NEW_IMAGE
+
+
+def test_without_force_a_file_appearing_after_the_checks_is_not_overwritten(tmp_path, run, monkeypatch):
+    out = tmp_path / "out"
+    original = cli._write_new
+
+    def racing(path, data, force):
+        if path.name == IMAGE:
+            path.write_bytes(b"user")
+        return original(path, data, force)
+
+    monkeypatch.setattr(cli, "_write_new", racing)
+    code, stdout = run(out)
+    assert code == 1
+    assert IMAGE in stdout
+    assert (out / IMAGE).read_bytes() == b"user"
+    assert not (out / "draft.json").exists()
+
+
+def test_force_refuses_directory_where_an_output_file_goes(tmp_path, run):
     out = tmp_path / "out"
     (out / "draft.json").mkdir(parents=True)
     (out / "draft.json" / "draft.json").write_text("用户的文件")
@@ -94,7 +117,7 @@ def test_force_refuses_directory_where_draft_file_goes(tmp_path, run):
     assert code == 1
     assert "draft.json" in stdout
     assert (out / "draft.json" / "draft.json").read_text() == "用户的文件"
-    assert not (out / "evidence").exists()
+    assert not (out / IMAGE).exists()
 
 
 @pytest.mark.skipif(os.name == "nt" or os.geteuid() == 0, reason="需要 POSIX 权限且不是 root")

@@ -10,8 +10,6 @@ import numpy as np
 from maavideo2copilot.analyze.detector import Box
 from maavideo2copilot.analyze.direction_ui import DirectionUi
 
-EVIDENCE_DIR = "evidence"
-
 # BGR。不可部署灰色，近战位绿色，远程位橙色，其他品红。
 _BUILDABLE_COLORS = {0: (140, 140, 140), 1: (60, 200, 60), 2: (0, 150, 255)}
 _OTHER_COLOR = (255, 0, 255)
@@ -81,11 +79,10 @@ def mark_region(frame: np.ndarray, region: tuple[int, int, int, int]) -> np.ndar
 
 
 def save(out_dir: Path, name: str, image: np.ndarray) -> str:
-    """写到 out_dir/evidence/name，返回相对 out_dir 的路径。用 imencode 写，路径可以含非 ASCII 字符。"""
+    """写成 out_dir/name（JPEG），返回相对 out_dir 的路径。证据图和草稿放在同一层，没有子目录。
+    用 imencode 写，路径可以含非 ASCII 字符。"""
     ok, data = cv2.imencode(".jpg", image, [cv2.IMWRITE_JPEG_QUALITY, 90])
     if not ok:
         raise OSError(f"证据图编码失败：{name}")
-    path = out_dir / EVIDENCE_DIR / name
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_bytes(data.tobytes())
-    return f"{EVIDENCE_DIR}/{name}"
+    (out_dir / name).write_bytes(data.tobytes())
+    return name
