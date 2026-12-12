@@ -134,18 +134,23 @@ def opening_titles(samples: Sequence[Scanned], start: Scanned) -> list[Scanned]:
     for s in samples:
         if s.reading.title is None or s.time - start.time > _TITLE_AFTER_START:
             continue
-        if segments and s.time - segments[-1][-1].time <= _TITLE_GAP:
+        if segments and _seconds(s.time - segments[-1][-1].time) <= _TITLE_GAP:
             segments[-1].append(s)
         else:
             segments.append([s])
 
     def distance(segment: list[Scanned]) -> float:
-        return max(segment[0].time - start.time, start.time - segment[-1].time, 0.0)
+        return _seconds(max(segment[0].time - start.time, start.time - segment[-1].time, 0.0))
 
     nearest = min(reversed(segments), key=distance, default=None)
     if nearest is None or distance(nearest) > _TITLE_GAP:
         return []
     return nearest
+
+
+def _seconds(span: float) -> float:
+    """两个视频时间之差。视频时间取到毫秒（Video.time），差值也取到毫秒，免得浮点误差越过阈值。"""
+    return round(span, 3)
 
 
 def guess_stage(samples: Sequence[Scanned], start: Scanned, resources: Resources) -> StageGuess:

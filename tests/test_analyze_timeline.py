@@ -176,3 +176,16 @@ def test_title_on_frames_without_readable_hud_after_start_still_counts():
     guess = guess_stage(samples, samples[5], FakeStages())
     assert guess.stage[0].value == "act56side_ex04"
     assert guess.title.reading.title == "DS-EX-4"
+
+
+def test_title_gap_of_exactly_the_limit_stays_in_one_run():
+    def at(index, screen, title):  # 30 fps 视频的帧号和时间（Video.time 取到毫秒）
+        cost = 10 if screen == Screen.BATTLE else None
+        return Scanned(index, round(index / 30, 3), Reading(screen, cost=cost, title=title))
+
+    samples = [at(i, Screen.TRANSITION, "DS-EX-4") for i in (90, 96, 102)]  # 3.0–3.4 秒
+    samples += [at(i, Screen.OTHER, None) for i in (108, 114, 120)]
+    samples += [at(126, Screen.BATTLE, None), at(132, Screen.BATTLE, "DS-EX-6"), at(138, Screen.BATTLE, None)]
+    guess = guess_stage(samples, samples[6], FakeStages())  # 4.4 秒的误读与 3.4 秒恰好相隔 1 秒
+    assert guess.stage[0].value == "act56side_ex04"
+    assert guess.title.reading.title == "DS-EX-4"
