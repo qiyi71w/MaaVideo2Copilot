@@ -3,7 +3,7 @@
 import json
 import sys
 from collections import Counter
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -37,9 +37,9 @@ from maavideo2copilot.resources import Resources, StageInfo
 
 SCAN_FPS = 5  # 平时的扫描帧率
 _TITLE_AFTER_START = 3.0  # 对局开始后还在读关卡标题的时长（秒），标题会叠在战斗画面上淡出
-_OPENING_BEFORE_START = 15.0  # 开场转场最长的时长（秒）
-# 开场转场里可能出现的画面状态：标题、黑场，以及标题淡出后 HUD 还没出现的过渡帧。
-_OPENING_SCREENS = (Screen.TRANSITION, Screen.OTHER)
+# 同一段开场标题相邻两次读数之间最长的空档（秒）。开场标题每个扫描帧都能读出（误读也算读数），
+# 选关画面和开场之间隔着编队界面和黑场，空档远大于这个值。
+_TITLE_GAP = 1.0
 _RAID_SUFFIX = "#f#"
 DRAFT_FILE = "draft.json"
 
@@ -126,20 +126,31 @@ class StageGuess:
 
 
 def opening_titles(samples: Sequence[Scanned], start: Scanned) -> list[Scanned]:
-    """开场标题的读数：对局第一个战斗帧之前的开场转场，以及战斗开始后 _TITLE_AFTER_START 秒内
-    叠在战斗画面上的标题。开场转场从第一个战斗帧往前数，遇到编队界面等其他画面、或者超过
-    _OPENING_BEFORE_START 秒就结束，所以选关画面上读到的代号不算。"""
-    run = []
-    for s in reversed([s for s in samples if s.index < start.index]):
-        if s.reading.screen not in _OPENING_SCREENS or start.time - s.time > _OPENING_BEFORE_START:
-            break
-        run.append(s)
+    """开场标题的读数：从对局第一个战斗帧出发，向前、向后把读到标题的帧连成一段，相邻两次读数
+    相隔超过 _TITLE_GAP 秒就断开；向后最多到战斗开始后 _TITLE_AFTER_START 秒（标题叠在战斗画面上
+    淡出）。只取紧挨第一个战斗帧的这一段，所以选关画面上读到的代号不算。"""
+    before = [s for s in samples if s.index < start.index and s.reading.title is not None]
     after = [
         s
         for s in samples
-        if s.index >= start.index and s.time - start.time <= _TITLE_AFTER_START and s.reading.screen in BATTLE_SCREENS
+        if s.index >= start.index
+        and s.time - start.time <= _TITLE_AFTER_START
+        and s.reading.screen in BATTLE_SCREENS
+        and s.reading.title is not None
     ]
-    return [s for s in [*reversed(run), *after] if s.reading.title is not None]
+    return [*reversed(_chain(reversed(before), start.time)), *_chain(after, start.time)]
+
+
+def _chain(readings: Iterable[Scanned], anchor: float) -> list[Scanned]:
+    """从 anchor 时刻出发依次取读数，遇到与上一个读数相隔超过 _TITLE_GAP 秒的就停。"""
+    run: list[Scanned] = []
+    last = anchor
+    for s in readings:
+        if abs(s.time - last) > _TITLE_GAP:
+            break
+        run.append(s)
+        last = s.time
+    return run
 
 
 def guess_stage(samples: Sequence[Scanned], start: Scanned, resources: Resources) -> StageGuess:

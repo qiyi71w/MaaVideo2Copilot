@@ -1,6 +1,9 @@
+import pytest
+
 from maavideo2copilot.analyze.deploy import Sample, find_cost_drops
 from maavideo2copilot.analyze.pipeline import Scanned, guess_stage, speed_timeline
 from maavideo2copilot.analyze.screen import Reading, Screen, SpeedIcon
+from maavideo2copilot.analyze.video import UnsupportedVideo
 from maavideo2copilot.observation import Difficulty
 from maavideo2copilot.resources import StageInfo
 
@@ -125,3 +128,25 @@ def test_fade_frame_between_title_and_battle_keeps_the_opening_title():
     guess = guess_stage(samples, samples[12], FakeStages())
     assert guess.stage[0].value == "act56side_ex04"
     assert guess.title.reading.title == "DS-EX-4"
+
+
+def test_selection_title_without_recognized_formation_screen_is_ignored():
+    samples = opening(
+        (Screen.TRANSITION, "DS-EX-6", 40),  # 选关画面上读到了另一关的代号
+        (Screen.OTHER, None, 5),  # 编队界面没被识别出来
+        (Screen.TRANSITION, "DS-EX-4", 4),
+        (Screen.BATTLE, None, 10),
+    )
+    guess = guess_stage(samples, samples[49], FakeStages())
+    assert [c.value for c in guess.stage] == ["act56side_ex04"]
+    assert guess.title.reading.title == "DS-EX-4"
+
+
+def test_unread_opening_title_does_not_fall_back_to_selection_screen():
+    samples = opening(
+        (Screen.TRANSITION, "DS-EX-6", 10),
+        (Screen.OTHER, None, 10),  # 开场标题一帧都没读出来
+        (Screen.BATTLE, None, 10),
+    )
+    with pytest.raises(UnsupportedVideo):
+        guess_stage(samples, samples[20], FakeStages())
