@@ -5,17 +5,17 @@ import pytest
 from maavideo2copilot.analyze.video import Rect, aspect_problem, content_rect
 from maavideo2copilot.cli import main
 
-RNG = np.random.default_rng(0)
-
 
 def content(width: int, height: int, low: int = 40, high: int = 255) -> np.ndarray:
-    return RNG.integers(low, high, (height, width, 3), dtype=np.uint8)
+    """固定种子的随机画面：同样的参数每次得到同样的画面，和测试的运行顺序无关。"""
+    return np.random.default_rng(width * 10007 + height).integers(low, high, (height, width, 3), dtype=np.uint8)
 
 
 def framed(inner: np.ndarray, left: int, top: int, right: int, bottom: int, noise: int = 0) -> np.ndarray:
     """inner 四周加黑边；noise 是黑边里压缩噪声的最大值。"""
     h, w = inner.shape[:2]
-    frame = RNG.integers(0, noise + 1, (top + h + bottom, left + w + right, 3), dtype=np.uint8)
+    rng = np.random.default_rng(noise)
+    frame = rng.integers(0, noise + 1, (top + h + bottom, left + w + right, 3), dtype=np.uint8)
     frame[top : top + h, left : left + w] = inner
     return frame
 
