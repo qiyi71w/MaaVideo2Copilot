@@ -3,7 +3,7 @@
 import json
 import sys
 from collections import Counter
-from collections.abc import Iterable, Sequence
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -126,31 +126,26 @@ class StageGuess:
 
 
 def opening_titles(samples: Sequence[Scanned], start: Scanned) -> list[Scanned]:
-    """开场标题的读数：从对局第一个战斗帧出发，向前、向后把读到标题的帧连成一段，相邻两次读数
-    相隔超过 _TITLE_GAP 秒就断开；向后最多到战斗开始后 _TITLE_AFTER_START 秒（标题叠在战斗画面上
-    淡出）。只取紧挨第一个战斗帧的这一段，所以选关画面上读到的代号不算。"""
-    before = [s for s in samples if s.index < start.index and s.reading.title is not None]
-    after = [
-        s
-        for s in samples
-        if s.index >= start.index
-        and s.time - start.time <= _TITLE_AFTER_START
-        and s.reading.screen in BATTLE_SCREENS
-        and s.reading.title is not None
-    ]
-    return [*reversed(_chain(reversed(before), start.time)), *_chain(after, start.time)]
+    """开场标题的读数。到战斗开始后 _TITLE_AFTER_START 秒为止（标题会叠在战斗画面上淡出），读到标题的帧
+    按时间分段，相邻两次读数相隔超过 _TITLE_GAP 秒就断开；只取离第一个战斗帧最近、且相距不超过
+    _TITLE_GAP 秒的那一段，同样近时取靠后的一段。选关画面上读到的代号和开场之间隔着编队界面和黑场，
+    连不进这一段。"""
+    segments: list[list[Scanned]] = []
+    for s in samples:
+        if s.reading.title is None or s.time - start.time > _TITLE_AFTER_START:
+            continue
+        if segments and s.time - segments[-1][-1].time <= _TITLE_GAP:
+            segments[-1].append(s)
+        else:
+            segments.append([s])
 
+    def distance(segment: list[Scanned]) -> float:
+        return max(segment[0].time - start.time, start.time - segment[-1].time, 0.0)
 
-def _chain(readings: Iterable[Scanned], anchor: float) -> list[Scanned]:
-    """从 anchor 时刻出发依次取读数，遇到与上一个读数相隔超过 _TITLE_GAP 秒的就停。"""
-    run: list[Scanned] = []
-    last = anchor
-    for s in readings:
-        if abs(s.time - last) > _TITLE_GAP:
-            break
-        run.append(s)
-        last = s.time
-    return run
+    nearest = min(reversed(segments), key=distance, default=None)
+    if nearest is None or distance(nearest) > _TITLE_GAP:
+        return []
+    return nearest
 
 
 def guess_stage(samples: Sequence[Scanned], start: Scanned, resources: Resources) -> StageGuess:

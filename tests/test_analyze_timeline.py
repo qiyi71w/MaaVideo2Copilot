@@ -150,3 +150,29 @@ def test_unread_opening_title_does_not_fall_back_to_selection_screen():
     )
     with pytest.raises(UnsupportedVideo):
         guess_stage(samples, samples[20], FakeStages())
+
+
+def test_untitled_first_battle_frame_does_not_join_separate_title_runs():
+    samples = opening(
+        (Screen.TRANSITION, "DS-EX-6", 5),  # 0.0–0.8 秒，误读
+        (Screen.OTHER, None, 4),
+        (Screen.BATTLE, None, 2),  # 第一个战斗帧在 1.8 秒，没读到标题
+        (Screen.BATTLE, "DS-EX-4", 5),  # 2.2 秒起，与上一段相隔 1.4 秒
+        (Screen.BATTLE, None, 5),
+    )
+    guess = guess_stage(samples, samples[9], FakeStages())
+    assert [c.value for c in guess.stage] == ["act56side_ex04"]
+    assert guess.title.index == samples[11].index
+
+
+def test_title_on_frames_without_readable_hud_after_start_still_counts():
+    samples = opening(
+        (Screen.TRANSITION, "DS-EX-6", 5),  # 开场标题末尾误读
+        (Screen.BATTLE, None, 1),  # 第一个战斗帧
+        (Screen.TRANSITION, "DS-EX-4", 5),  # HUD 一时读不出，标题还在
+        (Screen.BATTLE, "DS-EX-4", 3),
+        (Screen.BATTLE, None, 5),
+    )
+    guess = guess_stage(samples, samples[5], FakeStages())
+    assert guess.stage[0].value == "act56side_ex04"
+    assert guess.title.reading.title == "DS-EX-4"
