@@ -1,23 +1,27 @@
 """命令行入口 mv2c。
 
-退出码：0 成功；1 其他错误；2 命令行用法错误；5 定稿检查不通过。原因说明输出到标准输出。
+退出码：0 成功；1 其他错误；2 命令行用法错误；3 视频不受支持；5 定稿检查不通过。原因说明输出到标准输出。
 """
 
 import argparse
 import json
 import os
+import shutil
 import sys
 import tempfile
 from collections.abc import Sequence
 from pathlib import Path
 from typing import NoReturn
 
+from maavideo2copilot.analyze import DRAFT_FILE, AnalysisError, UnsupportedVideo, Video, analyze
 from maavideo2copilot.draft import DraftRejected, finalize_draft
-from maavideo2copilot.resources import UPSTREAMS, ResourceCache, ResourceError
+from maavideo2copilot.observation import Source
+from maavideo2copilot.resources import UPSTREAMS, ResourceCache, ResourceError, open_resources
 
 EXIT_OK = 0
 EXIT_ERROR = 1
 EXIT_USAGE = 2
+EXIT_UNSUPPORTED = 3
 EXIT_REJECTED = 5
 
 
@@ -131,6 +135,61 @@ def _finalize(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def _output_dir_problem(out: Path, force: bool) -> str | None:
+    if out.exists() and not out.is_dir():
+        return f"输出位置已存在，而且不是目录：{out}"
+    if out.is_dir() and not force and any(out.iterdir()):
+        return f"输出目录不是空的：{out}。加 --force 才会写入（同名文件会被覆盖）。"
+    return None
+
+
+def _analyze(args: argparse.Namespace) -> int:
+    path, out = Path(args.video), Path(args.out)
+    problem = _output_dir_problem(out, args.force)
+    if problem is not None:
+        print(f"错误：{problem}")
+        return EXIT_ERROR
+    if not path.is_file():
+        print(f"错误：找不到视频文件：{path}")
+        return EXIT_ERROR
+    print(f"读取视频 {path}", file=sys.stderr, flush=True)
+    try:
+        video = Video(path)
+    except UnsupportedVideo as e:
+        print(f"视频不受支持：{e}")
+        print("没有写出草稿。")
+        return EXIT_UNSUPPORTED
+    source = Source(video=path.name, bv=args.bv, part=args.part, up=args.up)
+    try:
+        with tempfile.TemporaryDirectory(prefix="mv2c-analyze-") as staging:
+            try:
+                draft = analyze(video, Path(staging), source, open_resources())
+            except UnsupportedVideo as e:
+                print(f"视频不受支持：{e}")
+                print("没有写出草稿。")
+                return EXIT_UNSUPPORTED
+            except AnalysisError as e:
+                print(f"错误：{e}")
+                print("没有写出草稿。")
+                return EXIT_ERROR
+            problem = _output_dir_problem(out, args.force)
+            if problem is not None:
+                print(f"错误：{problem}")
+                return EXIT_ERROR
+            try:
+                shutil.copytree(staging, out, dirs_exist_ok=True)
+            except OSError as e:
+                print(f"错误：写不了输出目录 {out}：{e}")
+                return EXIT_ERROR
+    finally:
+        video.close()
+    deploys = sum(1 for a in draft["copilot"]["actions"] if a.get("type") == "Deploy")
+    print(f"已写出草稿：{out / DRAFT_FILE}")
+    print(f"关卡 {draft['copilot']['stage_name']}，部署动作 {deploys} 个，待确认项 {len(draft['pending'])} 个。")
+    print("处理完待确认项后，用 mv2c finalize 定稿。")
+    return EXIT_OK
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = _Parser(prog="mv2c", description="把明日方舟通关视频转换为 MAA 作业（非 MAA 官方项目）")
     commands = parser.add_subparsers(dest="command", required=True, metavar="命令")
@@ -145,6 +204,15 @@ def build_parser() -> argparse.ArgumentParser:
     update.add_argument("--maa", metavar="提交", help="MAA 仓库的提交 SHA、分支或标签；默认 dev-v2 分支的最新提交")
     update.add_argument("--gamedata", metavar="提交", help="游戏数据仓库的提交 SHA、分支或标签；默认默认分支的最新提交")
     update.set_defaults(handler=_resources_update)
+
+    analyze_cmd = commands.add_parser("analyze", help="分析通关视频，生成草稿和证据图")
+    analyze_cmd.add_argument("video", metavar="视频", help="通关视频文件")
+    analyze_cmd.add_argument("--out", required=True, metavar="目录", help="草稿和证据图的输出目录；必须不存在或为空")
+    analyze_cmd.add_argument("--force", action="store_true", help="输出目录不是空的时也写入，覆盖同名文件")
+    analyze_cmd.add_argument("--bv", metavar="BV号", help="视频的 BV 号，写进作业说明")
+    analyze_cmd.add_argument("--part", type=int, metavar="分P", help="视频的分 P 序号，写进作业说明")
+    analyze_cmd.add_argument("--up", metavar="UP主", help="视频作者，写进作业说明")
+    analyze_cmd.set_defaults(handler=_analyze)
 
     finalize = commands.add_parser("finalize", help="检查处理完待确认项的草稿，通过后写出作业")
     finalize.add_argument("draft", metavar="草稿", help="草稿文件（JSON）")

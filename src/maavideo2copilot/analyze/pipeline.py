@@ -1,0 +1,243 @@
+"""analyze 的流水线：视频输入 → 画面状态与 HUD → 关卡 → 倍速 → 部署 → 部署观测 → 草稿。"""
+
+import json
+import sys
+from collections import Counter
+from collections.abc import Sequence
+from dataclasses import dataclass
+from pathlib import Path
+
+from maavideo2copilot.analyze import evidence
+from maavideo2copilot.analyze.deploy import DeployFinder, Sample, StageGeometry
+from maavideo2copilot.analyze.detector import OperatorDetector
+from maavideo2copilot.analyze.ocr import TextRecognizer
+from maavideo2copilot.analyze.projection import tile_centers
+from maavideo2copilot.analyze.screen import (
+    BATTLE_SCREENS,
+    SPEED_BUTTON_REGION,
+    TITLE_REGION,
+    Reading,
+    Screen,
+    ScreenReader,
+)
+from maavideo2copilot.analyze.video import FRAME_HEIGHT, FRAME_WIDTH, UnsupportedVideo, Video
+from maavideo2copilot.draft import compile_draft, load_protocol
+from maavideo2copilot.observation import (
+    Candidate,
+    DeploymentObservation,
+    Difficulty,
+    Estimate,
+    Evidence,
+    Source,
+    SpeedState,
+    SpeedToggle,
+    TimeSpan,
+)
+from maavideo2copilot.resources import Resources, StageInfo
+
+SCAN_FPS = 5  # 平时的扫描帧率
+_TITLE_AFTER_START = 3.0  # 对局开始后还在读关卡标题的时长（秒），标题会叠在战斗画面上淡出
+_RAID_SUFFIX = "#f#"
+DRAFT_FILE = "draft.json"
+
+
+class AnalysisError(Exception):
+    """分析无法完成；消息是给用户看的原因。"""
+
+
+@dataclass(frozen=True)
+class Scanned:
+    index: int
+    time: float
+    reading: Reading
+
+
+def _progress(message: str) -> None:
+    print(message, file=sys.stderr, flush=True)
+
+
+def scan(video: Video, reader: ScreenReader) -> list[Scanned]:
+    """低帧率扫描全片，判定每帧的画面状态并读出 HUD；开局前后读关卡标题。"""
+    step = max(1, round(video.fps / SCAN_FPS))
+    result = []
+    battle_start = None
+    total = video.frame_count // step
+    for n, (index, frame) in enumerate(video.scan(step)):
+        t = video.time(index)
+        want_title = battle_start is None or t - battle_start <= _TITLE_AFTER_START
+        reading = reader.read(frame, want_title=want_title)
+        if battle_start is None and reading.screen in BATTLE_SCREENS:
+            battle_start = t
+        result.append(Scanned(index, t, reading))
+        if n % 100 == 0:
+            _progress(f"扫描画面 {n}/{total}")
+    return result
+
+
+def battle_span(samples: Sequence[Scanned]) -> tuple[Scanned, Scanned]:
+    """对局的第一个战斗帧，以及之后第一张结算画面（没有结算画面时取最后一个战斗帧）。"""
+    first = next((s for s in samples if s.reading.screen in BATTLE_SCREENS), None)
+    if first is None:
+        raise UnsupportedVideo("视频里没有识别到对局：没有找到带费用和击杀数的战斗画面")
+    after = [s for s in samples if s.index > first.index]
+    end = next((s for s in after if s.reading.screen == Screen.SETTLEMENT), None)
+    if end is None:
+        end = [s for s in samples if s.reading.screen in BATTLE_SCREENS][-1]
+    return first, end
+
+
+@dataclass(frozen=True)
+class SpeedTimeline:
+    initial: int
+    initial_sample: Scanned
+    toggles: tuple[Scanned, ...]
+
+
+def speed_timeline(samples: Sequence[Scanned]) -> SpeedTimeline | None:
+    """从常规机位的倍速指示读出开局倍速和每次切换。
+
+    开局倍速取第一次读数（按钮刚出现时是暗的，也算）。切换只看按钮可点时的读数，
+    连续两次读到同一个新值才算切换，切换时刻取第一次读到新值的那一帧。
+    """
+    readings = [s for s in samples if s.reading.screen == Screen.BATTLE and s.reading.speed is not None]
+    if not readings:
+        return None
+    initial = readings[0]
+    state = initial.reading.speed.speed
+    active = [s for s in readings if s.reading.speed.active]
+    toggles = []
+    for k in range(len(active) - 1):
+        value = active[k].reading.speed.speed
+        if value != state and active[k + 1].reading.speed.speed == value:
+            toggles.append(active[k])
+            state = value
+    return SpeedTimeline(initial.reading.speed.speed, initial, tuple(toggles))
+
+
+@dataclass(frozen=True)
+class StageGuess:
+    infos: dict[str, StageInfo]  # 关卡 id（不含突袭后缀）-> 关卡信息
+    stage: tuple[Candidate[str], ...]
+    difficulty: tuple[Candidate[Difficulty], ...]
+    title: Scanned  # 用作证据的标题帧
+
+
+def guess_stage(samples: Sequence[Scanned], resources: Resources) -> StageGuess:
+    """按开场标题里读到的关卡代号查关卡总表。"""
+    titled = [s for s in samples if s.reading.title is not None]
+    if not titled:
+        raise UnsupportedVideo("没有在开场转场画面里读到关卡代号，无法确定关卡")
+    found: dict[str, list[StageInfo]] = {}
+    for code in Counter(s.reading.title for s in titled):
+        stages = resources.find_stages(code)
+        if stages:
+            found[code] = stages
+    if not found:
+        codes = "、".join(sorted({s.reading.title for s in titled}))
+        raise AnalysisError(
+            f"开场标题里读到的关卡代号（{codes}）在关卡总表里都找不到；"
+            "如果是新关卡，先运行 mv2c resources update 更新资源"
+        )
+    votes = Counter(s.reading.title for s in titled if s.reading.title in found)
+    total = sum(votes.values())
+    infos: dict[str, StageInfo] = {}
+    weights: Counter[str] = Counter()
+    raid: set[str] = set()
+    for code, count in votes.items():
+        bases = {}
+        for info in found[code]:
+            base = info.stage_id.removesuffix(_RAID_SUFFIX)
+            bases.setdefault(base, info)
+            if info.stage_id.endswith(_RAID_SUFFIX):
+                raid.add(base)
+        for base, info in bases.items():
+            infos.setdefault(base, info)
+            weights[base] += count / total / len(bases)
+    stage = tuple(Candidate(base, round(w, 3)) for base, w in weights.most_common())
+    top = stage[0].value
+    if top in raid:
+        difficulty = (Candidate(Difficulty.NORMAL, 0.5), Candidate(Difficulty.RAID, 0.5))
+    else:
+        difficulty = (Candidate(Difficulty.NORMAL, 1.0),)
+    best = next(s for s in titled if s.reading.title in found)
+    return StageGuess(infos, stage, difficulty, best)
+
+
+def stage_geometry(resources: Resources, info: StageInfo) -> StageGeometry:
+    stage_map = resources.stage_map(info)
+    return StageGeometry(
+        tiles=stage_map.tiles,
+        normal=tile_centers(stage_map.tiles, stage_map.view, False, FRAME_WIDTH, FRAME_HEIGHT),
+        side=tile_centers(stage_map.tiles, stage_map.view, True, FRAME_WIDTH, FRAME_HEIGHT),
+    )
+
+
+def analyze(video: Video, out_dir: Path, source: Source, resources: Resources) -> dict:
+    """分析一个通关视频，把草稿和证据图写进 out_dir，返回草稿。视频不受支持时抛出 UnsupportedVideo。"""
+    ocr = resources.ocr_models()
+    reader = ScreenReader(TextRecognizer(ocr.rec, ocr.keys))
+    samples = scan(video, reader)
+    start, end = battle_span(samples)
+    battle = [s for s in samples if start.index <= s.index < end.index]
+
+    guess = guess_stage(samples, resources)
+    title_image = evidence.mark_region(video.frame(guess.title.index), TITLE_REGION)
+    title_evidence = (
+        Evidence(evidence.save(out_dir, "stage-title.jpg", title_image), "开场标题：关卡代号", guess.title.time),
+    )
+
+    speeds = speed_timeline(battle)
+    if speeds is None:
+        note = "没有读到倍速指示，按 1 倍速处理"
+        initial_speed = SpeedState(
+            1, (Evidence(_save_frame(video, out_dir, "speed-initial.jpg", start), note, start.time),)
+        )
+        toggles: tuple[SpeedToggle, ...] = ()
+    else:
+        s = speeds.initial_sample
+        image = _save_frame(video, out_dir, "speed-initial.jpg", s, SPEED_BUTTON_REGION)
+        initial_speed = SpeedState(
+            speeds.initial, (Evidence(image, f"开局时的倍速指示：{speeds.initial} 倍速", s.time),)
+        )
+        toggles = tuple(
+            SpeedToggle(
+                t.time,
+                (
+                    Evidence(
+                        _save_frame(video, out_dir, f"speed-{n:02d}.jpg", t, SPEED_BUTTON_REGION),
+                        f"倍速指示切换为 {t.reading.speed.speed} 倍速",
+                        t.time,
+                    ),
+                ),
+            )
+            for n, t in enumerate(speeds.toggles, 1)
+        )
+
+    geometry = stage_geometry(resources, guess.infos[guess.stage[0].value])
+    finder = DeployFinder(video, reader, OperatorDetector(resources.detector_model()), geometry, out_dir)
+    deployments = finder.find([Sample(s.index, s.time, s.reading.screen, s.reading.cost) for s in battle])
+
+    end_note = (
+        "第一张结算画面" if end.reading.screen == Screen.SETTLEMENT else "视频里没有结算画面，用最后一个战斗帧代替"
+    )
+    observation = DeploymentObservation(
+        source=source,
+        battle=TimeSpan(start.time, end.time),
+        stage=Estimate(guess.stage, title_evidence),
+        difficulty=Estimate(guess.difficulty, title_evidence),
+        roster=(),
+        initial_speed=initial_speed,
+        speed_toggles=toggles,
+        deployments=tuple(deployments),
+        battle_end=Evidence(_save_frame(video, out_dir, "battle-end.jpg", end), end_note, end.time),
+    )
+    draft = compile_draft(observation, resources.versions, load_protocol(resources).minimum_required)
+    (out_dir / DRAFT_FILE).write_text(json.dumps(draft, ensure_ascii=False, indent=2) + "\n", "utf-8")
+    return draft
+
+
+def _save_frame(
+    video: Video, out_dir: Path, name: str, sample: Scanned, region: tuple[int, int, int, int] | None = None
+) -> str:
+    frame = video.frame(sample.index)
+    return evidence.save(out_dir, name, evidence.mark_region(frame, region) if region else frame)

@@ -21,7 +21,7 @@ uv run pytest tests/test_resources.py  # 单个文件
 uv run pytest -k unreachable           # 按名字筛选
 ```
 
-测试不访问网络，也不依赖游戏数据、模型或视频。资源相关的测试在本机启动一个假上游 HTTP 服务（`tests/fake_upstream.py`），里面只放合成的小文件，并通过下面的环境变量把工具指向它。
+测试不访问网络，也不依赖游戏数据、模型或真实视频。资源相关的测试在本机启动一个假上游 HTTP 服务（`tests/fake_upstream.py`），里面只放合成的小文件，并通过下面的环境变量把工具指向它。视频输入的测试用合成画面，或者用 OpenCV 现场写出的小视频。
 
 | 环境变量 | 默认值 | 用途 |
 |---|---|---|
@@ -43,8 +43,19 @@ uv run mv2c resources status
 
 然后在 Python 里用 `maavideo2copilot.resources.open_resources()` 逐项取一遍关卡地图、干员数据、技能、模型和协议文档。
 
+## 用真实视频检查识别
+
+识别部分（画面状态、HUD 读数、朝向选择 UI、格子投影和检测器）的仓库内测试只覆盖投影公式、黑边裁剪和读数序列的处理。改动识别代码后，用本地的通关视频跑一遍，并打开 `evidence/` 里的证据图，核对格子网格是否与地块对齐、所选格子是否与干员位置一致：
+
+```bash
+uv run mv2c analyze 通关视频.mp4 --out "$(mktemp -d)/out"
+```
+
+视频和截图都不放进仓库。
+
 ## 代码布局
 
 - `src/maavideo2copilot/cli.py`：命令行入口 `mv2c`
 - `src/maavideo2copilot/resources/`：资源缓存。`upstream.py` 定义两个上游和下载方式，`cache.py` 管理固定版本和缓存目录，`data.py` 提供关卡、干员、技能和模型的查询，`validate.py` 检查下载的文件
+- `src/maavideo2copilot/analyze/`：`mv2c analyze` 的识别流水线。`video.py` 裁黑边、检查画幅并缩放到 1280×720，`screen.py` 判定画面状态并读取费用、倍速和关卡标题，`ocr.py`、`detector.py` 封装文字识别和干员检测模型，`projection.py` 把格子投影到画面上，`direction_ui.py` 找朝向选择 UI，`deploy.py` 识别部署和格子，`evidence.py` 画证据图，`pipeline.py` 把这些串起来生成部署观测和草稿
 - `tests/`：pytest 测试

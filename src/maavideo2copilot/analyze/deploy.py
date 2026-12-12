@@ -1,0 +1,274 @@
+"""部署识别：费用骤降、拖卡界面和检测器三个信号互相印证，并给出部署格子的候选。
+
+- 费用骤降：低帧率扫描里费用变少，而且下一次读数仍然低于骤降前；逐帧读取找到骤降的那一帧，作为部署时刻。
+- 拖卡界面：骤降之前出现过侧视机位（左侧有干员信息面板），或者找到了朝向选择 UI。
+- 检测器：骤降之后的常规机位画面里，候选格上检测到了干员。
+
+格子的主要依据是朝向选择 UI 的中心在侧视机位下离哪个投影格心最近；部署后用常规机位的检测框复核。
+候选只取可部署、当时没有被占用的格子。
+"""
+
+import math
+import sys
+from collections.abc import Sequence
+from dataclasses import dataclass, field
+from pathlib import Path
+
+import numpy as np
+
+from maavideo2copilot.analyze import evidence
+from maavideo2copilot.analyze.detector import Box, OperatorDetector, occupied_tiles
+from maavideo2copilot.analyze.direction_ui import DirectionUi, find_direction_ui
+from maavideo2copilot.analyze.screen import Screen, ScreenReader
+from maavideo2copilot.analyze.video import Video
+from maavideo2copilot.observation import Candidate, DeployEvent, Evidence
+
+Tile = tuple[int, int]
+
+_DRAG_LOOKBACK = 20.0  # 往前找拖卡界面的最长时间（秒）
+_DRAG_GAP = 1.0  # 拖卡界面最晚在骤降前多久结束（秒）
+_BEFORE = 3.0  # 拖卡之前取多长时间的常规机位画面判断格子占用（秒）
+_AFTER = 4.0  # 骤降之后取多长时间的常规机位画面确认干员出现（秒）
+_UI_MARGIN = 0.5  # 从拖卡开始前多久起找朝向选择 UI（秒）
+_UI_RUN_GAP = 5  # 朝向选择 UI 连续出现时允许缺的帧数
+_SIGMA = 15.0  # 朝向选择 UI 中心与投影格心距离的容差（像素）
+_FREE_DISTANCE = 25.0  # 距离在这以内不降低把握
+_UNCONFIRMED = 0.2  # 检测器没有确认的格子，把握乘以这个系数
+_DETECTOR_ONLY = 0.85  # 没找到朝向选择 UI、只靠检测器时的最高把握
+_MIN_CONFIDENCE = 0.01
+
+
+@dataclass(frozen=True)
+class Sample:
+    """低帧率扫描中的一帧。"""
+
+    index: int
+    time: float
+    screen: Screen
+    cost: int | None
+
+
+@dataclass(frozen=True)
+class StageGeometry:
+    tiles: list[list[dict]]
+    normal: dict[Tile, tuple[float, float]]  # 常规机位的投影格心
+    side: dict[Tile, tuple[float, float]]  # 侧视机位的投影格心
+
+    def deployable(self) -> set[Tile]:
+        return {
+            (c, r) for r, row in enumerate(self.tiles) for c, t in enumerate(row) if t.get("buildableType") in (1, 2)
+        }
+
+
+@dataclass(frozen=True)
+class CostDrop:
+    before: Sample  # 骤降前最后一次读数
+    after: Sample  # 骤降后第一次读数
+
+
+def find_cost_drops(samples: Sequence[Sample]) -> list[CostDrop]:
+    """在战斗画面的费用读数里找骤降。只出现一次的低读数，以及只出现一次的高读数（误读）都不算。"""
+    readings = [s for s in samples if s.cost is not None]
+    drops = []
+    for k in range(1, len(readings)):
+        prev, cur = readings[k - 1], readings[k]
+        if cur.cost >= prev.cost:
+            continue
+        if k + 1 < len(readings) and readings[k + 1].cost >= prev.cost:
+            continue  # 骤降没有持续，是误读
+        if k >= 2 and readings[k - 2].cost <= cur.cost and readings[k - 2].cost < prev.cost:
+            continue  # 骤降前那次读数偏高，是误读
+        drops.append(CostDrop(prev, cur))
+    return drops
+
+
+def tile_candidates(
+    center: tuple[float, float], side: dict[Tile, tuple[float, float]], allowed: set[Tile]
+) -> list[Candidate[Tile]]:
+    """朝向选择 UI 中心附近的格子，按距离给出把握程度。"""
+    dist = sorted((math.dist(center, side[t]), t) for t in allowed if t in side)
+    if not dist:
+        return []
+    nearest = dist[0][0]
+    weights = [(math.exp(-(d**2) / (2 * _SIGMA**2)), t) for d, t in dist]
+    total = sum(w for w, _ in weights)
+    factor = 1.0 if nearest <= _FREE_DISTANCE else math.exp(-(((nearest - _FREE_DISTANCE) / _SIGMA) ** 2))
+    result = [Candidate(t, round(w / total * factor, 3)) for w, t in weights]
+    return [c for c in result if c.confidence >= _MIN_CONFIDENCE]
+
+
+@dataclass
+class _Window:
+    """处理一次费用骤降时逐帧读到的内容。"""
+
+    drop_index: int | None = None
+    ui: list[tuple[int, DirectionUi]] = field(default_factory=list)
+    ui_frame: np.ndarray | None = None
+    before: list[set[Tile]] = field(default_factory=list)
+    after: list[tuple[int, set[Tile], list[Box], np.ndarray]] = field(default_factory=list)
+
+
+@dataclass(frozen=True)
+class Deployment:
+    event: DeployEvent
+    tile: Tile | None  # 把握最高的格子
+
+
+class DeployFinder:
+    def __init__(
+        self,
+        video: Video,
+        reader: ScreenReader,
+        detector: OperatorDetector,
+        geometry: StageGeometry,
+        out_dir: Path,
+    ):
+        self.video = video
+        self.reader = reader
+        self.detector = detector
+        self.geo = geometry
+        self.out_dir = out_dir
+        self._deployable = geometry.deployable()
+
+    def find(self, samples: Sequence[Sample]) -> list[DeployEvent]:
+        """samples 是对局内的扫描结果，按时间排列。"""
+        by_index = {s.index: s for s in samples}
+        deployed: list[Tile] = []
+        events = []
+        drops = find_cost_drops([s for s in samples if s.screen in (Screen.BATTLE, Screen.BATTLE_SIDE)])
+        for n, drop in enumerate(drops, 1):
+            print(f"分析费用骤降 {n}/{len(drops)}（{drop.after.time:.1f} 秒）", file=sys.stderr, flush=True)
+            result = self._examine(drop, samples, by_index, deployed, len(events) + 1)
+            if result is None:
+                continue
+            events.append(result.event)
+            if result.tile is not None:
+                deployed.append(result.tile)
+        return events
+
+    def _drag_start(self, drop: CostDrop, samples: Sequence[Sample]) -> Sample | None:
+        """骤降前最后一段连续侧视机位画面的第一帧；这段画面要在骤降前 _DRAG_GAP 秒内结束。"""
+        start = None
+        for s in reversed([s for s in samples if s.index <= drop.before.index]):
+            if drop.before.time - s.time > _DRAG_LOOKBACK:
+                break
+            if s.screen == Screen.BATTLE_SIDE:
+                start = s
+            elif start is not None or drop.before.time - s.time > _DRAG_GAP:
+                break
+        return start
+
+    def _read_window(self, drop: CostDrop, drag_start: Sample | None, by_index: dict[int, Sample]) -> _Window:
+        fps = self.video.fps
+        first = (drag_start or drop.before).index
+        start = first - round(_BEFORE * fps)
+        ui_start = first - round(_UI_MARGIN * fps)
+        stop = drop.after.index + round(_AFTER * fps) + 1
+        w = _Window()
+        for i, frame in self.video.frames(start, stop):
+            if w.drop_index is None:
+                if drop.before.index < i <= drop.after.index:
+                    cost = self.reader.cost(frame)
+                    if (cost is not None and cost < drop.before.cost) or i == drop.after.index:
+                        w.drop_index = i
+                        continue
+                if i >= ui_start:
+                    ui = find_direction_ui(frame)
+                    if ui is not None and self.reader.side_panel(frame):  # 朝向选择 UI 只出现在侧视机位
+                        w.ui.append((i, ui))
+                        w.ui_frame = frame
+            sample = by_index.get(i)
+            if sample is None or sample.screen != Screen.BATTLE:
+                continue
+            if i < first:
+                w.before.append(occupied_tiles(self.detector(frame), self.geo.normal))
+            elif w.drop_index is not None and i > w.drop_index:
+                boxes = self.detector(frame)
+                w.after.append((i, occupied_tiles(boxes, self.geo.normal), boxes, frame))
+        return w
+
+    def _examine(
+        self,
+        drop: CostDrop,
+        samples: Sequence[Sample],
+        by_index: dict[int, Sample],
+        deployed: list[Tile],
+        number: int,
+    ) -> Deployment | None:
+        drag_start = self._drag_start(drop, samples)
+        w = self._read_window(drop, drag_start, by_index)
+        drop_index = w.drop_index if w.drop_index is not None else drop.after.index
+        when = self.video.time(drop_index)
+        if drag_start is None and not w.ui:
+            print(f"  {when:.1f} 秒：骤降前没有拖卡界面，不算部署", file=sys.stderr)
+            return None
+
+        # 当时被占用的格子：之前部署过、拖卡前仍检测得到的格子（没有可用画面时按仍被占用处理）。
+        seen_before = set().union(*w.before) if w.before else None
+        occupied = {t for t in deployed if seen_before is None or t in seen_before}
+        allowed = self._deployable - occupied
+
+        # 只用骤降前最后一段连续出现的朝向选择 UI；更早的可能是取消掉的另一次拖卡。
+        run = w.ui[-1:]
+        for item in reversed(w.ui[:-1]):
+            if run[0][0] - item[0] > _UI_RUN_GAP:
+                break
+            run.insert(0, item)
+        ui_center = None
+        if run:
+            xs, ys = zip(*(ui.center for _, ui in run), strict=True)
+            ui_center = (float(np.median(xs)), float(np.median(ys)))
+        primary = tile_candidates(ui_center, self.geo.side, allowed) if ui_center else []
+
+        after_sets = [occ for _, occ, _, _ in w.after]
+        need = 1 if len(after_sets) <= 2 else 2
+        confirmed = {t for t in allowed if sum(t in occ for occ in after_sets) >= need}
+        new_tiles = confirmed - (seen_before or set())
+
+        scores: dict[Tile, float] = {c.value: c.confidence for c in primary}
+        if not primary:
+            for t in new_tiles:
+                scores[t] = _DETECTOR_ONLY / len(new_tiles)
+        else:
+            for t in new_tiles - scores.keys():
+                scores[t] = 0.1
+        if not any(t in confirmed for t in scores):
+            print(f"  {when:.1f} 秒：检测器没有确认候选格上出现干员，不算部署", file=sys.stderr)
+            return None
+        for t in scores:
+            if t not in confirmed:
+                scores[t] *= _UNCONFIRMED
+        total = max(1.0, sum(scores.values()))
+        location = tuple(
+            sorted(
+                (Candidate(t, round(s / total, 3)) for t, s in scores.items() if s / total >= _MIN_CONFIDENCE),
+                key=lambda c: -c.confidence,
+            )
+        )
+        top = location[0].value if location else None
+        others = [c.value for c in location[1:]]
+
+        items = []
+        if w.ui_frame is not None:
+            img = evidence.draw_grid(w.ui_frame, self.geo.side, self.geo.tiles, top, others, ui=w.ui[-1][1])
+            path = evidence.save(self.out_dir, f"deploy-{number:02d}-side.jpg", img)
+            items.append(
+                Evidence(path, "部署前：朝向选择 UI 与侧视机位的格子网格，突出所选格子", self.video.time(w.ui[-1][0]))
+            )
+        shown = next((a for a in w.after if top in a[1]), w.after[0])
+        index, _, boxes, frame = shown
+        img = evidence.draw_grid(frame, self.geo.normal, self.geo.tiles, top, others, boxes=boxes)
+        path = evidence.save(self.out_dir, f"deploy-{number:02d}-grid.jpg", img)
+        items.append(Evidence(path, "部署后：常规机位的格子网格与检测框，突出所选格子", self.video.time(index)))
+
+        event = DeployEvent(
+            video_time=round(when, 3),
+            operator=(),
+            skill=(),
+            elite=(),
+            location=location,
+            direction=(),
+            evidence=tuple(items),
+        )
+        print(f"  {when:.2f} 秒：部署，格子 {list(top) if top else '未定'}", file=sys.stderr)
+        return Deployment(event, top)
