@@ -1,6 +1,8 @@
 from maavideo2copilot.analyze.deploy import Sample, find_cost_drops
-from maavideo2copilot.analyze.pipeline import Scanned, speed_timeline
+from maavideo2copilot.analyze.pipeline import Scanned, guess_stage, speed_timeline
 from maavideo2copilot.analyze.screen import Reading, Screen, SpeedIcon
+from maavideo2copilot.observation import Difficulty
+from maavideo2copilot.resources import StageInfo
 
 
 def costs(*values, side=()) -> list[Sample]:
@@ -59,3 +61,55 @@ def test_speed_toggled_back_and_forth():
 
 def test_no_speed_reading():
     assert speed_timeline(speeds(None, None)) is None
+
+
+STAGES = {
+    "DS-EX-4": [
+        StageInfo("act56side_ex04#f#", "level_ex04", "DS-EX-4", "硬纸箱", 11, 9, "ex04_f.json"),
+        StageInfo("act56side_ex04", "level_ex04", "DS-EX-4", "硬纸箱", 11, 9, "ex04.json"),
+    ],
+    "DS-EX-6": [StageInfo("act56side_ex06", "level_ex06", "DS-EX-6", "另一关", 11, 9, "ex06.json")],
+}
+
+
+class FakeStages:
+    def find_stages(self, code):
+        return STAGES.get(code, [])
+
+
+def opening(*runs) -> list[Scanned]:
+    """runs：(画面状态, 读到的关卡代号, 帧数)。"""
+    samples = []
+    for screen, title, n in runs:
+        for _ in range(n):
+            i = len(samples)
+            cost = 10 if screen in (Screen.BATTLE, Screen.BATTLE_SIDE) else None
+            samples.append(Scanned(i * 6, i * 0.2, Reading(screen, cost=cost, title=title)))
+    return samples
+
+
+def test_stage_comes_from_opening_title_not_earlier_screens():
+    samples = opening(
+        (Screen.TRANSITION, "DS-EX-6", 15),  # 选关画面上读到了另一关的代号
+        (Screen.FORMATION, None, 5),
+        (Screen.TRANSITION, None, 3),
+        (Screen.TRANSITION, "DS-EX-4", 7),  # 开场转场标题
+        (Screen.BATTLE, "DS-EX-4", 3),  # 标题叠在刚出现的战斗画面上
+        (Screen.BATTLE, None, 20),
+    )
+    guess = guess_stage(samples, samples[30], FakeStages())
+    assert [c.value for c in guess.stage] == ["act56side_ex04"]
+    assert guess.stage[0].confidence == 1.0
+    assert guess.title.reading.title == "DS-EX-4"
+    assert {c.value for c in guess.difficulty} == {Difficulty.NORMAL, Difficulty.RAID}
+
+
+def test_stage_evidence_frame_shows_the_winning_code():
+    samples = opening(
+        (Screen.TRANSITION, "DS-EX-6", 2),  # 开场标题的头两帧误读成另一关
+        (Screen.TRANSITION, "DS-EX-4", 8),
+        (Screen.BATTLE, None, 5),
+    )
+    guess = guess_stage(samples, samples[10], FakeStages())
+    assert guess.stage[0].value == "act56side_ex04"
+    assert guess.title.reading.title == "DS-EX-4"

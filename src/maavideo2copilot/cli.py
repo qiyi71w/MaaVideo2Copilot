@@ -6,7 +6,6 @@
 import argparse
 import json
 import os
-import shutil
 import sys
 import tempfile
 from collections.abc import Sequence
@@ -135,19 +134,58 @@ def _finalize(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
-def _output_dir_problem(out: Path, force: bool) -> str | None:
-    if out.exists() and not out.is_dir():
-        return f"输出位置已存在，而且不是目录：{out}"
-    if out.is_dir() and not force and any(out.iterdir()):
-        return f"输出目录不是空的：{out}。加 --force 才会写入（同名文件会被覆盖）。"
-    return None
+class _OutputProblem(Exception):
+    """输出目录不能写；消息是给用户看的原因。"""
+
+
+def _check_output_dir(out: Path, force: bool) -> None:
+    try:
+        if out.exists() and not out.is_dir():
+            raise _OutputProblem(f"输出位置已存在，而且不是目录：{out}")
+        if out.is_dir() and not force and any(out.iterdir()):
+            raise _OutputProblem(f"输出目录不是空的：{out}。加 --force 才会写入（同名文件会被覆盖）。")
+    except OSError as e:
+        raise _OutputProblem(f"无法检查输出目录 {out}：{e}") from None
+
+
+def _publish(staging: Path, out: Path, force: bool) -> None:
+    """把暂存目录里的草稿和证据图写进输出目录。
+
+    先核对冲突，有冲突就什么都不写：同名的子目录是符号链接（不沿链接写到输出目录之外），
+    或者同名位置的类型不对（该是文件的地方是目录，或者反过来）。文件用 _write_new 逐个写入，
+    目标是符号链接时只替换链接本身；不加 force 时不覆盖已有文件。草稿最后写。
+    """
+    _check_output_dir(out, force)
+    entries = sorted(staging.rglob("*"), key=lambda p: (p.name == DRAFT_FILE, p))
+    try:
+        for src in entries:
+            dest = out / src.relative_to(staging)
+            if dest.is_symlink():
+                if src.is_dir():
+                    raise _OutputProblem(f"输出目录里的 {dest} 是符号链接，不会沿链接写入")
+            elif dest.exists() and dest.is_dir() != src.is_dir():
+                kind = "目录" if dest.is_dir() else "文件"
+                raise _OutputProblem(f"输出目录里已有同名的{kind}：{dest}，没有覆盖")
+        out.mkdir(parents=True, exist_ok=True)
+        for src in entries:
+            dest = out / src.relative_to(staging)
+            if src.is_dir():
+                dest.mkdir(exist_ok=True)
+                continue
+            try:
+                _write_new(dest, src.read_bytes(), force)
+            except FileExistsError:
+                raise _OutputProblem(f"输出目录里已经有 {dest}，没有覆盖。加 --force 才会覆盖。") from None
+    except OSError as e:
+        raise _OutputProblem(f"写不了输出目录 {out}：{e}") from None
 
 
 def _analyze(args: argparse.Namespace) -> int:
     path, out = Path(args.video), Path(args.out)
-    problem = _output_dir_problem(out, args.force)
-    if problem is not None:
-        print(f"错误：{problem}")
+    try:
+        _check_output_dir(out, args.force)
+    except _OutputProblem as e:
+        print(f"错误：{e}")
         return EXIT_ERROR
     if not path.is_file():
         print(f"错误：找不到视频文件：{path}")
@@ -172,15 +210,14 @@ def _analyze(args: argparse.Namespace) -> int:
                 print(f"错误：{e}")
                 print("没有写出草稿。")
                 return EXIT_ERROR
-            problem = _output_dir_problem(out, args.force)
-            if problem is not None:
-                print(f"错误：{problem}")
-                return EXIT_ERROR
-            try:
-                shutil.copytree(staging, out, dirs_exist_ok=True)
-            except OSError as e:
-                print(f"错误：写不了输出目录 {out}：{e}")
-                return EXIT_ERROR
+            _publish(Path(staging), out, args.force)
+    except _OutputProblem as e:
+        print(f"错误：{e}")
+        return EXIT_ERROR
+    except OSError as e:
+        print(f"错误：分析时读写临时文件失败：{e}")
+        print("没有写出草稿。")
+        return EXIT_ERROR
     finally:
         video.close()
     deploys = sum(1 for a in draft["copilot"]["actions"] if a.get("type") == "Deploy")

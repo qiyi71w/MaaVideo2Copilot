@@ -122,9 +122,25 @@ class StageGuess:
     title: Scanned  # 用作证据的标题帧
 
 
-def guess_stage(samples: Sequence[Scanned], resources: Resources) -> StageGuess:
-    """按开场标题里读到的关卡代号查关卡总表。"""
-    titled = [s for s in samples if s.reading.title is not None]
+def opening_titles(samples: Sequence[Scanned], start: Scanned) -> list[Scanned]:
+    """开场标题的读数：对局第一个战斗帧之前紧挨着的那段转场画面，以及战斗开始后
+    _TITLE_AFTER_START 秒内叠在战斗画面上的标题。选关画面等更早的画面不算。"""
+    run = []
+    for s in reversed([s for s in samples if s.index < start.index]):
+        if s.reading.screen != Screen.TRANSITION:
+            break
+        run.append(s)
+    after = [
+        s
+        for s in samples
+        if s.index >= start.index and s.time - start.time <= _TITLE_AFTER_START and s.reading.screen in BATTLE_SCREENS
+    ]
+    return [s for s in [*reversed(run), *after] if s.reading.title is not None]
+
+
+def guess_stage(samples: Sequence[Scanned], start: Scanned, resources: Resources) -> StageGuess:
+    """按开场标题里读到的关卡代号查关卡总表。start 是对局的第一个战斗帧。"""
+    titled = opening_titles(samples, start)
     if not titled:
         raise UnsupportedVideo("没有在开场转场画面里读到关卡代号，无法确定关卡")
     found: dict[str, list[StageInfo]] = {}
@@ -144,7 +160,7 @@ def guess_stage(samples: Sequence[Scanned], resources: Resources) -> StageGuess:
     weights: Counter[str] = Counter()
     raid: set[str] = set()
     for code, count in votes.items():
-        bases = {}
+        bases: dict[str, StageInfo] = {}
         for info in found[code]:
             base = info.stage_id.removesuffix(_RAID_SUFFIX)
             bases.setdefault(base, info)
@@ -159,8 +175,12 @@ def guess_stage(samples: Sequence[Scanned], resources: Resources) -> StageGuess:
         difficulty = (Candidate(Difficulty.NORMAL, 0.5), Candidate(Difficulty.RAID, 0.5))
     else:
         difficulty = (Candidate(Difficulty.NORMAL, 1.0),)
-    best = next(s for s in titled if s.reading.title in found)
+    best = next(s for s in titled if s.reading.title in found and top in _bases(found[s.reading.title]))
     return StageGuess(infos, stage, difficulty, best)
+
+
+def _bases(stages: list[StageInfo]) -> set[str]:
+    return {info.stage_id.removesuffix(_RAID_SUFFIX) for info in stages}
 
 
 def stage_geometry(resources: Resources, info: StageInfo) -> StageGeometry:
@@ -180,7 +200,7 @@ def analyze(video: Video, out_dir: Path, source: Source, resources: Resources) -
     start, end = battle_span(samples)
     battle = [s for s in samples if start.index <= s.index < end.index]
 
-    guess = guess_stage(samples, resources)
+    guess = guess_stage(samples, start, resources)
     title_image = evidence.mark_region(video.frame(guess.title.index), TITLE_REGION)
     title_evidence = (
         Evidence(evidence.save(out_dir, "stage-title.jpg", title_image), "开场标题：关卡代号", guess.title.time),
