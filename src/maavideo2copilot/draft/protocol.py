@@ -1,0 +1,174 @@
+"""MAA 作业协议：从固定提交的协议文档读出取值范围，并检查作业是否符合协议。"""
+
+import math
+import re
+from dataclasses import dataclass
+from typing import Any
+
+from maavideo2copilot.resources import ResourceError, Resources
+
+# 时机条件和前置延时。生成的作业不写这些字段（ADR-0002）。
+TIMING_FIELDS = ("kills", "costs", "cost_changes", "cooling", "elapsed_time", "pre_delay")
+
+# 各动作类型（英文名）的必填字段；元组表示其中至少填一个。
+REQUIRED_FIELDS: dict[str, tuple[str | tuple[str, ...], ...]] = {
+    "Deploy": ("name", "location", "direction"),
+    "SkillUsage": ("skill_usage",),
+    "BulletTime": (("name", "location"),),
+    "MoveCamera": ("distance",),
+    "Click": (("rect", "location"),),
+    "Swipe": ("begin", "end"),
+    "SetUnitLocation": ("name", "location"),
+}
+
+_ALTERNATIVES = re.compile(r'^\s*//\s*("[^"]+"(?:\s*\|\s*"[^"]+")+)\s*$', re.MULTILINE)
+_MINIMUM_REQUIRED = re.compile(r'"minimum_required"\s*:\s*"([^"]+)"')
+_VERSION = re.compile(r"v\d+(\.\d+)*(-[0-9A-Za-z.]+)?")
+
+
+@dataclass(frozen=True)
+class CopilotProtocol:
+    minimum_required: str  # 协议文档示例里的版本号
+    action_types: dict[str, str]  # 中英文写法 -> 英文名
+    directions: frozenset[str]  # 中英文写法
+
+
+def parse_protocol(doc: str) -> CopilotProtocol:
+    """从协议文档（docs/zh-cn/protocol/copilot-schema.md）的注释里读出取值列表。"""
+    lists = [re.findall(r'"([^"]+)"', m.group(1)) for m in _ALTERNATIVES.finditer(doc)]
+    version = _MINIMUM_REQUIRED.search(doc)
+    if version is None:
+        raise ResourceError("MAA 作业协议文档里找不到 minimum_required 的示例")
+    return CopilotProtocol(
+        minimum_required=version.group(1),
+        action_types=_aliases(lists, "Deploy"),
+        directions=frozenset(_aliases(lists, "Left")),
+    )
+
+
+def _aliases(lists: list[list[str]], anchor: str) -> dict[str, str]:
+    """找到含 anchor 的英文取值列表；紧接着的等长列表是对应的中文写法。"""
+    for i, names in enumerate(lists):
+        if anchor in names:
+            aliases = {n: n for n in names}
+            if i + 1 < len(lists) and len(lists[i + 1]) == len(names):
+                aliases.update(zip(lists[i + 1], names))
+            return aliases
+    raise ResourceError(f"MAA 作业协议文档里找不到含 {anchor} 的取值列表")
+
+
+def load_protocol(res: Resources) -> CopilotProtocol:
+    return parse_protocol(res.copilot_protocol())
+
+
+def action_type(action: dict[str, Any], protocol: CopilotProtocol) -> str | None:
+    """动作类型的英文名；没写 type 时按协议默认为 Deploy，写了不认识的值时返回 None。"""
+    t = action.get("type", "Deploy")
+    return protocol.action_types.get(t) if isinstance(t, str) else None
+
+
+def is_int(v: Any) -> bool:
+    return isinstance(v, int) and not isinstance(v, bool)
+
+
+def _is_number(v: Any) -> bool:
+    return isinstance(v, int | float) and not isinstance(v, bool) and math.isfinite(v)
+
+
+def _is_name(v: Any) -> bool:
+    return isinstance(v, str) and bool(v.strip())
+
+
+def is_location(v: Any) -> bool:
+    return isinstance(v, list) and len(v) == 2 and all(is_int(c) for c in v)
+
+
+def _is_rect(v: Any) -> bool:
+    """720p 基准的像素矩形 [x, y, 宽, 高]；与 MAA 的解析一致，宽和高不能为 0。"""
+    return isinstance(v, list) and len(v) == 4 and all(is_int(c) for c in v) and v[2] != 0 and v[3] != 0
+
+
+def _check_oper(where: str, oper: Any) -> list[str]:
+    if not isinstance(oper, dict):
+        return [f"{where}：干员条目必须是对象"]
+    issues = []
+    if not _is_name(oper.get("name")):
+        issues.append(f"{where}：name 必须是非空字符串")
+    skill = oper.get("skill")
+    if not (is_int(skill) and 1 <= skill <= 3):
+        issues.append(f"{where}：几技能（skill）必须是 1–3 的整数，现在是 {skill!r}")
+    usage = oper.get("skill_usage")
+    if not (is_int(usage) and 0 <= usage <= 3):
+        issues.append(f"{where}：技能用法（skill_usage）必须是 0–3 的整数，现在是 {usage!r}")
+    return issues
+
+
+def _check_action(where: str, action: Any, protocol: CopilotProtocol) -> list[str]:
+    if not isinstance(action, dict):
+        return [f"{where}：动作必须是对象"]
+    issues = []
+    kind = action_type(action, protocol)
+    if kind is None:
+        issues.append(f"{where}：动作类型 {action.get('type')!r} 不在作业协议里")
+    for required in REQUIRED_FIELDS.get(kind, ()):
+        options = required if isinstance(required, tuple) else (required,)
+        if not any(action.get(f) is not None for f in options):
+            issues.append(f"{where}：{kind} 动作缺少必填字段 {' 或 '.join(options)}")
+    if "name" in action and not _is_name(action["name"]):
+        issues.append(f"{where}：name 必须是非空字符串，现在是 {action['name']!r}")
+    if "location" in action and not is_location(action["location"]):
+        issues.append(f"{where}：location 必须是两个整数 [列, 行]，现在是 {action['location']!r}")
+    if "direction" in action and not (
+        isinstance(action["direction"], str) and action["direction"] in protocol.directions
+    ):
+        issues.append(f"{where}：朝向 {action['direction']!r} 不在作业协议里")
+    for key in ("rect", "begin", "end"):
+        if key in action and not _is_rect(action[key]):
+            issues.append(f"{where}：{key} 必须是四个整数 [x, y, 宽, 高]，宽和高不能为 0，现在是 {action[key]!r}")
+    if "distance" in action and not (
+        isinstance(action["distance"], list) and len(action["distance"]) == 2 and all(map(_is_number, action["distance"]))
+    ):
+        issues.append(f"{where}：distance 必须是两个数 [x, y]，现在是 {action['distance']!r}")
+    if "skill_usage" in action and not (is_int(action["skill_usage"]) and 0 <= action["skill_usage"] <= 3):
+        issues.append(f"{where}：技能用法（skill_usage）必须是 0–3 的整数，现在是 {action['skill_usage']!r}")
+    timing = [f for f in TIMING_FIELDS if f in action]
+    if timing:
+        issues.append(f"{where}：动作里有时机条件 {'、'.join(timing)}，生成的作业只用即时动作")
+    return issues
+
+
+def check_copilot(
+    copilot: dict[str, Any],
+    protocol: CopilotProtocol,
+    action_ids: list[int],
+    oper_ids: list[int],
+) -> list[str]:
+    """按作业协议检查作业。action_ids、oper_ids 是各条目在草稿里的原始下标，用于报告位置。"""
+    issues = []
+    if not _is_name(copilot.get("stage_name")):
+        issues.append("/stage_name：必填，必须是非空字符串")
+    version = copilot.get("minimum_required")
+    if not (isinstance(version, str) and _VERSION.fullmatch(version)):
+        issues.append(f"/minimum_required：必填，必须是 MAA 版本号，例如 v6.7.0，现在是 {version!r}")
+    difficulty = copilot.get("difficulty", 0)
+    if not (is_int(difficulty) and 0 <= difficulty <= 3):
+        issues.append(f"/difficulty：必须是 0–3 的整数，现在是 {difficulty!r}")
+    if not isinstance(copilot.get("doc", {}), dict):
+        issues.append("/doc：必须是对象")
+    for i, oper in zip(oper_ids, copilot.get("opers", [])):
+        issues += _check_oper(f"/opers/{i}", oper)
+    groups = copilot.get("groups", [])
+    if not isinstance(groups, list):
+        issues.append("/groups：必须是数组")
+        groups = []
+    for g, group in enumerate(groups):
+        if not (isinstance(group, dict) and _is_name(group.get("name")) and isinstance(group.get("opers"), list)):
+            issues.append(f"/groups/{g}：群组必须有非空的 name 和 opers 数组")
+            continue
+        if not group["opers"]:
+            issues.append(f"/groups/{g}：群组里至少要有一名干员")
+        for j, oper in enumerate(group["opers"]):
+            issues += _check_oper(f"/groups/{g}/opers/{j}", oper)
+    for i, action in zip(action_ids, copilot["actions"]):
+        issues += _check_action(f"/actions/{i}", action, protocol)
+    return issues

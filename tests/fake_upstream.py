@@ -12,6 +12,17 @@ from maavideo2copilot.resources import upstream as up
 RAID_STAGE_FILE = "act56side_ex04#f#-activities-act56side-level_act56side_ex04.json"
 NORMAL_STAGE_FILE = "act56side_ex04-activities-act56side-level_act56side_ex04.json"
 
+# 定稿测试用到的其他干员：(char_id, 名字, position, profession, 技能数量)。德克萨斯是 MELEE，有 2 个技能。
+# 阿米娅有两种形态：近战 2 个技能，远程 3 个技能。
+OTHER_OPERATORS = [
+    ("char_9101_talulah", "塔露拉", "MELEE", "WARRIOR", 3),
+    ("char_9102_tocka", "冻河", "RANGED", "SUPPORT", 2),
+    ("char_9103_skadi", "斯卡蒂", "MELEE", "WARRIOR", 3),
+    ("char_9104_exusiai", "能天使", "RANGED", "SNIPER", 3),
+    ("char_9105_amiya_guard", "阿米娅", "MELEE", "WARRIOR", 2),
+    ("char_9106_amiya_caster", "阿米娅", "RANGED", "CASTER", 3),
+]
+
 # 工单规定的“最新”：MAA 是 dev-v2 分支，游戏数据是默认分支（GitHub 的 HEAD）。
 # 这里写死，不引用生产代码的常量，改错分支时测试才会失败。
 LATEST_REFS = {
@@ -53,22 +64,53 @@ def _stage_entry(stage_id: str, code: str, filename: str) -> dict:
     }
 
 
+def protocol_doc(tag: str) -> str:
+    """协议文档里定稿要读的部分：动作类型、朝向的取值列表，以及 minimum_required 的示例。"""
+    return f"""# 战斗流程协议 {tag}
+
+```json
+{{
+    "actions": [
+        {{
+            "type": "部署", // 操作类型，可选，默认为 "Deploy"
+            // "Deploy" | "Skill" | "Retreat" | "SpeedUp" | "BulletTime" | "SkillUsage" | "Output" | "SkillDaemon" | "MoveCamera" | "ResetStopwatch" | "Click" | "Swipe" | "SetUnitLocation"
+            // "部署"   |  "技能"  |  "撤退"   | "二倍速"   |  "子弹时间"  |  "技能用法"   | "打印"  |  "摆完挂机" | "移动镜头" | "重置全局计时器" | "点击" | "滑动" | "设置单位坐标"
+            "direction": "左", // 部署干员的干员朝向
+            // "Left" | "Right" | "Up" | "Down" | "None"
+            // "左"   |  "右"   | "上"  | "下"   |  "无"
+        }}
+    ],
+    "minimum_required": "v6.7.0", // 最低要求 maa 版本号
+}}
+```
+"""
+
+
 def maa_files(tag: str) -> dict[str, bytes]:
-    """一个合成的 MAA 提交。tag 写进关卡地图和协议文档，用来区分版本。"""
+    """一个合成的 MAA 提交。tag 写进关卡地图和协议文档，用来区分版本。
+
+    地图 3×2，tiles[行][列]：突袭第 0 行是 不可部署、近战位、远程位，第 1 行是 近战位、近战位、远程位；
+    普通关只有 [0, 0] 不同，是近战位。
+    """
     stages = {f"main_{i:02d}": _stage_entry(f"main_{i:02d}", f"0-{i}", f"main_{i:02d}.json") for i in range(10)}
     stages["act56side_ex04#f#"] = _stage_entry("act56side_ex04#f#", "DS-EX-4", RAID_STAGE_FILE)
     stages["act56side_ex04"] = _stage_entry("act56side_ex04", "DS-EX-4", NORMAL_STAGE_FILE)
-    tile = {"buildableType": 1, "heightType": 0, "tileKey": "tile_road"}
-    stage_map = {
-        "code": "DS-EX-4",
-        "name": f"硬纸箱 {tag}",
-        "stageId": "act56side_ex04#f#",
-        "levelId": "activities/act56side/level_act56side_ex04",
-        "width": 3,
-        "height": 2,
-        "tiles": [[tile] * 3 for _ in range(2)],
-        "view": [[0.0, -7.1, -11.5], [1.2, -7.6, -12.3]],
-    }
+
+    def tile(buildable: int) -> dict:
+        return {"buildableType": buildable, "heightType": 0, "tileKey": "tile_road"}
+
+    def stage_map(stage_id: str, corner: int) -> dict:
+        return {
+            "code": "DS-EX-4",
+            "name": f"硬纸箱 {tag}",
+            "stageId": stage_id,
+            "levelId": "activities/act56side/level_act56side_ex04",
+            "width": 3,
+            "height": 2,
+            "tiles": [[tile(corner), tile(1), tile(2)], [tile(1), tile(1), tile(2)]],
+            "view": [[0.0, -7.1, -11.5], [1.2, -7.6, -12.3]],
+        }
+
     chars = {
         f"char_9{i:02d}_filler": {"name": f"填充{i}", "position": "RANGED", "profession": "SNIPER", "rangeId": ["3-1"]}
         for i in range(10)
@@ -79,16 +121,18 @@ def maa_files(tag: str) -> dict[str, bytes]:
         "profession": "PIONEER",
         "rangeId": ["1-1", "1-1", "1-1"],
     }
+    for char_id, name, position, profession, _ in OTHER_OPERATORS:
+        chars[char_id] = {"name": name, "position": position, "profession": profession, "rangeId": ["1-1"]}
     return {
         up.STAGE_INDEX: _json(stages),
-        up.TILE_DIR + RAID_STAGE_FILE: _json(stage_map),
-        up.TILE_DIR + NORMAL_STAGE_FILE: _json(stage_map),
+        up.TILE_DIR + RAID_STAGE_FILE: _json(stage_map("act56side_ex04#f#", 0)),
+        up.TILE_DIR + NORMAL_STAGE_FILE: _json(stage_map("act56side_ex04", 1)),
         up.BATTLE_DATA: _json({"chars": chars, "ranges": {"1-1": [[0, 0], [1, 0]], "3-1": [[0, 0]]}}),
         up.DETECTOR_MODEL: onnx_bytes(f"det {tag}"),
         up.OCR_DET_MODEL: onnx_bytes(f"ocr-det {tag}"),
         up.OCR_REC_MODEL: onnx_bytes(f"ocr-rec {tag}"),
         up.OCR_KEYS: "\n".join(chr(0x4E00 + i) for i in range(120)).encode(),
-        up.COPILOT_PROTOCOL: f"# 战斗流程协议 {tag}\n".encode(),
+        up.COPILOT_PROTOCOL: protocol_doc(tag).encode(),
     }
 
 
@@ -100,6 +144,10 @@ def gamedata_files(tag: str) -> dict[str, bytes]:
         "skills": [{"skillId": "skcom_charge_cost[3]"}, {"skillId": "skchr_texas_2"}],
     }
     skills = {f"sk_filler_{i}": {"levels": [{"name": f"填充技能{i}"}]} for i in range(10)}
+    for char_id, name, _, _, count in OTHER_OPERATORS:
+        ids = [f"sk_{char_id}_{n}" for n in range(1, count + 1)]
+        chars[char_id] = {"name": name, "skills": [{"skillId": s} for s in ids]}
+        skills.update({s: {"levels": [{"name": s}]} for s in ids})
     skills["skcom_charge_cost[3]"] = {"levels": [{"name": "冲锋号令·γ型"}]}
     skills["skchr_texas_2"] = {"levels": [{"name": f"剑雨 {tag}"}]}
     skills["skchr_amiya2_1"] = {"levels": [{"name": "影霄"}]}

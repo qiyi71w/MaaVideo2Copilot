@@ -1,0 +1,391 @@
+"""定稿：把处理完待确认项的草稿转成作业，并检查作业。
+
+检查分三段，前一段有问题时只报告这一段：
+1. 草稿结构；
+2. 待确认项：都已选定，指向的位置存在；干员表里生成的条目没有被插入、删除、挪动或改名；
+3. 作业：先应用选定值、删除选了删除的动作、清理干员表，再按作业协议和资源做检查。
+"""
+
+import json
+import re
+from collections.abc import Callable
+from typing import Any
+
+from maavideo2copilot.draft.format import ACTION, DELETE, FIELD, FORMAT_VERSION, KEEP
+from maavideo2copilot.draft.protocol import (
+    CopilotProtocol,
+    action_type,
+    check_copilot,
+    is_int,
+    is_location,
+    load_protocol,
+)
+from maavideo2copilot.resources import Operator, Resources, StageMap, open_resources
+from maavideo2copilot.resources.upstream import FULL_SHA
+
+_INDEX = re.compile(r"0|[1-9][0-9]*")
+_ACTION_POINTER = re.compile(r"/actions/(0|[1-9][0-9]*)")
+_RAID_SUFFIX = "#f#"
+
+# 地图格子的 buildableType 允许的干员 position。
+_BUILDABLE = {1: {"MELEE"}, 2: {"RANGED"}, 3: {"MELEE", "RANGED"}}
+_TILE_KIND = {1: "近战位", 2: "远程位", 3: "近战位和远程位"}
+_POSITION = {"MELEE": "近战", "RANGED": "远程"}
+
+# 作业里 role 的写法（不区分大小写）-> 干员数据的 profession，与 MAA 读作业时用的 parse_role_type 一致。
+# MAA 不认识的写法当作没写，不用来筛选形态。
+_ROLE_PROFESSION = {
+    role: role.upper()
+    for role in ("caster", "medic", "pioneer", "sniper", "special", "support", "tank", "warrior")
+}
+
+
+class DraftRejected(Exception):
+    def __init__(self, issues: list[str]):
+        super().__init__(f"定稿检查发现 {len(issues)} 个问题")
+        self.issues = issues
+
+
+def _tokens(pointer: str) -> list[str] | None:
+    if not pointer.startswith("/"):
+        return None
+    return [t.replace("~1", "/").replace("~0", "~") for t in pointer[1:].split("/")]
+
+
+def _locate(doc: Any, pointer: str) -> tuple[Any, Any] | None:
+    """JSON Pointer 指向的（容器, 键）；位置不存在时返回 None。"""
+    tokens = _tokens(pointer)
+    if not tokens:
+        return None
+    node: Any = doc
+    for i, token in enumerate(tokens):
+        if isinstance(node, dict) and token in node:
+            key: Any = token
+        elif isinstance(node, list) and _INDEX.fullmatch(token) and int(token) < len(node):
+            key = int(token)
+        else:
+            return None
+        if i == len(tokens) - 1:
+            return node, key
+        node = node[key]
+    return None
+
+
+def _structure_issues(data: Any) -> list[str]:
+    if not isinstance(data, dict):
+        return ["草稿必须是 JSON 对象"]
+    issues = []
+    if data.get("format") != FORMAT_VERSION:
+        issues.append(f"草稿 /format：不支持的草稿格式版本 {data.get('format')!r}，应为 {FORMAT_VERSION}")
+    copilot = data.get("copilot")
+    if not isinstance(copilot, dict):
+        issues.append("草稿 /copilot：必须是对象")
+    else:
+        if not isinstance(copilot.get("actions"), list):
+            issues.append("草稿 /copilot/actions：必须是数组")
+        if not isinstance(copilot.get("opers", []), list):
+            issues.append("草稿 /copilot/opers：必须是数组")
+    pending = data.get("pending")
+    if not isinstance(pending, list):
+        issues.append("草稿 /pending：必须是数组")
+    else:
+        for i, item in enumerate(pending):
+            if not (
+                isinstance(item, dict)
+                and isinstance(item.get("id"), str)
+                and isinstance(item.get("pointer"), str)
+                and item.get("kind") in (FIELD, ACTION)
+                and "chosen" in item
+            ):
+                issues.append(f"草稿 /pending/{i}：待确认项必须有 id、pointer、kind（field 或 action）和 chosen")
+    resources = data.get("resources")
+    for key in ("maa", "gamedata"):
+        sha = resources.get(key) if isinstance(resources, dict) else None
+        if not (isinstance(sha, str) and FULL_SHA.fullmatch(sha)):
+            issues.append(f"草稿 /resources/{key}：必须是完整的提交 SHA")
+    generated = data.get("generated_opers")
+    if not (isinstance(generated, list) and all(isinstance(n, str) for n in generated)):
+        issues.append("草稿 /generated_opers：必须是干员名的数组")
+    return issues
+
+
+def _pending_issues(copilot: dict[str, Any], pending: list[dict[str, Any]], generated: list[str]) -> list[str]:
+    issues = []
+    # 生成的干员表条目按 generated_opers 的顺序排在最前面；待确认项按下标指向它们。
+    opers = copilot.get("opers", [])
+    for i, name in enumerate(generated):
+        oper = opers[i] if i < len(opers) else None
+        current = oper.get("name") if isinstance(oper, dict) else None
+        if current != name:
+            now = f"现在是 {current}" if isinstance(current, str) else "现在没有这个条目"
+            issues.append(
+                f"作业 /opers/{i}：生成草稿时这里是干员 {name}，{now}。干员表里已有的条目不要插入、删除、挪动或改名；"
+                "新条目加在末尾，用不到的生成条目定稿时会自动删除"
+            )
+    # 一支编队里每名干员只有一个；同名干员的不同形态用条目里的 role 区分，也只占一个条目。
+    seen: dict[str, int] = {}
+    for i, oper in enumerate(opers):
+        name = oper.get("name") if isinstance(oper, dict) else None
+        if not isinstance(name, str):
+            continue
+        if name in seen:
+            issues.append(
+                f"作业 /opers/{i}：干员 {name} 在干员表里已经有条目（/opers/{seen[name]}）；同一名干员只能有一个条目，"
+                "要改几技能、技能用法或形态（role），直接改原来的条目"
+            )
+        else:
+            seen[name] = i
+    for item in pending:
+        label = f"待确认项 {item['id']}（{item['pointer']}）"
+        chosen = item["chosen"]
+        if item["kind"] == FIELD:
+            tokens = _tokens(item["pointer"])
+            if tokens and tokens[0] in ("actions", "opers") and len(tokens) < 3:
+                issues.append(f"{label}：字段型待确认项必须指向某个动作或干员条目里的字段")
+            elif _locate(copilot, item["pointer"]) is None:
+                issues.append(f"{label}：指向的位置在作业里不存在")
+        else:
+            m = _ACTION_POINTER.fullmatch(item["pointer"])
+            if m is None or int(m.group(1)) >= len(copilot["actions"]):
+                issues.append(f"{label}：操作型待确认项必须指向作业里的一个动作")
+            elif chosen is not None and chosen not in (KEEP, DELETE):
+                issues.append(f'{label}：chosen 只能是 "{KEEP}" 或 "{DELETE}"，现在是 {chosen!r}')
+        if chosen is None:
+            issues.append(f"{label}：还没有选定值（chosen 为 null）")
+    return issues
+
+
+def _apply_choices(copilot: dict[str, Any], pending: list[dict[str, Any]]) -> list[str]:
+    """按原始位置写回字段型选定值。动作和干员条目本身不会被替换，所以下标保持不变。"""
+    issues = []
+    for item in pending:
+        if item["kind"] != FIELD:
+            continue
+        target = _locate(copilot, item["pointer"])
+        if target is None:
+            issues.append(
+                f"待确认项 {item['id']}（{item['pointer']}）：写回前面的选定值后这个位置已经不存在；"
+                "两个待确认项不要指向互相包含的位置"
+            )
+            continue
+        container, key = target
+        container[key] = item["chosen"]
+    return issues
+
+
+def _stage_maps(res: Resources, stage_name: Any, difficulty: Any) -> list[StageMap] | str:
+    """作业对应的关卡地图；难度没有限定普通或突袭时两张都返回。找不到时返回原因。"""
+    if not isinstance(stage_name, str) or not stage_name.strip():
+        return []  # 协议检查已经报告
+    found = res.find_stages(stage_name)
+    if not found:
+        return f"资源里找不到关卡 {stage_name!r}；stage_name 请填关卡 id 或关卡代号"
+    bases = sorted({s.stage_id.removesuffix(_RAID_SUFFIX) for s in found})
+    if len(bases) > 1:
+        return f"关卡名 {stage_name!r} 对应多个关卡（{'、'.join(bases)}），请改成关卡 id"
+    base = bases[0]
+    variants = {
+        stage_id: [s for s in res.find_stages(stage_id) if s.stage_id == stage_id]
+        for stage_id in (base, base + _RAID_SUFFIX)
+    }
+    if difficulty == 1:
+        wanted = variants[base]
+    elif difficulty == 2:
+        wanted = variants[base + _RAID_SUFFIX]
+    else:
+        wanted = variants[base] + variants[base + _RAID_SUFFIX]
+    if not wanted:
+        return f"关卡 {base} 没有{'突袭' if difficulty == 2 else '普通'}版本"
+    return [res.stage_map(s) for s in wanted]
+
+
+def _role(*values: Any) -> str | None:
+    """依次看各处写的 role，返回第一个 MAA 认识的 role 对应的 profession；都没有时返回 None。"""
+    for v in values:
+        if isinstance(v, str) and v.lower() in _ROLE_PROFESSION:
+            return _ROLE_PROFESSION[v.lower()]
+    return None
+
+
+class _Semantics:
+    """按资源做的语义检查。同名干员有多种形态时，用 role 筛选；没写 role 时，任一形态同时满足格子类型和几技能即可。"""
+
+    def __init__(self, res: Resources, protocol: CopilotProtocol):
+        self.res = res
+        self.protocol = protocol
+        self.issues: list[str] = []
+        self._operators: dict[str, list[Operator]] = {}
+        self._skill_counts: dict[str, int] = {}
+
+    def forms(self, name: str, profession: str | None) -> list[Operator]:
+        if name not in self._operators:
+            self._operators[name] = self.res.operators(name)
+        return [f for f in self._operators[name] if profession is None or f.profession == profession]
+
+    def skill_count(self, form: Operator) -> int:
+        if form.char_id not in self._skill_counts:
+            self._skill_counts[form.char_id] = len(self.res.skills(form.char_id))
+        return self._skill_counts[form.char_id]
+
+    def check_oper(self, where: str, oper: Any) -> None:
+        if not isinstance(oper, dict) or not isinstance(oper.get("name"), str):
+            return
+        name, skill, role = oper["name"], oper.get("skill"), oper.get("role")
+        forms = self.forms(name, _role(role))
+        if not forms:
+            if self.forms(name, None):
+                self.issues.append(f"{where}：干员 {name} 没有职业为 {role} 的形态")
+            else:
+                self.issues.append(f"{where}：资源里找不到干员 {name}")
+            return
+        count = max(self.skill_count(f) for f in forms)
+        if is_int(skill) and skill > count:
+            self.issues.append(f"{where}：几技能 {skill} 超出干员 {name} 的技能数量 {count}")
+
+    def check(self, copilot: dict[str, Any], action_ids: list[int], oper_ids: list[int]) -> list[str]:
+        opers = copilot.get("opers", [])
+        raw_groups = copilot.get("groups", [])
+        groups = [
+            (g, group)
+            for g, group in enumerate(raw_groups if isinstance(raw_groups, list) else [])
+            if isinstance(group, dict) and isinstance(group.get("name"), str) and isinstance(group.get("opers"), list)
+        ]
+        for i, oper in zip(oper_ids, opers):
+            self.check_oper(f"/opers/{i}", oper)
+        for g, group in groups:
+            for j, oper in enumerate(group["opers"]):
+                self.check_oper(f"/groups/{g}/opers/{j}", oper)
+
+        # 部署名 -> 可能被部署的干员条目：干员表里的同名条目，或群组里的成员。
+        entries: dict[str, list[dict[str, Any]]] = {}
+        for oper in opers:
+            if isinstance(oper, dict) and isinstance(oper.get("name"), str):
+                entries.setdefault(oper["name"], []).append(oper)
+        for _, group in groups:
+            members = [o for o in group["opers"] if isinstance(o, dict) and isinstance(o.get("name"), str)]
+            entries.setdefault(group["name"], []).extend(members)
+
+        maps = _stage_maps(self.res, copilot.get("stage_name"), copilot.get("difficulty"))
+        if isinstance(maps, str):
+            self.issues.append(f"/stage_name：{maps}")
+            maps = []
+        occupied: dict[tuple[int, int], tuple[int, str]] = {}
+        for i, action in zip(action_ids, copilot["actions"]):
+            if not isinstance(action, dict) or action_type(action, self.protocol) != "Deploy":
+                continue
+            where = f"/actions/{i}"
+            name = action.get("name")
+            if not isinstance(name, str):
+                name = None
+            elif name.strip() and name not in entries:
+                self.issues.append(
+                    f"{where}：部署的干员 {name} 不在干员表里；请先在草稿的干员表（copilot.opers）"
+                    "末尾补上这名干员的条目，写明几技能（skill）和技能用法（skill_usage）"
+                )
+            if not is_location(action.get("location")):
+                continue
+            x, y = action["location"]
+            candidates = [
+                (entry, form)
+                for entry in entries.get(name, [])
+                for form in self.forms(entry["name"], _role(action.get("role"), entry.get("role")))
+            ]
+            if not candidates and _role(action.get("role")) and any(self.forms(e["name"], None) for e in entries.get(name, [])):
+                self.issues.append(f"{where}：干员 {name} 没有职业为 {action['role']} 的形态")
+            self.check_tile(where, name, (x, y), maps, candidates)
+            if (x, y) in occupied:
+                j, other = occupied[(x, y)]
+                self.issues.append(f"{where}：格子 [{x}, {y}] 已经被 /actions/{j} 部署的 {other} 占用")
+            else:
+                occupied[(x, y)] = (i, str(name))
+        return self.issues
+
+    def check_tile(
+        self,
+        where: str,
+        name: str | None,
+        cell: tuple[int, int],
+        maps: list[StageMap],
+        candidates: list[tuple[dict[str, Any], Operator]],
+    ) -> None:
+        """格子在地图内、可部署，并且至少有一种（条目, 形态）同时满足格子类型和几技能。"""
+        x, y = cell
+        found: list[str] = []
+        for stage in maps:
+            if not (0 <= x < stage.width and 0 <= y < stage.height):
+                found.append(f"{where}：格子 [{x}, {y}] 在地图外（地图 {stage.width}×{stage.height}）")
+                continue
+            buildable = stage.tiles[y][x].get("buildableType", 0)
+            if buildable not in _BUILDABLE:
+                found.append(f"{where}：格子 [{x}, {y}] 不可部署")
+                continue
+            if not candidates:
+                continue
+            fits = [(e, f) for e, f in candidates if f.position in _BUILDABLE[buildable]]
+            if not fits:
+                kinds = "或".join(_POSITION.get(p, p) for p in sorted({f.position for _, f in candidates}))
+                found.append(f"{where}：格子 [{x}, {y}] 是{_TILE_KIND[buildable]}，{name} 是{kinds}干员")
+            elif not any(not is_int(e.get("skill")) or e["skill"] <= self.skill_count(f) for e, f in fits):
+                count = max(self.skill_count(f) for _, f in fits)
+                skills = "、".join(sorted({str(e.get("skill")) for e, _ in fits}))
+                found.append(
+                    f"{where}：格子 [{x}, {y}] 是{_TILE_KIND[buildable]}，{name} 能部署在这里的形态"
+                    f"只有 {count} 个技能，几技能 {skills} 超出"
+                )
+        self.issues += list(dict.fromkeys(found))
+
+
+def finalize_draft(text: str, open_res: Callable[..., Resources] = open_resources) -> dict[str, Any]:
+    """返回定稿后的作业；检查不通过时抛出 DraftRejected。资源取不到时抛出 ResourceError。"""
+    try:
+        data = json.loads(text)
+    except json.JSONDecodeError as e:
+        raise DraftRejected([f"草稿不是合法的 JSON：第 {e.lineno} 行第 {e.colno} 列，{e.msg}"]) from None
+    except RecursionError:
+        raise DraftRejected(["草稿的 JSON 嵌套层数太多"]) from None
+    issues = _structure_issues(data)
+    if issues:
+        raise DraftRejected(issues)
+    copilot: dict[str, Any] = data["copilot"]
+    pending: list[dict[str, Any]] = data["pending"]
+    generated: list[str] = data["generated_opers"]
+    issues = _pending_issues(copilot, pending, generated)
+    if issues:
+        raise DraftRejected(issues)
+    issues = _apply_choices(copilot, pending)
+    if issues:
+        raise DraftRejected(issues)
+
+    res = open_res(data["resources"]["maa"], data["resources"]["gamedata"])
+    protocol = load_protocol(res)
+
+    # 从后往前删除选了删除的动作。
+    actions: list[Any] = copilot["actions"]
+    action_ids = list(range(len(actions)))
+    doomed = {int(item["pointer"].rsplit("/", 1)[1]) for item in pending if item["kind"] == ACTION and item["chosen"] == DELETE}
+    for index in sorted(doomed, reverse=True):
+        del actions[index]
+        del action_ids[index]
+
+    # 干员表：只删除编译器生成（排在最前面的那些）、已经没有部署动作引用的条目。
+    deployed = {
+        a["name"]
+        for a in actions
+        if isinstance(a, dict) and action_type(a, protocol) == "Deploy" and isinstance(a.get("name"), str)
+    }
+    oper_ids: list[int] = []
+    if "opers" in copilot:
+        kept = []
+        for i, oper in enumerate(copilot["opers"]):
+            name = oper.get("name") if isinstance(oper, dict) else None
+            if i < len(generated) and isinstance(name, str) and name not in deployed:
+                continue
+            kept.append(oper)
+            oper_ids.append(i)
+        copilot["opers"] = kept
+
+    issues = check_copilot(copilot, protocol, action_ids, oper_ids)
+    issues += _Semantics(res, protocol).check(copilot, action_ids, oper_ids)
+    if issues:
+        raise DraftRejected([f"作业 {m}" for m in issues])
+    return copilot
