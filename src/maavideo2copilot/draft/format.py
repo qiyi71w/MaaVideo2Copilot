@@ -11,6 +11,9 @@ ACTION = "action"  # 指向整个动作，候选只有保留和删除；不改�
 KEEP = "keep"
 DELETE = "delete"
 
+# 工具生成的干员表条目带 "generated": true，定稿写出作业时去掉。
+GENERATED = "generated"
+
 
 class EvidenceJSON(TypedDict):
     image: str  # 相对输出目录的图片路径
@@ -53,9 +56,9 @@ class ResourcesJSON(TypedDict):
 
 class DraftJSON(TypedDict):
     format: int
-    copilot: dict[str, Any]  # MAA 作业协议的结构
+    copilot: dict[str, Any]  # MAA 作业协议的结构；生成的干员表条目另带 GENERATED 标记
     pending: list[PendingJSON]
     source: SourceJSON
     resources: ResourcesJSON
-    generated_opers: list[str]  # 由编译器生成的干员表条目（干员名）
+    generated_opers: list[str]  # 生成的干员表条目的干员名，依次对应 copilot.opers 最前面的条目
     evidence: list[list[EvidenceJSON]]  # 下标与 copilot.actions 的原始下标一致

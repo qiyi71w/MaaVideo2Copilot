@@ -9,6 +9,7 @@ from maavideo2copilot.draft.format import (
     DELETE,
     FIELD,
     FORMAT_VERSION,
+    GENERATED,
     KEEP,
     CandidateJSON,
     DraftJSON,
@@ -202,7 +203,7 @@ def compile_draft(
     for i, (name, event) in enumerate(first_deploy.items()):
         skill = b.field(f"/opers/{i}/skill", event.skill, event.evidence)
         b.add(f"/opers/{i}/skill_usage", FIELD, [SKILL_USAGE_REASON], [], event.evidence)
-        opers.append({"name": name, "skill": skill, "skill_usage": None})
+        opers.append({"name": name, "skill": skill, "skill_usage": None, GENERATED: True})
 
     actions.append({"type": "SkillDaemon"})
     evidence.append(_evidence((obs.battle_end,)))

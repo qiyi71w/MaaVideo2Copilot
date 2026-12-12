@@ -11,7 +11,7 @@ import re
 from collections.abc import Callable
 from typing import Any
 
-from maavideo2copilot.draft.format import ACTION, DELETE, FIELD, FORMAT_VERSION, KEEP
+from maavideo2copilot.draft.format import ACTION, DELETE, FIELD, FORMAT_VERSION, GENERATED, KEEP
 from maavideo2copilot.draft.protocol import (
     CopilotProtocol,
     action_type,
@@ -111,30 +111,30 @@ def _structure_issues(data: Any) -> list[str]:
 
 def _pending_issues(copilot: dict[str, Any], pending: list[dict[str, Any]], generated: list[str]) -> list[str]:
     issues = []
-    # 生成的干员表条目按 generated_opers 的顺序排在最前面；待确认项按下标指向它们。
+    # 生成的条目带 generated 标记，按 generated_opers 的顺序排在最前面；待确认项按下标指向它们。
     opers = copilot.get("opers", [])
-    for i, name in enumerate(generated):
+    for i in range(max(len(generated), len(opers))):
         oper = opers[i] if i < len(opers) else None
         current = oper.get("name") if isinstance(oper, dict) else None
-        if current != name:
-            now = f"现在是 {current}" if isinstance(current, str) else "现在没有这个条目"
-            issues.append(
-                f"作业 /opers/{i}：生成草稿时这里是干员 {name}，{now}。干员表里已有的条目不要插入、删除、挪动或改名；"
-                "新条目加在末尾，用不到的生成条目定稿时会自动删除"
-            )
-    # 一支编队里每名干员只有一个；同名干员的不同形态用条目里的 role 区分，也只占一个条目。
-    seen: dict[str, int] = {}
-    for i, oper in enumerate(opers):
-        name = oper.get("name") if isinstance(oper, dict) else None
-        if not isinstance(name, str):
+        marked = isinstance(oper, dict) and oper.get(GENERATED) is True
+        if i >= len(generated):
+            if marked:
+                issues.append(
+                    f"作业 /opers/{i}：只有工具生成的条目带 {GENERATED} 标记；手工加的条目不要写这个字段，也不要复制生成的条目"
+                )
             continue
-        if name in seen:
-            issues.append(
-                f"作业 /opers/{i}：干员 {name} 在干员表里已经有条目（/opers/{seen[name]}）；同一名干员只能有一个条目，"
-                "要改几技能、技能用法或形态（role），直接改原来的条目"
-            )
+        if marked and current == generated[i]:
+            continue
+        if not isinstance(current, str):
+            now = "现在没有这个条目"
+        elif not marked:
+            now = f"现在是一个手工条目（{current}）"
         else:
-            seen[name] = i
+            now = f"现在是 {current}"
+        issues.append(
+            f"作业 /opers/{i}：生成草稿时这里是工具生成的干员 {generated[i]} 的条目，{now}。"
+            "工具生成的条目不要插入、删除、挪动或改名；新条目加在末尾，用不到的生成条目定稿时会自动删除"
+        )
     for item in pending:
         label = f"待确认项 {item['id']}（{item['pointer']}）"
         chosen = item["chosen"]
@@ -152,6 +152,24 @@ def _pending_issues(copilot: dict[str, Any], pending: list[dict[str, Any]], gene
                 issues.append(f'{label}：chosen 只能是 "{KEEP}" 或 "{DELETE}"，现在是 {chosen!r}')
         if chosen is None:
             issues.append(f"{label}：还没有选定值（chosen 为 null）")
+    return issues
+
+
+def _duplicate_opers(opers: list[Any], oper_ids: list[int]) -> list[str]:
+    """一支编队里每名干员只有一个；同名干员的不同形态用条目里的 role 区分，也只占一个条目。"""
+    issues = []
+    seen: dict[str, int] = {}
+    for i, oper in zip(oper_ids, opers):
+        name = oper.get("name") if isinstance(oper, dict) else None
+        if not isinstance(name, str):
+            continue
+        if name in seen:
+            issues.append(
+                f"/opers/{i}：干员 {name} 在干员表里已经有条目（/opers/{seen[name]}）；同一名干员只能有一个条目。"
+                "要调整这名干员，在原来的条目上改：有待确认项指向的字段改对应的 chosen，其他字段直接改"
+            )
+        else:
+            seen[name] = i
     return issues
 
 
@@ -367,7 +385,7 @@ def finalize_draft(text: str, open_res: Callable[..., Resources] = open_resource
         del actions[index]
         del action_ids[index]
 
-    # 干员表：只删除编译器生成（排在最前面的那些）、已经没有部署动作引用的条目。
+    # 干员表：只删除工具生成、已经没有部署动作引用的条目；留下的条目去掉 generated 标记。
     deployed = {
         a["name"]
         for a in actions
@@ -377,14 +395,14 @@ def finalize_draft(text: str, open_res: Callable[..., Resources] = open_resource
     if "opers" in copilot:
         kept = []
         for i, oper in enumerate(copilot["opers"]):
-            name = oper.get("name") if isinstance(oper, dict) else None
-            if i < len(generated) and isinstance(name, str) and name not in deployed:
+            if i < len(generated) and isinstance(oper.get("name"), str) and oper["name"] not in deployed:
                 continue
-            kept.append(oper)
+            kept.append({k: v for k, v in oper.items() if k != GENERATED} if isinstance(oper, dict) else oper)
             oper_ids.append(i)
         copilot["opers"] = kept
 
-    issues = check_copilot(copilot, protocol, action_ids, oper_ids)
+    issues = _duplicate_opers(copilot.get("opers", []), oper_ids)
+    issues += check_copilot(copilot, protocol, action_ids, oper_ids)
     issues += _Semantics(res, protocol).check(copilot, action_ids, oper_ids)
     if issues:
         raise DraftRejected([f"作业 {m}" for m in issues])

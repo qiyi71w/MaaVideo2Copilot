@@ -202,12 +202,12 @@ def test_no_action_carries_timing_conditions():
 def test_elite_never_reaches_the_draft():
     draft = compile_(observe([deploy(18.0, "塔露拉"), deploy(30.0, "德克萨斯")]))
     assert "elite" not in json.dumps(draft)
-    assert all(set(o) == {"name", "skill", "skill_usage"} for o in draft["copilot"]["opers"])
+    assert all(set(o) == {"name", "skill", "skill_usage", "generated"} for o in draft["copilot"]["opers"])
 
 
 def test_skill_usage_is_always_pending_and_skill_takes_top_candidate():
     draft = compile_(observe([deploy(18.0, "塔露拉")]))
-    assert draft["copilot"]["opers"] == [{"name": "塔露拉", "skill": 2, "skill_usage": None}]
+    assert draft["copilot"]["opers"] == [{"name": "塔露拉", "skill": 2, "skill_usage": None, "generated": True}]
     [usage] = items_at(draft, "/opers/0/skill_usage")
     assert usage["kind"] == "field" and usage["candidates"] == []
     assert not items_at(draft, "/opers/0/skill")

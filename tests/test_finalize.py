@@ -171,7 +171,19 @@ REJECTIONS = {
     "timing": (_set(lambda d: action(d, 3), kills=5), "/actions/3：动作里有时机条件 kills"),
     "opers-inserted": (
         lambda d: d["copilot"]["opers"].insert(0, {"name": "斯卡蒂", "skill": 1, "skill_usage": 2}),
-        "作业 /opers/0：生成草稿时这里是干员 塔露拉，现在是 斯卡蒂",
+        "作业 /opers/0：生成草稿时这里是工具生成的干员 塔露拉 的条目，现在是一个手工条目（斯卡蒂）",
+    ),
+    "opers-same-name-inserted": (
+        _all(
+            lambda d: d["copilot"]["opers"].insert(2, {"name": "冻河", "skill": 1, "skill_usage": 1}),
+            _add_item("p6", "/actions/3", "delete", kind="action"),
+            _add_item("p7", "/opers/2/skill_usage", 3),  # 原来的冻河条目的选定值，不能落到插入的条目上
+        ),
+        "作业 /opers/2：生成草稿时这里是工具生成的干员 冻河 的条目，现在是一个手工条目（冻河）",
+    ),
+    "opers-marker-copied": (
+        lambda d: d["copilot"]["opers"].append({"name": "能天使", "skill": 1, "skill_usage": 0, "generated": True}),
+        "作业 /opers/3：只有工具生成的条目带 generated 标记",
     ),
     "duplicate-oper": (
         lambda d: d["copilot"]["opers"].append({"name": "德克萨斯", "role": "pioneer", "skill": 2, "skill_usage": 0}),
@@ -213,6 +225,20 @@ def test_multi_form_operator_passes_when_one_form_fits(tmp_path, draft, index, s
     proc, out = finalize(tmp_path, draft)
     assert proc.returncode == 0, proc.stdout
     assert json.loads(out.read_text("utf-8"))["actions"][index - 1]["name"] == "阿米娅"
+
+
+def test_manual_entry_sharing_a_generated_name_is_kept(tmp_path, draft):
+    # 德克萨斯的两次部署都删除，但仍要她留在编队里：在末尾补一个手工条目。
+    _add_item("p6", "/actions/2", "delete", kind="action")(draft)
+    manual = {"name": "德克萨斯", "role": "pioneer", "skill": 2, "skill_usage": 2}  # 生成条目的选定值是 0
+    draft["copilot"]["opers"].append(manual)
+    proc, out = finalize(tmp_path, draft)
+    assert proc.returncode == 0, proc.stdout
+    assert json.loads(out.read_text("utf-8"))["opers"] == [
+        {"name": "塔露拉", "skill": 3, "skill_usage": 1},
+        {"name": "冻河", "skill": 2, "skill_usage": 0},
+        manual,
+    ]
 
 
 def _switch_texas_to_skadi(draft: dict) -> None:
