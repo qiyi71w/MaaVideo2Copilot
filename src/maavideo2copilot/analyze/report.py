@@ -217,13 +217,11 @@ def _timeline(draft: DraftJSON) -> str:
             by_action.setdefault(i, []).append((item, tokens))
     rows = []
     for i, action in enumerate(actions):
+        # 草稿里没有动作本身的时刻（部署时刻是费用骤降那一帧），只有各条证据的视频时间，写在每张证据图下面。
         items = evidence[i] if i < len(evidence) else []
-        times = [e["video_time"] for e in items if isinstance(e.get("video_time"), int | float)]
-        when = f'<span class="time">{_e(clock(min(times)))}</span>' if times else ""
         fields = _deploy_fields(action) if isinstance(action, dict) and action.get("type") == "Deploy" else ""
-        flagged = " flagged" if i in by_action else ""
         rows.append(
-            f'<li class="action{flagged}" id="a{i + 1}"><div class="when"><span class="n">动作 {i + 1}</span>{when}</div>'
+            f'<li class="action" id="a{i + 1}"><div class="n">动作 {i + 1}</div>'
             f'<div class="body"><h3>{_e(_action_title(action))}</h3>{fields}'
             f"{_pending_links(by_action.get(i, []))}{_evidence(items)}</div></li>"
         )
@@ -382,9 +380,7 @@ figcaption .time { color: var(--ink); font-weight: 600; margin-right: 4px; }
 .timeline { list-style: none; margin: 0; padding: 0; }
 .action { display: grid; grid-template-columns: 112px 1fr; gap: 16px; padding: 20px 0 28px;
   border-top: 1px solid var(--line); scroll-margin-top: 48px; }
-.when { display: flex; flex-direction: column; gap: 2px; }
-.when .n { font-weight: 600; }
-.when .time { color: var(--muted); }
+.action .n { font-weight: 600; line-height: 1.45; }
 .fields { display: flex; flex-wrap: wrap; gap: 4px 32px; margin: 8px 0 0; }
 .fields div, .info div { display: flex; gap: 8px; }
 dt { color: var(--muted); }
@@ -399,7 +395,6 @@ dd { margin: 0; }
   header.page, main { padding-left: 16px; padding-right: 16px; }
   nav { gap: 16px; padding-left: 16px; }
   .action { grid-template-columns: 1fr; gap: 4px; }
-  .when { flex-direction: row; gap: 12px; }
   .candidates { min-width: 0; width: 100%; }
 }
 """
