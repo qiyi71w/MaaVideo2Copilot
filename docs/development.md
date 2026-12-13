@@ -45,7 +45,7 @@ uv run mv2c resources status
 
 ## 用真实视频检查识别
 
-识别部分（画面状态、HUD 读数、信息面板和编队界面的文字、朝向选择 UI、格子投影和检测器）的仓库内测试只覆盖投影公式、黑边裁剪、读数序列的处理，以及把读到的文字对到合成的干员数据上。改动识别代码后，用本地的通关视频跑一遍，并打开输出目录里的证据图，核对格子网格是否与地块对齐、所选格子是否与干员位置一致、信息面板上框出的文字和草稿里的干员、几技能是否一致：
+识别部分（画面状态、HUD 读数、信息面板和编队界面的文字、朝向选择 UI、格子投影和检测器）的仓库内测试只覆盖投影公式、黑边裁剪、读数序列的处理、把读到的文字对到合成的干员数据上，以及在合成的朝向选择 UI 画面上判断朝向。改动识别代码后，用本地的通关视频跑一遍，并打开输出目录里的证据图，核对格子网格是否与地块对齐、所选格子是否与干员位置一致、信息面板上框出的文字和草稿里的干员、几技能是否一致、朝向证据图上标出的方向和画面上的箭头是否一致：
 
 ```bash
 uv run mv2c analyze 通关视频.mp4 --out "$(mktemp -d)/out"
@@ -57,5 +57,5 @@ uv run mv2c analyze 通关视频.mp4 --out "$(mktemp -d)/out"
 
 - `src/maavideo2copilot/cli.py`：命令行入口 `mv2c`
 - `src/maavideo2copilot/resources/`：资源缓存。`upstream.py` 定义两个上游和下载方式，`cache.py` 管理固定版本和缓存目录，`data.py` 提供关卡、干员、技能和模型的查询，`validate.py` 检查下载的文件
-- `src/maavideo2copilot/analyze/`：`mv2c analyze` 的识别流水线。`video.py` 裁黑边、检查画幅并缩放到 1280×720，`screen.py` 判定画面状态并读取费用、倍速、关卡标题、信息面板和编队界面的文字，`ocr.py`、`detector.py` 封装文字识别和干员检测模型，`identity.py` 把读到的干员名、技能名和等级对到干员数据上，`projection.py` 把格子投影到画面上，`direction_ui.py` 找朝向选择 UI，`deploy.py` 识别部署和格子，`evidence.py` 画证据图，`pipeline.py` 把这些串起来生成部署观测和草稿
+- `src/maavideo2copilot/analyze/`：`mv2c analyze` 的识别流水线。`video.py` 裁黑边、检查画幅并缩放到 1280×720，`screen.py` 判定画面状态并读取费用、倍速、关卡标题、信息面板和编队界面的文字，`ocr.py`、`detector.py` 封装文字识别和干员检测模型，`identity.py` 把读到的干员名、技能名和等级对到干员数据上，`projection.py` 把格子投影到画面上，`direction_ui.py` 找朝向选择 UI，`direction.py` 按菱形箭头和攻击范围高亮判断朝向（阈值集中在 `DirectionThresholds`），`deploy.py` 识别部署、格子和朝向，`evidence.py` 画证据图，`pipeline.py` 把这些串起来生成部署观测和草稿
 - `tests/`：pytest 测试

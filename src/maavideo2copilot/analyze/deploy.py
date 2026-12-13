@@ -7,6 +7,7 @@
 干员和几技能读拖卡时左侧的信息面板（见 identity.py）。
 格子的主要依据是朝向选择 UI 的中心在侧视机位下离哪个投影格心最近；部署后用常规机位的检测框复核。
 候选只取可部署、当时没有被占用、格子类型和干员的 position 对得上的格子。
+朝向看朝向选择 UI 最后一段出现的各帧（见 direction.py）。
 """
 
 import math
@@ -19,6 +20,7 @@ import numpy as np
 
 from maavideo2copilot.analyze import evidence
 from maavideo2copilot.analyze.detector import Box, OperatorDetector, occupied_tiles
+from maavideo2copilot.analyze.direction import DEFAULT_DIRECTION_THRESHOLDS, DirectionJudgement, judge_direction
 from maavideo2copilot.analyze.direction_ui import DirectionUi, find_direction_ui
 from maavideo2copilot.analyze.identity import Identifier, Identity
 from maavideo2copilot.analyze.ocr import Text
@@ -31,7 +33,7 @@ from maavideo2copilot.analyze.screen import (
     ScreenReader,
 )
 from maavideo2copilot.analyze.video import Video
-from maavideo2copilot.observation import Candidate, DeployEvent, Evidence
+from maavideo2copilot.observation import Candidate, DeployEvent, Direction, Evidence
 from maavideo2copilot.resources import BUILDABLE_POSITIONS
 
 Tile = tuple[int, int]
@@ -135,7 +137,7 @@ class _Window:
 
     drop_index: int | None = None
     ui: list[tuple[int, DirectionUi]] = field(default_factory=list)
-    ui_frame: np.ndarray | None = None
+    ui_frames: dict[int, np.ndarray] = field(default_factory=dict)  # 找到朝向选择 UI 的各帧
     before: list[set[Tile]] = field(default_factory=list)
     after: list[tuple[int, set[Tile], list[Box], np.ndarray]] = field(default_factory=list)
     panels: list[tuple[int, PanelText]] = field(default_factory=list)  # (帧号, 信息面板读数)
@@ -215,7 +217,7 @@ class DeployFinder:
                     ui = find_direction_ui(frame)
                     if ui is not None and self.reader.side_panel(frame):  # 朝向选择 UI 只出现在侧视机位
                         w.ui.append((i, ui))
-                        w.ui_frame = frame
+                        w.ui_frames[i] = frame
                         panel = True
                 if panel:
                     w.panels.append((i, self.reader.panel(frame)))
@@ -303,15 +305,19 @@ class DeployFinder:
         )
         top = location[0].value if location else None
         others = [c.value for c in location[1:]]
+        direction, direction_evidence = self._direction(w, run, ui_center, top, identity, number)
 
         panel = self._panel_evidence(panels, identity, number)
         items = [panel] if panel else []
-        if w.ui_frame is not None:
-            img = evidence.draw_grid(w.ui_frame, self.geo.side, self.geo.tiles, top, others, ui=w.ui[-1][1])
+        if w.ui:
+            last = w.ui[-1]
+            img = evidence.draw_grid(w.ui_frames[last[0]], self.geo.side, self.geo.tiles, top, others, ui=last[1])
             path = evidence.save(self.out_dir, f"deploy-{number:02d}-side.jpg", img)
             items.append(
-                Evidence(path, "部署前：朝向选择 UI 与侧视机位的格子网格，突出所选格子", self.video.time(w.ui[-1][0]))
+                Evidence(path, "部署前：朝向选择 UI 与侧视机位的格子网格，突出所选格子", self.video.time(last[0]))
             )
+        if direction_evidence is not None:
+            items.append(direction_evidence)
         shown = next((a for a in w.after if top in a[1]), w.after[0])
         index, _, boxes, frame = shown
         img = evidence.draw_grid(frame, self.geo.normal, self.geo.tiles, top, others, boxes=boxes)
@@ -324,10 +330,51 @@ class DeployFinder:
             skill=identity.skill,
             elite=identity.elite,
             location=location,
-            direction=(),
+            direction=direction,
             evidence=tuple(items),
             flags=identity.flags(self.roster),
         )
         name = identity.operator[0].value if identity.operator else "未定"
-        print(f"  {when:.2f} 秒：部署，干员 {name}，格子 {list(top) if top else '未定'}", file=sys.stderr)
+        facing = direction[0].value if direction else "未定"
+        print(
+            f"  {when:.2f} 秒：部署，干员 {name}，格子 {list(top) if top else '未定'}，朝向 {facing}", file=sys.stderr
+        )
         return Deployment(event, top)
+
+    def _direction(
+        self,
+        w: _Window,
+        run: list[tuple[int, DirectionUi]],
+        ui_center: tuple[float, float] | None,
+        tile: Tile | None,
+        identity: Identity,
+        number: int,
+    ) -> tuple[tuple[Candidate[Direction], ...], Evidence | None]:
+        """朝向的候选和证据图。参考帧是朝向选择 UI 最后一段出现的第一帧，之后这一段里的各帧用来找选定的方向。
+        箭头围绕格心统计；还没有格子时围绕菱形中心。"""
+        if not run:
+            return (), None
+        indices = [i for i, _ in run[1:]]
+        center = self.geo.side.get(tile, ui_center)
+        ranges = self.identifier.attack_ranges(identity, self.roster) if tile is not None else ()
+        result = judge_direction(
+            w.ui_frames[run[0][0]], [w.ui_frames[i] for i in indices], center, tile, self.geo.side, ranges
+        )
+        shown = indices[result.chosen[-1]] if result.chosen else run[-1][0]
+        top = result.candidates[0].value if result.candidates else None
+        img = evidence.draw_direction(w.ui_frames[shown], center, DEFAULT_DIRECTION_THRESHOLDS.ring, result, top)
+        path = evidence.save(self.out_dir, f"deploy-{number:02d}-direction.jpg", img)
+        return result.candidates, Evidence(path, _direction_note(result, bool(ranges)), self.video.time(shown))
+
+
+def _direction_note(result: DirectionJudgement, ranges: bool) -> str:
+    if not result.chosen:
+        return "朝向选择 UI：没有检出选定方向后菱形角上的箭头"
+    pixels = "、".join(f"{d.value} {result.arrow_pixels[d]:.0f}" for d in Direction)
+    if not ranges:
+        cross = "干员拿不准或查不到攻击范围，没有用攻击范围高亮核对"
+    elif result.range_direction is None:
+        cross = "攻击范围高亮分不出方向"
+    else:
+        cross = f"攻击范围高亮指向 {result.range_direction.value}"
+    return f"朝向选择 UI：菱形角上的箭头，各方向新增亮白像素（{len(result.chosen)} 个选定帧平均）{pixels}；{cross}"

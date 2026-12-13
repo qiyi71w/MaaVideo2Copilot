@@ -4,7 +4,7 @@
 - 技能名：只在这名干员自己的技能列表里取最接近的，换算成几技能。同名干员有几种形态（如阿米娅）时，
   技能名能区分形态就只用对得上的形态。
 - 精英化：面板上的精英化是图标。和 MAA 的精英化图标模板比对，认得出就取那个阶段；
-  认不出时读图标旁边的等级，按各精英阶段的等级上限排除不可能的阶段。
+  认不出时读图标旁边的等级，按各精英阶段的等级上限排除不可能的阶段。精英化只用来查攻击范围，供朝向交叉验证。
 - 把握程度 = OCR 置信度 × 文字相似度，再在读到的各帧之间取平均。
 
 一帧里读到的文字和任何名字都不像（相似度低于 _MIN_SIMILARITY），按这一帧没读到处理，不计入平均。
@@ -45,6 +45,8 @@ class OperatorCatalog(Protocol):
 
     def max_levels(self, char_id: str) -> tuple[int, ...]: ...
 
+    def attack_range(self, range_id: str) -> tuple[tuple[int, int], ...]: ...
+
 
 def edit_distance(a: str, b: str) -> int:
     previous = list(range(len(b) + 1))
@@ -69,7 +71,7 @@ class Identity:
     operator: tuple[Candidate[str], ...]
     skill: tuple[Candidate[int], ...]  # 几技能，从 1 开始
     elite: tuple[Candidate[int], ...]
-    positions: frozenset[str]  # 把握最高的干员（技能名能区分形态时只算对得上的形态）的 position
+    forms: tuple[Operator, ...]  # 把握最高的干员的形态；技能名能区分形态时只有对得上的形态
     shown: int | None  # 用作证据的那一帧在 panels 里的下标：干员名读得最有把握的一帧，同样有把握时取靠后的
 
     def flags(self, roster: Sequence[str]) -> frozenset[Flag]:
@@ -78,12 +80,28 @@ class Identity:
             return frozenset({Flag.NOT_IN_ROSTER})
         return frozenset()
 
-    def tile_positions(self, roster: Sequence[str]) -> frozenset[str]:
-        """约束格子类型用的 position；空集表示不约束。干员名会列为待确认项（把握不足，或不在编队名单内）时不约束：
+    def known(self, roster: Sequence[str]) -> bool:
+        """干员名不会列为待确认项（把握达标，也不在编队名单外）。只有这时才用干员的数据约束格子、核对朝向：
         按一个拿不准的干员排除格子，可能把真正部署的格子排除掉，连这次部署都认不出来。"""
-        if self.flags(roster) or uncertainty(self.operator, DEFAULT_THRESHOLDS):
+        return not self.flags(roster) and not uncertainty(self.operator, DEFAULT_THRESHOLDS)
+
+    def tile_positions(self, roster: Sequence[str]) -> frozenset[str]:
+        """约束格子类型用的 position；空集表示不约束（干员拿不准时）。"""
+        if not self.known(roster):
             return frozenset()
-        return self.positions
+        return frozenset(form.position for form in self.forms if form.position)
+
+    def range_ids(self, roster: Sequence[str]) -> tuple[str, ...]:
+        """核对朝向用的攻击范围 id：各形态在可能的精英阶段（精英化没有候选时每个阶段）的 rangeId，不重复。
+        干员拿不准时为空，不核对。"""
+        if not self.known(roster):
+            return ()
+        phases = {c.value for c in self.elite}
+        return tuple(
+            dict.fromkeys(
+                rid for form in self.forms for e, rid in enumerate(form.range_ids) if not phases or e in phases
+            )
+        )
 
 
 def _average(reads: Iterable[Text | None], match: Callable[[str], dict]) -> dict:
@@ -143,7 +161,7 @@ class Identifier:
             scores = {name: min(s, _CONFLICT_CAP) for name, s in scores.items()}
         operator = _ranked(scores)
         if not operator:
-            return Identity((), (), (), frozenset(), shown)
+            return Identity((), (), (), (), shown)
         forms = self._forms(operator[0].value, [p.skill for p in panels])
 
         def match_skill(text: str) -> dict[int, float]:
@@ -156,8 +174,7 @@ class Identifier:
 
         skill = _ranked(_average((p.skill for p in panels), match_skill))
         elite = self._elite(panels, forms)
-        positions = frozenset(form.position for form in forms if form.position)
-        return Identity(operator, skill, elite, positions, shown)
+        return Identity(operator, skill, elite, tuple(forms), shown)
 
     def _two_cards(self, panels: Sequence[PanelText]) -> bool:
         """读数里有没有两个互不相像（相似度低于 _MIN_SIMILARITY）、又都读得有把握的干员名。
@@ -199,6 +216,10 @@ class Identifier:
         if best < DEFAULT_THRESHOLDS.min_confidence:
             return forms
         return [f for f, s in zip(forms, scores, strict=True) if s == best]
+
+    def attack_ranges(self, identity: Identity, roster: Sequence[str]) -> tuple[tuple[tuple[int, int], ...], ...]:
+        """核对朝向用的攻击范围（格子偏移，按干员朝右给出），见 Identity.range_ids。"""
+        return tuple(self._catalog.attack_range(rid) for rid in identity.range_ids(roster))
 
     def _elite(self, panels: Sequence[PanelText], forms: list[Operator]) -> tuple[Candidate[int], ...]:
         """先看图标：和某个模板明显最像、而且这个阶段在等级上可能，就取这个阶段，把握是匹配分。

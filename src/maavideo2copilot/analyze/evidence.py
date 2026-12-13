@@ -1,4 +1,4 @@
-"""证据图：在画面上叠加格子网格、所选格子、检测框和读数区域，写成图片。"""
+"""证据图：在画面上叠加格子网格、所选格子、检测框、朝向的扇区和读数区域，写成图片。"""
 
 from collections.abc import Iterable
 from pathlib import Path
@@ -8,7 +8,9 @@ import cv2
 import numpy as np
 
 from maavideo2copilot.analyze.detector import Box
+from maavideo2copilot.analyze.direction import DIRECTIONS, DirectionJudgement
 from maavideo2copilot.analyze.direction_ui import DirectionUi
+from maavideo2copilot.observation import Direction
 
 # BGR。不可部署灰色，近战位绿色，远程位橙色，其他品红。
 _BUILDABLE_COLORS = {0: (140, 140, 140), 1: (60, 200, 60), 2: (0, 150, 255)}
@@ -53,6 +55,37 @@ def draw_grid(
         p = (round(x), round(y))
         cv2.circle(img, p, 22, _SELECTED, 3, cv2.LINE_AA)
         _label(img, f"[{selected[0]},{selected[1]}]", (p[0] + 25, p[1] + 7), _SELECTED, 0.7, 2)
+    return img
+
+
+def draw_direction(
+    frame: np.ndarray,
+    center: tuple[float, float],
+    ring: tuple[float, float],
+    result: DirectionJudgement,
+    top: Direction | None,
+) -> np.ndarray:
+    """画出统计箭头的环形区域和四个扇区，标出各扇区新增的亮白像素，突出把握最高的方向。"""
+    img = frame.copy()
+    c = (round(center[0]), round(center[1]))
+    inner, outer = round(ring[0]), round(ring[1])
+    for r in (inner, outer):
+        cv2.circle(img, c, r, _CANDIDATE, 1, cv2.LINE_AA)
+    for k in range(4):
+        a = np.radians(45 + 90 * k)
+        dx, dy = np.cos(a), -np.sin(a)
+        start = (round(c[0] + inner * dx), round(c[1] + inner * dy))
+        end = (round(c[0] + outer * dx), round(c[1] + outer * dy))
+        cv2.line(img, start, end, _CANDIDATE, 1, cv2.LINE_AA)
+    cv2.drawMarker(img, c, _CANDIDATE, cv2.MARKER_CROSS, 18, 2)
+    for k, d in enumerate(DIRECTIONS):
+        if d == top:
+            # cv2.ellipse 的角度在画面坐标里顺时针计，扇区按逆时针 90k±45 度
+            cv2.ellipse(img, c, (outer, outer), 0, -(90 * k + 45), -(90 * k - 45), _SELECTED, 4, cv2.LINE_AA)
+        a = np.radians(90 * k)
+        x, y = c[0] + (outer + 25) * np.cos(a), c[1] - (outer + 25) * np.sin(a)
+        text = d.value if d not in result.arrow_pixels else f"{d.value} {result.arrow_pixels[d]:.0f}"
+        _label(img, text, (round(x) - 30, round(y) + 5), _SELECTED if d == top else _CANDIDATE, 0.55, 1)
     return img
 
 

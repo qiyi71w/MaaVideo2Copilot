@@ -1,0 +1,220 @@
+"""朝向：合成的朝向选择 UI 画面（菱形、箭头、攻击范围高亮），以及经过草稿编译器的结果。"""
+
+import cv2
+import numpy as np
+import pytest
+
+from maavideo2copilot.analyze.direction import arrow_scores, judge_direction, range_scores, rotate
+from maavideo2copilot.analyze.identity import Identifier
+from maavideo2copilot.analyze.ocr import Text
+from maavideo2copilot.analyze.screen import PanelText
+from maavideo2copilot.draft import compile_draft
+from maavideo2copilot.observation import (
+    Candidate,
+    DeployEvent,
+    DeploymentObservation,
+    Difficulty,
+    Direction,
+    Estimate,
+    Evidence,
+    Source,
+    SpeedState,
+    TimeSpan,
+)
+from maavideo2copilot.resources import Operator, Skill
+
+UP, RIGHT, DOWN, LEFT = Direction.UP, Direction.RIGHT, Direction.DOWN, Direction.LEFT
+
+# 合成的侧视机位格心：11 列 9 行，干员在 (5, 4)。
+SIDE = {(c, r): (200.0 + 90 * c, 100.0 + 70 * r) for c in range(11) for r in range(9)}
+TILE = (5, 4)
+CENTER = SIDE[TILE]
+# 攻击范围（按朝右给出）：前方三格宽、两格深，前后不对称，旋转后四个方向各不相同。
+WIDE = ((0, 0), (1, -1), (1, 0), (1, 1), (2, -1), (2, 0), (2, 1))
+AHEAD = ((0, 0), (1, 0))  # 只有正前方一格
+UNIT = {RIGHT: (1, 0), UP: (0, -1), LEFT: (-1, 0), DOWN: (0, 1)}  # 画面坐标，y 向下
+WHITE, ORANGE = (255, 255, 255), (0, 120, 255)
+
+
+def reference() -> np.ndarray:
+    """菱形刚出现、还没选方向的画面：只有白色菱形的四条边。"""
+    img = np.full((720, 1280, 3), 40, np.uint8)
+    cx, cy = CENTER
+    diamond = np.array([(cx + 170, cy), (cx, cy - 140), (cx - 170, cy), (cx, cy + 140)], np.int32)
+    cv2.polylines(img, [diamond], True, WHITE, 2)
+    return img
+
+
+def with_arrow(img: np.ndarray, direction: Direction, scale: float = 1.0) -> np.ndarray:
+    """在菱形 direction 那个角上画发亮的箭头；scale 缩小箭头（例如被鼠标指针盖住一部分）。"""
+    img = img.copy()
+    ux, uy = UNIT[direction]
+    cx, cy = CENTER
+    tip = (cx + ux * 190, cy + uy * 190)
+    arm = 45 * scale
+    pts = [
+        (tip[0] - ux * arm - uy * arm, tip[1] - uy * arm - ux * arm),
+        tip,
+        (tip[0] - ux * arm + uy * arm, tip[1] - uy * arm + ux * arm),
+    ]
+    cv2.polylines(img, [np.array(pts, np.int32)], False, WHITE, 10)
+    return img
+
+
+def with_range(img: np.ndarray, offsets, direction: Direction) -> np.ndarray:
+    """在攻击范围朝 direction 时覆盖的格子上画橙色高亮（不含干员自己的格子）。"""
+    img = img.copy()
+    for offset in offsets:
+        if tuple(offset) == (0, 0):
+            continue
+        dx, dy = rotate(offset, direction)
+        x, y = SIDE[(TILE[0] + dx, TILE[1] + dy)]
+        cv2.rectangle(img, (round(x) - 14, round(y) - 14), (round(x) + 14, round(y) + 14), ORANGE, -1)
+    return img
+
+
+def chosen_frame(arrow: Direction, highlight: Direction | None = None, offsets=WIDE) -> np.ndarray:
+    img = with_arrow(reference(), arrow)
+    return img if highlight is None else with_range(img, offsets, highlight)
+
+
+def judge(frames, ranges=(WIDE,)):
+    return judge_direction(reference(), frames, CENTER, TILE, SIDE, ranges)
+
+
+def values(candidates):
+    return [c.value for c in candidates]
+
+
+def compile_direction(direction):
+    """一次部署的朝向候选经过草稿编译器，返回 (作业里的朝向, 朝向的待确认项或 None)。"""
+    evidence = (Evidence("deploy-01-direction.jpg", "朝向选择 UI", 18.0),)
+    event = DeployEvent(
+        video_time=18.0,
+        operator=(Candidate("冻河", 0.99),),
+        skill=(Candidate(2, 0.99),),
+        elite=(Candidate(2, 0.97),),
+        location=(Candidate(TILE, 0.99),),
+        direction=direction,
+        evidence=evidence,
+    )
+    observation = DeploymentObservation(
+        source=Source("sample.mp4"),
+        battle=TimeSpan(12.0, 104.0),
+        stage=Estimate((Candidate("act56side_ex04", 1.0),), evidence),
+        difficulty=Estimate((Candidate(Difficulty.RAID, 1.0),), evidence),
+        roster=(),
+        initial_speed=SpeedState(1, evidence),
+        speed_toggles=(),
+        deployments=(event,),
+        battle_end=Evidence("battle-end.jpg", "结算", 104.0),
+    )
+    draft = compile_draft(observation, {"maa": "a" * 40, "gamedata": "b" * 40}, "v6.7.0")
+    pending = [p for p in draft["pending"] if p["pointer"] == "/actions/0/direction"]
+    return draft["copilot"]["actions"][0]["direction"], (pending[0] if pending else None)
+
+
+@pytest.mark.parametrize("direction", [UP, RIGHT, DOWN, LEFT])
+def test_arrow_sector_gives_each_direction(direction):
+    scores = arrow_scores(with_arrow(reference(), direction), reference(), CENTER)
+    assert max(scores, key=scores.get) == direction
+    result = judge([with_arrow(reference(), direction)] * 4, ranges=())
+    assert result.candidates == (Candidate(direction, 1.0),)
+    assert compile_direction(result.candidates) == (direction.value, None)
+
+
+@pytest.mark.parametrize("direction", [UP, RIGHT, DOWN, LEFT])
+def test_attack_range_rotation_matches_each_direction(direction):
+    scores = range_scores(with_range(reference(), WIDE, direction), reference(), TILE, SIDE, [WIDE])
+    assert max(scores, key=scores.get) == direction
+    assert scores[direction] > 0.9
+    assert all(s < 0.5 for d, s in scores.items() if d != direction)
+    # 箭头和范围高亮一致：只给这一个方向，不列为待确认项
+    result = judge([chosen_frame(direction, direction)] * 4)
+    assert result.range_direction == direction
+    assert compile_direction(result.candidates) == (direction.value, None)
+
+
+def test_rotation_keeps_forward_and_side_offsets_consistent():
+    assert [rotate((1, 0), d) for d in (RIGHT, UP, LEFT, DOWN)] == [(1, 0), (0, -1), (-1, 0), (0, 1)]
+    assert [rotate((0, 1), d) for d in (RIGHT, UP, LEFT, DOWN)] == [(0, 1), (1, 0), (0, -1), (-1, 0)]
+
+
+def test_arrow_and_range_disagree_becomes_pending_with_both_directions():
+    result = judge([chosen_frame(UP, RIGHT)] * 4)
+    assert result.range_direction == RIGHT
+    direction, pending = compile_direction(result.candidates)
+    assert pending is not None
+    assert {UP.value, RIGHT.value} <= {c["value"] for c in pending["candidates"]}
+    assert pending["candidates"][0]["value"] == UP.value  # 箭头为主
+    assert direction == UP.value
+
+
+def test_arrow_without_enough_margin_becomes_pending_with_both_sectors():
+    # 两个扇区都新增了亮白像素（例如鼠标指针停在另一个角上），分不开
+    frame = with_arrow(with_arrow(reference(), LEFT), UP, scale=0.8)
+    result = judge([frame] * 4, ranges=())
+    _, pending = compile_direction(result.candidates)
+    assert pending is not None
+    assert {UP.value, LEFT.value} <= {c["value"] for c in pending["candidates"]}
+
+
+def test_arrow_never_chosen_becomes_pending_without_candidates():
+    result = judge([reference()] * 6)
+    assert result.candidates == () and result.chosen == ()
+    direction, pending = compile_direction(result.candidates)
+    assert direction is None
+    assert pending is not None and pending["candidates"] == []
+
+
+def test_default_range_preview_while_dragging_is_not_a_chosen_frame():
+    # 菱形出现后、选定方向前，画面上还留着默认朝向（这里是 Right）的范围预览，但没有箭头
+    preview = with_range(reference(), WIDE, RIGHT)
+    assert judge([preview] * 5).candidates == ()
+    frames = [preview] * 5 + [chosen_frame(UP, UP)] * 3
+    result = judge(frames)
+    assert result.chosen == (5, 6, 7)
+    assert result.range_direction == UP
+    assert compile_direction(result.candidates) == (UP.value, None)
+
+
+# 冻河的合成数据：精英 0、1、2 的攻击范围各不相同。
+RANGES = {"r0": AHEAD, "r1": WIDE, "r2": ((0, 0), (1, 0), (2, 0), (3, 0))}
+
+
+class Catalog:
+    def operator_names(self):
+        return ["冻河"]
+
+    def operators(self, name):
+        return [Operator("char_a", "冻河", "RANGED", "", ("r0", "r1", "r2"))] if name == "冻河" else []
+
+    def skills(self, char_id):
+        return [Skill("s1", "冰河之息"), Skill("s2", "寒潮")]
+
+    def max_levels(self, char_id):
+        return (50, 80, 90)
+
+    def attack_range(self, range_id):
+        return RANGES[range_id]
+
+
+def test_unknown_elite_tries_every_phase_range():
+    identifier = Identifier(Catalog())
+    unknown = identifier.identify([PanelText(Text("冻河", 0.99), Text("寒潮", 0.99), None, ())] * 3)
+    assert unknown.elite == ()
+    assert identifier.attack_ranges(unknown, ()) == (AHEAD, WIDE, RANGES["r2"])
+    # 画面上是精英 1 的范围朝 Up：每个阶段都试，范围高亮和箭头一致
+    result = judge([chosen_frame(UP, UP, WIDE)] * 3, ranges=identifier.attack_ranges(unknown, ()))
+    assert result.range_direction == UP
+    assert result.candidates == (Candidate(UP, 1.0),)
+    # 精英化读得出时只用那个阶段的范围
+    known = identifier.identify([PanelText(Text("冻河", 0.99), Text("寒潮", 0.99), 85, ())] * 3)
+    assert values(known.elite) == [2]
+    assert identifier.attack_ranges(known, ()) == (RANGES["r2"],)
+
+
+def test_uncertain_operator_skips_range_cross_check():
+    identifier = Identifier(Catalog())
+    unsure = identifier.identify([PanelText(Text("冻", 0.6), Text("寒潮", 0.99), None, ())] * 3)
+    assert identifier.attack_ranges(unsure, ()) == ()
