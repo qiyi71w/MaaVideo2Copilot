@@ -8,12 +8,13 @@
 - 把握程度 = OCR 置信度 × 文字相似度，再在读到的各帧之间取平均。
 
 一帧里读到的文字和任何名字都不像（相似度低于 _MIN_SIMILARITY），按这一帧没读到处理，不计入平均。
-调用方只交来真正拖下去的那张卡的读数（见 deploy.final_card）。
+调用方只交来真正拖下去的那张卡的读数（见 deploy.final_card）；分不出时由 one_card 标明。
 """
 
 from collections import Counter, defaultdict
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
+from itertools import combinations
 from typing import Protocol
 
 from maavideo2copilot.analyze.ocr import Text
@@ -30,6 +31,7 @@ _ELITE_MIN_SCORE = 0.8  # 图标与最像的模板的匹配分至少要有这么
 _ELITE_MARGIN = 0.15  # 并且比第二像的模板高出这么多，才算认出了精英化
 _ROSTER_CONFIDENCE = 0.8  # 编队界面上一张卡的读数至少要有这个把握才算这名干员
 _ROSTER_SHARE = 0.5  # 在编队界面这么多比例的帧里都读到，才算进编队名单
+_CONFLICT_CAP = 0.5  # 读数来自两张卡、又分不出拖下去的是哪张时，任一干员名的把握最多这么高
 
 
 class OperatorCatalog(Protocol):
@@ -130,11 +132,16 @@ class Identifier:
         except ResourceError:
             return ()
 
-    def identify(self, panels: Sequence[PanelText]) -> Identity:
-        """panels 是同一张卡在拖卡时各帧的信息面板读数，按时间排列。"""
+    def identify(self, panels: Sequence[PanelText], one_card: bool = True) -> Identity:
+        """panels 是拖卡时各帧的信息面板读数，按时间排列。one_card 为 False 表示读数可能来自不止一张卡
+        （没找到朝向选择 UI，分不出哪些帧是真正拖下去的那张卡）：这时读数里有两个互不相像的干员名都读得有把握，
+        就是换过卡，各名字的把握最多 _CONFLICT_CAP，干员名列为待确认项。"""
         name_score = [p.name.score if p.name else 0.0 for p in panels]
         shown = max(reversed(range(len(panels))), key=lambda k: name_score[k]) if panels else None
-        operator = _ranked(_average((p.name for p in panels), self.match_name))
+        scores = _average((p.name for p in panels), self.match_name)
+        if not one_card and self._two_cards(panels):
+            scores = {name: min(s, _CONFLICT_CAP) for name, s in scores.items()}
+        operator = _ranked(scores)
         if not operator:
             return Identity((), (), (), frozenset(), shown)
         forms = self._forms(operator[0].value, [p.skill for p in panels])
@@ -151,6 +158,18 @@ class Identifier:
         elite = self._elite(panels, forms)
         positions = frozenset(form.position for form in forms if form.position)
         return Identity(operator, skill, elite, positions, shown)
+
+    def _two_cards(self, panels: Sequence[PanelText]) -> bool:
+        """读数里有没有两个互不相像（相似度低于 _MIN_SIMILARITY）、又都读得有把握的干员名。
+        只是读丢了几个字（缄默德克萨斯 → 德克萨斯）的两个名字彼此相像，不算两张卡。"""
+        clear = set()
+        for p in panels:
+            similar = self.match_name(p.name.text) if p.name else {}
+            if similar:
+                name, s = max(similar.items(), key=lambda item: item[1])
+                if p.name.score * s >= DEFAULT_THRESHOLDS.min_confidence:
+                    clear.add(name)
+        return any(similarity(a, b) < _MIN_SIMILARITY for a, b in combinations(sorted(clear), 2))
 
     def _skill_similarity(self, form: Operator, text: str) -> dict[int, float]:
         """读到的技能名与这个形态各技能的相似度（几技能 -> 相似度），只保留不低于 _MIN_SIMILARITY 的。"""

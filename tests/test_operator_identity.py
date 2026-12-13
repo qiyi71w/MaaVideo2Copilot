@@ -189,9 +189,17 @@ def test_switched_card_only_counts_from_the_direction_ui_of_the_final_drag():
     assert identity.operator == (Candidate("塔露拉", 0.99),)
     assert values(identity.skill) == [1]
     # 没找到朝向选择 UI 时用全部读数：混了两张卡，干员名列为待确认项。
-    mixed = Identifier(Catalog()).identify([t for _, t in final_card(reads, None)])
+    ident = Identifier(Catalog())
+    mixed = ident.identify([t for _, t in final_card(reads, None)], one_card=False)
     [item] = pending_at(compile_one(mixed), "/actions/0/name")
     assert {c["value"] for c in item["candidates"]} >= {"冻河", "塔露拉"}
+    # 前一张卡读得多、拖下去的那张只读到一帧，也要列为待确认项。
+    skewed = panels("冻河", "寒潮", frames=11) + panels("塔露拉", "焚烬", frames=1)
+    [item] = pending_at(compile_one(ident.identify(skewed, one_card=False)), "/actions/0/name")
+    assert "塔露拉" in [c["value"] for c in item["candidates"]]
+    # 只是读丢了前缀（相像的名字）不算换卡。
+    truncated = panels("缄默德克萨斯", "暗锋", frames=6) + panels("德克萨斯", "暗锋", frames=1)
+    assert ident.identify(truncated, one_card=False).operator[0].value == "缄默德克萨斯"
 
 
 def test_roster_keeps_names_read_in_most_formation_frames():

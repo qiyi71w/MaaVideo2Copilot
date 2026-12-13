@@ -263,7 +263,7 @@ class DeployFinder:
 
         run = last_ui_run(w.ui)
         panels = final_card(w.panels, run[0][0] if run else None)
-        identity = self.identifier.identify([text for _, text in panels])
+        identity = self.identifier.identify([text for _, text in panels], one_card=bool(run))
 
         # 当时被占用的格子：之前部署过、拖卡前仍检测得到的格子（没有可用画面时按仍被占用处理）。
         seen_before = set().union(*w.before) if w.before else None
