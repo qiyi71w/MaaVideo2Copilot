@@ -72,16 +72,19 @@ def with_arrow(img: np.ndarray, direction: Direction, scale: float = 1.0, tile=T
     return img
 
 
-def with_range(img: np.ndarray, offsets, direction: Direction, tile=TILE) -> np.ndarray:
-    """在攻击范围朝 direction 时覆盖的格子上画橙色高亮（不含干员自己的格子）。"""
+def with_tiles(img: np.ndarray, tiles) -> np.ndarray:
+    """在这些格子上画橙色的攻击范围高亮。"""
     img = img.copy()
-    for offset in offsets:
-        if tuple(offset) == (0, 0):
-            continue
-        dx, dy = rotate(offset, direction)
-        x, y = SIDE[(tile[0] + dx, tile[1] + dy)]
+    for tile in tiles:
+        x, y = SIDE[tile]
         cv2.rectangle(img, (round(x) - 14, round(y) - 14), (round(x) + 14, round(y) + 14), ORANGE, -1)
     return img
+
+
+def with_range(img: np.ndarray, offsets, direction: Direction, tile=TILE) -> np.ndarray:
+    """在攻击范围朝 direction 时覆盖的格子上画橙色高亮（不含干员自己的格子）。"""
+    covered = [(tile[0] + dx, tile[1] + dy) for dx, dy in (rotate(o, direction) for o in offsets if tuple(o) != (0, 0))]
+    return with_tiles(img, covered)
 
 
 def chosen_frame(arrow: Direction, highlight: Direction | None = None, offsets=WIDE) -> np.ndarray:
@@ -136,7 +139,14 @@ def test_arrow_sector_gives_each_direction(direction):
 
 @pytest.mark.parametrize("direction", [UP, RIGHT, DOWN, LEFT])
 def test_attack_range_rotation_matches_each_direction(direction):
-    scores = range_scores(with_range(reference(), WIDE, direction), reference(), TILE, SIDE, [WIDE])
+    # 预期覆盖的格子直接写出来，不经过被测的 rotate()
+    expected = {
+        RIGHT: [(6, 3), (6, 4), (6, 5), (7, 3), (7, 4), (7, 5)],
+        UP: [(4, 3), (5, 3), (6, 3), (4, 2), (5, 2), (6, 2)],
+        LEFT: [(4, 3), (4, 4), (4, 5), (3, 3), (3, 4), (3, 5)],
+        DOWN: [(4, 5), (5, 5), (6, 5), (4, 6), (5, 6), (6, 6)],
+    }
+    scores = range_scores(with_tiles(reference(), expected[direction]), reference(), TILE, SIDE, [WIDE])
     assert max(scores, key=scores.get) == direction
     assert scores[direction] > 0.9
     assert all(s < 0.5 for d, s in scores.items() if d != direction)
@@ -190,7 +200,7 @@ def test_default_range_preview_while_dragging_is_not_a_chosen_frame():
 
 
 # 冻河的合成数据：精英 0、1、2 的攻击范围各不相同。
-RANGES = {"r0": AHEAD, "r1": WIDE, "r2": ((0, 0), (1, 0), (2, 0), (3, 0))}
+RANGES = {"r0": AHEAD, "r1": WIDE, "r2": ((0, 0), (2, 0), (3, 0))}  # 精英 2 只打前方第二、三格
 
 
 class Catalog:
@@ -215,10 +225,12 @@ def test_unknown_elite_tries_every_phase_range():
     unknown = identifier.identify([PanelText(Text("冻河", 0.99), Text("寒潮", 0.99), None, ())] * 3)
     assert unknown.elite == ()
     assert identifier.attack_ranges(unknown, ()) == (AHEAD, WIDE, RANGES["r2"])
-    # 画面上是精英 1 的范围朝 Up：每个阶段都试，范围高亮和箭头一致
-    result = judge([chosen_frame(UP, UP, WIDE)] * 3, ranges=identifier.attack_ranges(unknown, ()))
+    # 画面上是精英 2 的范围朝 Up，只有它能解释这片高亮；箭头朝 Right，两路不一致要列为待确认项
+    frames = [with_arrow(with_diamond(with_range(canvas(), RANGES["r2"], UP)), RIGHT)] * 3
+    result = judge(frames, ranges=identifier.attack_ranges(unknown, ()))
     assert result.range_direction == UP
-    assert result.candidates == (Candidate(UP, 1.0),)
+    _, pending = compile_direction(result.candidates)
+    assert pending is not None and {UP.value, RIGHT.value} <= {c["value"] for c in pending["candidates"]}
     # 精英化读得出时只用那个阶段的范围
     known = identifier.identify([PanelText(Text("冻河", 0.99), Text("寒潮", 0.99), 85, ())] * 3)
     assert values(known.elite) == [2]
