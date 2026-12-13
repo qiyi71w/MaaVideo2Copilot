@@ -22,6 +22,7 @@ from maavideo2copilot.analyze.detector import OperatorDetector
 from maavideo2copilot.analyze.identity import Identifier
 from maavideo2copilot.analyze.ocr import TextRecognizer
 from maavideo2copilot.analyze.projection import tile_centers
+from maavideo2copilot.analyze.report import write_report
 from maavideo2copilot.analyze.screen import (
     BATTLE_SCREENS,
     SPEED_BUTTON_REGION,
@@ -215,7 +216,7 @@ def last_formation(samples: Sequence[Scanned], start: Scanned) -> list[Scanned]:
 
 
 def analyze(video: Video, out_dir: Path, source: Source, resources: Resources, battle: int | None = None) -> dict:
-    """分析一个通关视频，把草稿和证据图写进 out_dir，返回草稿。battle 是 --battle 指定的对局编号（从 1 开始）。
+    """分析一个通关视频，把草稿、报告和证据图写进 out_dir，返回草稿。battle 是 --battle 指定的对局编号（从 1 开始）。
 
     视频或选中的对局不受支持时抛出 UnsupportedVideo；有多个对局又没有指定、或指定的编号不存在时抛出 BattleChoiceNeeded。
     """
@@ -283,6 +284,7 @@ def analyze(video: Video, out_dir: Path, source: Source, resources: Resources, b
     )
     draft = compile_draft(observation, resources.versions, load_protocol(resources).minimum_required)
     (out_dir / DRAFT_FILE).write_text(json.dumps(draft, ensure_ascii=False, indent=2) + "\n", "utf-8")
+    write_report(out_dir, draft)
     return draft
 
 

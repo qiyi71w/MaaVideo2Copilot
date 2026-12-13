@@ -14,6 +14,7 @@ from typing import NoReturn
 
 from maavideo2copilot.analyze import (
     DRAFT_FILE,
+    REPORT_FILE,
     AnalysisError,
     BattleChoiceNeeded,
     UnsupportedVideo,
@@ -229,7 +230,7 @@ def _analyze(args: argparse.Namespace) -> int:
     deploys = sum(1 for a in draft["copilot"]["actions"] if a.get("type") == "Deploy")
     print(f"已写出草稿：{out / DRAFT_FILE}")
     print(f"关卡 {draft['copilot']['stage_name']}，部署动作 {deploys} 个，待确认项 {len(draft['pending'])} 个。")
-    print("处理完待确认项后，用 mv2c finalize 定稿。")
+    print(f"用浏览器打开报告 {out / REPORT_FILE}，对照证据图处理待确认项，再用 mv2c finalize 定稿。")
     return EXIT_OK
 
 

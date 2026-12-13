@@ -1,0 +1,405 @@
+"""报告：把草稿写成一份离线的 HTML（report.html），和草稿、证据图放在同一层，供人逐个处理待确认项。
+
+只读草稿，不重新分析视频。证据按草稿里的通用证据条目（图片、说明、视频时间）原样渲染，新增的证据类型不需要改这里。
+页面不引用任何外部资源：样式内联，图片用相对路径。
+"""
+
+import html
+import json
+from pathlib import Path
+from typing import Any
+from urllib.parse import quote
+
+from maavideo2copilot.analyze.admission import clock
+from maavideo2copilot.draft.format import ACTION, DELETE, KEEP, DraftJSON, EvidenceJSON, PendingJSON
+
+REPORT_FILE = "report.html"
+
+_ACTION_TYPES = {"Deploy": "部署", "SpeedUp": "切换倍速", "SkillDaemon": "摆完挂机（SkillDaemon）"}
+_FIELDS = {"name": "干员", "location": "格子", "direction": "朝向", "skill": "几技能", "skill_usage": "技能用法"}
+_DIRECTIONS = {"Up": "上", "Right": "右", "Down": "下", "Left": "左"}
+_DIFFICULTIES = {1: "普通", 2: "突袭"}
+_SKILL_USAGES = {0: "不自动使用", 1: "好了就用", 2: "使用 X 次", 3: "自动判断使用时机"}
+_OPERATIONS = {KEEP: "保留这个动作", DELETE: "删除这个动作"}
+
+
+def write_report(out_dir: Path, draft: DraftJSON) -> str:
+    """把报告写成 out_dir/report.html，返回相对 out_dir 的路径。"""
+    (out_dir / REPORT_FILE).write_text(render_report(draft), "utf-8")
+    return REPORT_FILE
+
+
+def _e(value: Any) -> str:
+    return html.escape(str(value), quote=True)
+
+
+def _literal(value: Any) -> str:
+    """取值按草稿 JSON 里的写法显示，就是要写进 chosen 的样子。"""
+    return json.dumps(value, ensure_ascii=False, separators=(", ", ": "))
+
+
+def _tokens(pointer: str) -> list[str]:
+    return [t.replace("~1", "/").replace("~0", "~") for t in pointer.split("/")[1:]]
+
+
+def _index(tokens: list[str], key: str) -> int | None:
+    """tokens 是 [key, 下标, ...] 时返回下标。"""
+    if len(tokens) >= 2 and tokens[0] == key and tokens[1].isdigit():
+        return int(tokens[1])
+    return None
+
+
+def _resolve(document: Any, tokens: list[str]) -> Any:
+    for t in tokens:
+        if isinstance(document, list) and t.isdigit() and int(t) < len(document):
+            document = document[int(t)]
+        elif isinstance(document, dict) and t in document:
+            document = document[t]
+        else:
+            return None
+    return document
+
+
+def _gloss(field: str | None, value: Any) -> str | None:
+    """取值的中文含义；没有固定含义时返回 None。field 为 None 表示操作型待确认项。"""
+    if isinstance(value, bool):
+        return None
+    table: dict[Any, str] = {
+        None: _OPERATIONS,
+        "direction": _DIRECTIONS,
+        "difficulty": _DIFFICULTIES,
+        "skill_usage": _SKILL_USAGES,
+    }.get(field, {})
+    try:
+        return table.get(value)
+    except TypeError:  # 不可哈希的取值，例如格子
+        return None
+
+
+def _value(field: str | None, value: Any, literal: bool = True) -> str:
+    """取值和它的中文含义。literal 为真时按 JSON 写法显示（要写进 chosen 的样子），否则字符串不带引号。"""
+    gloss = _gloss(field, value)
+    text = _literal(value) if literal or not isinstance(value, str) else value
+    text = f"<code>{_e(text)}</code>" if literal else _e(text)
+    return f'{text} <span class="gloss">{_e(gloss)}</span>' if gloss else text
+
+
+def _action_title(action: Any) -> str:
+    if not isinstance(action, dict):
+        return "动作"
+    kind = action.get("type")
+    title = _ACTION_TYPES.get(kind, str(kind))
+    if kind == "Deploy":
+        title += f" {action.get('name') or '（干员未定）'}"
+    return title
+
+
+def _action_label(actions: list[Any], i: int) -> str:
+    """“第 N 个动作（部署 塔露拉，格子 [5, 3]）”。"""
+    action = actions[i] if i < len(actions) else None
+    detail = _action_title(action)
+    if isinstance(action, dict) and action.get("type") == "Deploy" and action.get("location") is not None:
+        detail += f"，格子 {_literal(action['location'])}"
+    return f"第 {i + 1} 个动作（{detail}）"
+
+
+def _target(copilot: dict[str, Any], tokens: list[str]) -> str:
+    """待确认项指向哪里，用户能看懂的说法。"""
+    if tokens == ["stage_name"]:
+        return "关卡"
+    if tokens == ["difficulty"]:
+        return "难度"
+    field = _FIELDS.get(tokens[2], tokens[2]) if len(tokens) == 3 else None
+    i = _index(tokens, "actions")
+    if i is not None and len(tokens) in (2, 3):
+        label = _action_label(copilot.get("actions", []), i)
+        return f"{label}的{field}" if field else f"{label}：保留还是删除"
+    i = _index(tokens, "opers")
+    if i is not None and field:
+        oper = _resolve(copilot, ["opers", str(i)])
+        name = oper.get("name") if isinstance(oper, dict) else None
+        return f"干员表第 {i + 1} 项（{name or '干员未定'}）的{field}"
+    return "/" + "/".join(tokens)
+
+
+def _anchor(tokens: list[str]) -> tuple[str, str]:
+    """待确认项在报告里对应的位置：(锚点, 链接文字)。"""
+    i = _index(tokens, "actions")
+    if i is not None:
+        return f"#a{i + 1}", "在时间线里看这个动作"
+    if _index(tokens, "opers") is not None:
+        return "#opers", "在干员表里看"
+    return "#battle", "在对局信息里看"
+
+
+def _evidence(items: list[EvidenceJSON]) -> str:
+    if not items:
+        return '<p class="quiet">没有证据图。</p>'
+    figures = []
+    for item in items:
+        src = _e(quote(str(item.get("image", ""))))
+        note = _e(item.get("note", ""))
+        time = item.get("video_time")
+        stamp = f'<span class="time">{_e(clock(time))}</span> ' if isinstance(time, int | float) else ""
+        figures.append(
+            f'<figure><a href="{src}" target="_blank"><img src="{src}" alt="{note}" loading="lazy"></a>'
+            f"<figcaption>{stamp}{note}</figcaption></figure>"
+        )
+    return f'<div class="evidence">{"".join(figures)}</div>'
+
+
+def _confidence(value: Any) -> str:
+    if isinstance(value, int | float) and not isinstance(value, bool):
+        return f"{value:.2f}"
+    return '<span class="quiet">未给出</span>'
+
+
+def _pending_item(copilot: dict[str, Any], item: PendingJSON) -> str:
+    pid = _e(item["id"])
+    tokens = _tokens(item["pointer"])
+    field = None if item["kind"] == ACTION else (tokens[-1] if tokens else None)
+    href, link = _anchor(tokens)
+    parts = [
+        f'<section class="item" id="{pid}" aria-labelledby="{pid}-h">',
+        f'<div class="item-head"><h3 id="{pid}-h"><span class="pid">{pid}</span>{_e(_target(copilot, tokens))}</h3>',
+        f'<a href="{href}">{link}</a></div>',
+        f'<p class="reason">{_e(item["reason"])}</p>',
+    ]
+    if item["kind"] != ACTION:
+        current = _resolve(copilot, tokens)
+        shown = _value(field, current) if current is not None else '<span class="quiet">空（null）</span>'
+        parts.append(f'<p class="current">草稿里现在填的是 {shown}</p>')
+    if item["candidates"]:
+        rows = "".join(
+            f'<tr><td>{_value(field, c["value"])}</td><td class="num">{_confidence(c.get("confidence"))}</td></tr>'
+            for c in item["candidates"]
+        )
+        parts.append(
+            '<table class="candidates"><thead><tr><th scope="col">候选值</th><th scope="col" class="num">把握程度</th>'
+            f"</tr></thead><tbody>{rows}</tbody></table>"
+        )
+    else:
+        parts.append('<p class="none">没有候选。对照证据图确定取值，按作业里这个字段的格式写进 chosen。</p>')
+    parts.append(_evidence(item["evidence"]))
+    parts.append("</section>")
+    return "".join(parts)
+
+
+def _deploy_fields(action: dict[str, Any]) -> str:
+    rows = []
+    for key in ("location", "direction"):  # 干员名已经写在动作标题里
+        if key not in action:
+            continue
+        value = action[key]
+        shown = _value(key, value, literal=False) if value is not None else '<span class="quiet">未定</span>'
+        rows.append(f"<div><dt>{_FIELDS[key]}</dt><dd>{shown}</dd></div>")
+    return f'<dl class="fields">{"".join(rows)}</dl>' if rows else ""
+
+
+def _pending_links(items: list[tuple[PendingJSON, list[str]]]) -> str:
+    if not items:
+        return ""
+    links = []
+    for item, tokens in items:
+        what = _FIELDS.get(tokens[-1], tokens[-1]) if item["kind"] != ACTION else "保留还是删除"
+        links.append(f'<a href="#{_e(item["id"])}">{_e(item["id"])} {_e(what)}</a>')
+    return f'<p class="flags">待确认：{"、".join(links)}</p>'
+
+
+def _timeline(draft: DraftJSON) -> str:
+    actions = draft["copilot"].get("actions", [])
+    evidence = draft.get("evidence", [])
+    by_action: dict[int, list[tuple[PendingJSON, list[str]]]] = {}
+    for item in draft["pending"]:
+        tokens = _tokens(item["pointer"])
+        i = _index(tokens, "actions")
+        if i is not None:
+            by_action.setdefault(i, []).append((item, tokens))
+    rows = []
+    for i, action in enumerate(actions):
+        items = evidence[i] if i < len(evidence) else []
+        times = [e["video_time"] for e in items if isinstance(e.get("video_time"), int | float)]
+        when = f'<span class="time">{_e(clock(min(times)))}</span>' if times else ""
+        fields = _deploy_fields(action) if isinstance(action, dict) and action.get("type") == "Deploy" else ""
+        flagged = " flagged" if i in by_action else ""
+        rows.append(
+            f'<li class="action{flagged}" id="a{i + 1}"><div class="when"><span class="n">动作 {i + 1}</span>{when}</div>'
+            f'<div class="body"><h3>{_e(_action_title(action))}</h3>{fields}'
+            f"{_pending_links(by_action.get(i, []))}{_evidence(items)}</div></li>"
+        )
+    return f'<ol class="timeline">{"".join(rows)}</ol>'
+
+
+def _optional(value: Any) -> str:
+    return _e(value) if value not in (None, "") else '<span class="quiet">未提供</span>'
+
+
+def _battle_info(draft: DraftJSON) -> str:
+    copilot, source, resources = draft["copilot"], draft["source"], draft["resources"]
+    battle = source.get("battle", {})
+    span = f"{clock(battle['start'])}–{clock(battle['end'])}" if {"start", "end"} <= battle.keys() else "未知"
+    difficulty = copilot.get("difficulty")
+    rows = [
+        ("关卡", f"<code>{_e(copilot.get('stage_name'))}</code>"),
+        ("难度", _value("difficulty", difficulty) if difficulty is not None else '<span class="quiet">未定</span>'),
+        ("作业标题", _e(copilot.get("doc", {}).get("title", ""))),
+        ("视频文件", _e(source.get("video", ""))),
+        ("对局的视频时间段", f'<span class="time">{_e(span)}</span>'),
+        ("BV 号", _optional(source.get("bv"))),
+        ("分 P", _optional(source.get("part"))),
+        ("UP 主", _optional(source.get("up"))),
+        ("最低 MAA 版本", f"<code>{_e(copilot.get('minimum_required', ''))}</code>"),
+        ("MAA 资源提交", f'<code class="sha">{_e(resources.get("maa", ""))}</code>'),
+        ("游戏数据提交", f'<code class="sha">{_e(resources.get("gamedata", ""))}</code>'),
+    ]
+    facts = "".join(f"<div><dt>{k}</dt><dd>{v}</dd></div>" for k, v in rows)
+
+    pending = {item["pointer"]: item["id"] for item in draft["pending"]}
+    oper_rows = []
+    for i, oper in enumerate(copilot.get("opers", [])):
+        cells = []
+        for key in ("skill", "skill_usage"):
+            value = oper.get(key)
+            shown = _value(key, value) if value is not None else '<span class="quiet">未定</span>'
+            pid = pending.get(f"/opers/{i}/{key}")
+            if pid:
+                shown += f' <a href="#{_e(pid)}">{_e(pid)}</a>'
+            cells.append(f"<td>{shown}</td>")
+        oper_rows.append(f"<tr><td>{_e(oper.get('name') or '未定')}</td>{''.join(cells)}</tr>")
+    opers = (
+        '<table class="opers" id="opers"><caption>干员表</caption><thead><tr><th scope="col">干员</th>'
+        f'<th scope="col">几技能</th><th scope="col">技能用法</th></tr></thead><tbody>{"".join(oper_rows)}</tbody></table>'
+        if oper_rows
+        else '<p class="quiet" id="opers">干员表是空的。</p>'
+    )
+    return f'<dl class="info">{facts}</dl>{opers}'
+
+
+def render_report(draft: DraftJSON) -> str:
+    """报告的 HTML。"""
+    copilot = draft["copilot"]
+    pending = draft["pending"]
+    actions = copilot.get("actions", [])
+    stage = copilot.get("stage_name") or "关卡未定"
+    battle = draft["source"].get("battle", {})
+    span = f"对局 {clock(battle['start'])}–{clock(battle['end'])}" if {"start", "end"} <= battle.keys() else ""
+    summary = " · ".join(
+        p
+        for p in (draft["source"].get("video", ""), span, f"待确认项 {len(pending)} 个", f"动作 {len(actions)} 个")
+        if p
+    )
+    if pending:
+        guide = (
+            "逐项对照证据图选定取值：在同一目录的 <code>draft.json</code> 里，找到 <code>pending</code> 中同一 id 的项，"
+            '把取值按候选里的写法填进 <code>chosen</code>；操作型的项填 <code>"keep"</code>（保留）或 '
+            '<code>"delete"</code>（删除）。全部填完后运行 <code>mv2c finalize draft.json --out 作业.json</code>。'
+        )
+        items = "".join(_pending_item(copilot, item) for item in pending)
+    else:
+        guide = "没有待确认项。核对时间线没有问题后，运行 <code>mv2c finalize draft.json --out 作业.json</code>。"
+        items = '<p class="quiet">没有待确认项。</p>'
+    return f"""<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>草稿报告：{_e(stage)}</title>
+<style>{_STYLE}</style>
+</head>
+<body>
+<header class="page">
+<h1>草稿报告：<code>{_e(stage)}</code></h1>
+<p class="summary">{_e(summary)}</p>
+<p class="guide">{guide}</p>
+</header>
+<nav aria-label="报告目录"><a href="#pending">待确认项 <span class="count">{len(pending)}</span></a><a href="#timeline">动作时间线 <span class="count">{len(actions)}</span></a><a href="#battle">对局信息</a></nav>
+<main>
+<section id="pending" aria-labelledby="pending-h"><h2 id="pending-h">待确认项</h2>{items}</section>
+<section id="timeline" aria-labelledby="timeline-h"><h2 id="timeline-h">动作时间线</h2>{_timeline(draft)}</section>
+<section id="battle" aria-labelledby="battle-h"><h2 id="battle-h">对局信息与资源版本</h2>{_battle_info(draft)}</section>
+</main>
+</body>
+</html>
+"""
+
+
+_STYLE = """
+:root {
+  --bg: #f7f6f3; --surface: #ffffff; --ink: #1c2128; --muted: #535c66; --line: #dedad3;
+  --link: #1f5c99; --attention: #a8480b; --attention-soft: #fbefe2;
+  color-scheme: light;
+  font-family: "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", "Source Han Sans SC", system-ui, sans-serif;
+  font-size: 15px; line-height: 1.6; color: var(--ink); background: var(--bg);
+  scrollbar-color: #b9b3a9 var(--bg);
+}
+* { box-sizing: border-box; }
+body { margin: 0; }
+::selection { background: #f3d3b4; color: var(--ink); }
+a { color: var(--link); text-underline-offset: 0.2em; }
+a:hover { color: var(--attention); }
+a:focus-visible { outline: 2px solid var(--attention); outline-offset: 2px; border-radius: 2px; }
+code { font-family: ui-monospace, "SFMono-Regular", Consolas, "Liberation Mono", monospace; font-size: 0.92em; }
+.sha { word-break: break-all; }
+.time, .num, .count, .n { font-variant-numeric: tabular-nums; }
+.quiet { color: var(--muted); }
+header.page, main, nav { max-width: 1180px; margin: 0 auto; padding-left: 24px; padding-right: 24px; }
+header.page { padding-top: 32px; padding-bottom: 8px; }
+h1 { font-size: 1.6rem; line-height: 1.3; margin: 0 0 6px; font-weight: 650; text-wrap: balance; }
+h1 code { font-size: 0.85em; }
+.summary { margin: 0 0 12px; color: var(--muted); }
+.guide { margin: 0; max-width: 72ch; }
+nav { position: sticky; top: 0; z-index: 1; display: flex; gap: 24px; padding-top: 10px; padding-bottom: 10px;
+  background: var(--bg); border-bottom: 1px solid var(--line); max-width: none;
+  padding-left: max(24px, calc((100% - 1180px) / 2 + 24px)); }
+nav a { text-decoration: none; font-weight: 600; }
+nav .count { color: var(--muted); font-weight: 400; margin-left: 2px; }
+main > section { padding-top: 40px; scroll-margin-top: 48px; }
+h2 { font-size: 1.25rem; margin: 0 0 16px; font-weight: 650; }
+h3 { font-size: 1.05rem; margin: 0; font-weight: 600; line-height: 1.45; }
+.item { padding: 20px 0 28px; border-top: 1px solid var(--line); scroll-margin-top: 48px; }
+.item:target, .action:target { background: var(--attention-soft); margin: 0 -12px; padding-left: 12px; padding-right: 12px; }
+.item-head { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: baseline; gap: 4px 16px; }
+.pid { color: var(--attention); font-weight: 700; margin-right: 10px; font-variant-numeric: tabular-nums; }
+.reason { margin: 8px 0 0; max-width: 75ch; }
+.current { margin: 6px 0 0; color: var(--muted); }
+.current code, .candidates code, .fields code { color: var(--ink); }
+.gloss { color: var(--muted); }
+.none { margin: 12px 0 0; color: var(--attention); font-weight: 600; }
+table { border-collapse: collapse; }
+.candidates { margin-top: 12px; min-width: 320px; }
+th, td { text-align: left; padding: 6px 24px 6px 0; border-bottom: 1px solid var(--line); vertical-align: baseline; }
+th { font-weight: 600; font-size: 0.9em; color: var(--muted); }
+th.num, td.num { text-align: right; padding-right: 0; }
+.evidence { display: grid; grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); gap: 16px; margin-top: 16px; }
+.item .evidence { grid-template-columns: repeat(auto-fill, minmax(min(100%, 380px), 1fr)); }
+figure { margin: 0; }
+figure a { display: block; border-radius: 6px; }
+figure img { display: block; width: 100%; aspect-ratio: 16 / 9; object-fit: contain; background: #1c2128;
+  border-radius: 6px; border: 1px solid var(--line); }
+figure a:hover img { border-color: var(--attention); }
+figcaption { margin-top: 6px; font-size: 0.88em; color: var(--muted); line-height: 1.5; }
+figcaption .time { color: var(--ink); font-weight: 600; margin-right: 4px; }
+.timeline { list-style: none; margin: 0; padding: 0; }
+.action { display: grid; grid-template-columns: 112px 1fr; gap: 16px; padding: 20px 0 28px;
+  border-top: 1px solid var(--line); scroll-margin-top: 48px; }
+.when { display: flex; flex-direction: column; gap: 2px; }
+.when .n { font-weight: 600; }
+.when .time { color: var(--muted); }
+.fields { display: flex; flex-wrap: wrap; gap: 4px 32px; margin: 8px 0 0; }
+.fields div, .info div { display: flex; gap: 8px; }
+dt { color: var(--muted); }
+dd { margin: 0; }
+.flags { margin: 8px 0 0; color: var(--attention); font-weight: 600; }
+.flags a { font-weight: 600; }
+.info { display: grid; gap: 8px; margin: 0; }
+.info dt { flex: 0 0 9em; }
+.opers { margin: 32px 0 64px; scroll-margin-top: 48px; }
+.opers caption { text-align: left; font-weight: 600; padding-bottom: 8px; }
+@media (max-width: 640px) {
+  header.page, main { padding-left: 16px; padding-right: 16px; }
+  nav { gap: 16px; padding-left: 16px; }
+  .action { grid-template-columns: 1fr; gap: 4px; }
+  .when { flex-direction: row; gap: 12px; }
+  .candidates { min-width: 0; width: 100%; }
+}
+"""

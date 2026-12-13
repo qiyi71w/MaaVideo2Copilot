@@ -2,6 +2,16 @@
 
 from maavideo2copilot.analyze.admission import BattleChoiceNeeded, battle_list
 from maavideo2copilot.analyze.pipeline import DRAFT_FILE, AnalysisError, analyze
+from maavideo2copilot.analyze.report import REPORT_FILE
 from maavideo2copilot.analyze.video import UnsupportedVideo, Video
 
-__all__ = ["DRAFT_FILE", "AnalysisError", "BattleChoiceNeeded", "UnsupportedVideo", "Video", "analyze", "battle_list"]
+__all__ = [
+    "DRAFT_FILE",
+    "REPORT_FILE",
+    "AnalysisError",
+    "BattleChoiceNeeded",
+    "UnsupportedVideo",
+    "Video",
+    "analyze",
+    "battle_list",
+]

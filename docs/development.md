@@ -57,5 +57,5 @@ uv run mv2c analyze 通关视频.mp4 --out "$(mktemp -d)/out"
 
 - `src/maavideo2copilot/cli.py`：命令行入口 `mv2c`
 - `src/maavideo2copilot/resources/`：资源缓存。`upstream.py` 定义两个上游和下载方式，`cache.py` 管理固定版本和缓存目录，`data.py` 提供关卡、干员、技能和模型的查询，`validate.py` 检查下载的文件
-- `src/maavideo2copilot/analyze/`：`mv2c analyze` 的识别流水线。`video.py` 裁黑边、检查画幅并缩放到 1280×720，扫描时逐帧计算相邻两帧的整体差异，`screen.py` 判定画面状态并读取费用、击杀数、倍速、关卡标题、信息面板和编队界面的文字，`admission.py` 是视频准入：切分对局、标出暂停、检查开局和跳剪、按 `--battle` 选定对局，`ocr.py`、`detector.py` 封装文字识别和干员检测模型，`identity.py` 把读到的干员名、技能名和等级对到干员数据上，`projection.py` 把格子投影到画面上，`direction_ui.py` 找朝向选择 UI，`direction.py` 按菱形箭头和攻击范围高亮判断朝向（阈值集中在 `DirectionThresholds`），`deploy.py` 识别部署、格子和朝向，`evidence.py` 画证据图，`pipeline.py` 把这些串起来生成部署观测和草稿
+- `src/maavideo2copilot/analyze/`：`mv2c analyze` 的识别流水线。`video.py` 裁黑边、检查画幅并缩放到 1280×720，扫描时逐帧计算相邻两帧的整体差异，`screen.py` 判定画面状态并读取费用、击杀数、倍速、关卡标题、信息面板和编队界面的文字，`admission.py` 是视频准入：切分对局、标出暂停、检查开局和跳剪、按 `--battle` 选定对局，`ocr.py`、`detector.py` 封装文字识别和干员检测模型，`identity.py` 把读到的干员名、技能名和等级对到干员数据上，`projection.py` 把格子投影到画面上，`direction_ui.py` 找朝向选择 UI，`direction.py` 按菱形箭头和攻击范围高亮判断朝向（阈值集中在 `DirectionThresholds`），`deploy.py` 识别部署、格子和朝向，`evidence.py` 画证据图，`pipeline.py` 把这些串起来生成部署观测和草稿，`report.py` 只读草稿，把它写成离线的 HTML 报告
 - `tests/`：pytest 测试
