@@ -257,6 +257,14 @@ def test_jump_cut_a_second_before_the_battle_end_is_still_a_jump_cut():
         admit(seq, no_operators)
 
 
+def test_dark_button_at_the_opening_is_not_taken_as_the_battle_end():
+    # 开局时按钮是暗的，之后一直读不出按钮（例如被水印挡住）：战斗中的跳剪照样要发现。
+    seq = frames((T, 10), (B, 3, {"speed_active": False}), (B, 57), (S, 5))
+    seq = at(seq, 40, change=20.0)
+    with pytest.raises(UnsupportedVideo, match="0:07.8–0:08.0"):
+        admit(seq, no_operators)
+
+
 def test_interruption_of_exactly_the_break_does_not_split_a_battle():
     def at30(index, screen, **fields):  # 30 fps 视频的帧号和时间（视频时间取到毫秒）
         if screen == B:

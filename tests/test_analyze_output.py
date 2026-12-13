@@ -1,7 +1,6 @@
 """mv2c analyze 写输出目录的安全性：分析本身用假的实现代替，只看发布结果。"""
 
 import errno
-import io
 import os
 from pathlib import Path
 
@@ -187,25 +186,19 @@ def test_without_hard_links_a_file_appearing_after_the_checks_is_not_overwritten
 
 
 @posix_only
-@pytest.mark.parametrize("replaced", [False, True], ids=["own-file", "replaced-by-someone-else"])
-def test_without_hard_links_a_failed_write_removes_only_the_file_it_created(tmp_path, run, monkeypatch, replaced):
+def test_without_hard_links_or_no_replace_rename_nothing_is_left_behind(tmp_path, run, monkeypatch):
+    # 文件系统连不覆盖的改名也不支持时，照样报错退出，输出目录里不留下写了一半的文件或临时文件。
     no_hard_links(monkeypatch)
 
-    class Failing(io.FileIO):
-        def write(self, data):
-            if replaced:  # 写到一半时，别人把这个位置换成了自己的文件
-                Path(self.name).unlink()
-                Path(self.name).write_bytes(b"user")
-            raise OSError(errno.ENOSPC, "No space left on device")
+    def unsupported(src, dst):
+        raise OSError(errno.EINVAL, "Invalid argument", str(dst))
 
-    monkeypatch.setattr(cli, "open", lambda path, mode: Failing(path, mode.replace("b", "")), raising=False)
+    monkeypatch.setattr(cli, "_rename_noreplace", unsupported)
     out = tmp_path / "out"
     code, stdout = run(out)
     assert code == 1
-    assert "No space left on device" in stdout
-    assert sorted(p.name for p in out.iterdir()) == ([IMAGE] if replaced else [])
-    if replaced:
-        assert (out / IMAGE).read_bytes() == b"user"
+    assert "Invalid argument" in stdout
+    assert list(out.iterdir()) == []
 
 
 def test_multiple_battles_without_choice_list_them_with_exit_4_and_write_nothing(tmp_path, run, monkeypatch):

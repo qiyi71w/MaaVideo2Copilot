@@ -177,17 +177,18 @@ def opening_problem(frames: Sequence[AdmissionFrame], battle: Battle) -> str | N
 
 def _ended(frames: Sequence[AdmissionFrame], battle: Battle) -> int | None:
     """对局结束后的第一帧：对局末尾倍速按钮一直是暗的那一段的开头。对局结束时倍速按钮变暗，“任务完成”横幅同时滑入，
-    之后转入结算。读不出按钮的帧不打断这一段；按钮可点或侧视机位（还在拖卡）说明对局还没结束。没有这一段时返回 None。
+    之后转入结算。读不出按钮的帧不打断这一段。这一段之前要读到过按钮可点或侧视机位（拖卡），说明对局在进行，
+    否则暗着的可能只是开局时的按钮；没有这样的一段时返回 None。
 
     击杀数达到敌人总数不能代替这个信号：有的关卡击杀数满了以后对局还要持续十几秒甚至更久。"""
     ended = None
     for k in range(battle.end, battle.first, -1):
         f = frames[k]
         if f.screen == Screen.BATTLE_SIDE or f.speed_active:
-            break
+            return ended
         if f.speed_active is False:
             ended = k
-    return ended
+    return None
 
 
 def _explained(frames: Sequence[AdmissionFrame], battle: Battle, k: int, ended: int | None) -> bool:

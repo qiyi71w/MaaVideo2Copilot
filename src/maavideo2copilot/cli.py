@@ -4,7 +4,8 @@
 """
 
 import argparse
-import contextlib
+import ctypes
+import errno
 import functools
 import json
 import os
@@ -90,10 +91,10 @@ def _resources_update(args: argparse.Namespace) -> int:
 
 
 def _write_new(path: Path, data: bytes, force: bool) -> None:
-    """先写同目录的临时文件，写完整后再放到 path，任何情况下都不删除别人的文件。
+    """先写同目录的临时文件，写完整后再放到 path，任何情况下都不删除 path。
 
-    不加 force 时用硬链接发布，path 已存在就失败。文件系统不支持硬链接（如 FAT/exFAT）时，Windows 上改用不覆盖的
-    rename；其他系统上改为独占创建 path 直接写入，见 _create_new。
+    不加 force 时用硬链接发布，path 已存在就失败。文件系统不支持硬链接（如 FAT/exFAT）时改用不覆盖的改名：
+    Windows 上用 rename，其他系统上见 _rename_noreplace。
     """
     fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
     try:
@@ -110,25 +111,31 @@ def _write_new(path: Path, data: bytes, force: bool) -> None:
             if os.name == "nt":
                 os.rename(tmp, path)  # Windows 的 rename 在目标已存在时失败
             else:
-                _create_new(path, data)
+                _rename_noreplace(tmp, path)
     finally:
         Path(tmp).unlink(missing_ok=True)
 
 
-def _create_new(path: Path, data: bytes) -> None:
-    """独占创建 path 并写入 data，path 已存在时抛出 FileExistsError。写到一半出错时删掉写了一半的文件，
-    但只在 path 仍是这次创建的那个文件时才删。"""
-    created = None
+_AT_FDCWD = -100  # Linux：相对当前目录解析路径
+_RENAME_NOREPLACE = 1  # Linux renameat2：目标已存在时失败
+_RENAME_EXCL = 0x4  # macOS renamex_np：目标已存在时失败
+
+
+def _rename_noreplace(src: str, dst: Path) -> None:
+    """把 src 改名为 dst，dst 已存在时抛出 FileExistsError，不覆盖。Linux 用 renameat2(RENAME_NOREPLACE)，
+    内核的 FAT/exFAT 驱动都支持；macOS 用 renamex_np(RENAME_EXCL)。系统或文件系统不支持时抛出 OSError。"""
+    libc = ctypes.CDLL(None, use_errno=True)
+    old, new = os.fsencode(src), os.fsencode(dst)
     try:
-        with open(path, "xb") as f:
-            created = os.fstat(f.fileno())
-            f.write(data)
-    except BaseException:
-        if created is not None:
-            with contextlib.suppress(OSError):
-                if os.path.samestat(os.lstat(path), created):
-                    path.unlink()
-        raise
+        if sys.platform == "darwin":
+            result = libc.renamex_np(old, new, _RENAME_EXCL)
+        else:
+            result = libc.renameat2(_AT_FDCWD, old, _AT_FDCWD, new, _RENAME_NOREPLACE)
+    except AttributeError:
+        raise OSError(errno.ENOSYS, "这个系统不支持不覆盖的改名", str(dst)) from None
+    if result != 0:
+        code = ctypes.get_errno()
+        raise OSError(code, os.strerror(code), str(dst))
 
 
 def _serialize(copilot: dict) -> bytes:
