@@ -20,15 +20,13 @@ from maavideo2copilot.draft.protocol import (
     is_location,
     load_protocol,
 )
-from maavideo2copilot.resources import Operator, Resources, StageMap, open_resources
+from maavideo2copilot.resources import BUILDABLE_POSITIONS, Operator, Resources, StageMap, open_resources
 from maavideo2copilot.resources.upstream import FULL_SHA
 
 _INDEX = re.compile(r"0|[1-9][0-9]*")
 _ACTION_POINTER = re.compile(r"/actions/(0|[1-9][0-9]*)")
 _RAID_SUFFIX = "#f#"
 
-# 地图格子的 buildableType 允许的干员 position。
-_BUILDABLE = {1: {"MELEE"}, 2: {"RANGED"}, 3: {"MELEE", "RANGED"}}
 _TILE_KIND = {1: "近战位", 2: "远程位", 3: "近战位和远程位"}
 _POSITION = {"MELEE": "近战", "RANGED": "远程"}
 
@@ -334,12 +332,12 @@ class _Semantics:
                 found.append(f"{where}：格子 [{x}, {y}] 在地图外（地图 {stage.width}×{stage.height}）")
                 continue
             buildable = stage.tiles[y][x].get("buildableType", 0)
-            if buildable not in _BUILDABLE:
+            if buildable not in BUILDABLE_POSITIONS:
                 found.append(f"{where}：格子 [{x}, {y}] 不可部署")
                 continue
             if not candidates:
                 continue
-            fits = [(e, f) for e, f in candidates if f.position in _BUILDABLE[buildable]]
+            fits = [(e, f) for e, f in candidates if f.position in BUILDABLE_POSITIONS[buildable]]
             if not fits:
                 kinds = "或".join(_POSITION.get(p, p) for p in sorted({f.position for _, f in candidates}))
                 found.append(f"{where}：格子 [{x}, {y}] 是{_TILE_KIND[buildable]}，{name} 是{kinds}干员")

@@ -11,6 +11,13 @@ from maavideo2copilot.resources import validate
 from maavideo2copilot.resources.cache import ResourceCache
 from maavideo2copilot.resources.errors import ResourceError
 
+# 地图格子的 buildableType 允许的干员 position：1 近战位，2 远程位，3 两种都可以；其他值不可部署。
+BUILDABLE_POSITIONS: dict[int, frozenset[str]] = {
+    1: frozenset({"MELEE"}),
+    2: frozenset({"RANGED"}),
+    3: frozenset({"MELEE", "RANGED"}),
+}
+
 
 @dataclass(frozen=True)
 class StageInfo:
@@ -106,6 +113,11 @@ class Resources:
     def _battle_data(self) -> dict[str, Any]:
         return _load_json(self._maa(up.BATTLE_DATA, validate.battle_data))
 
+    def operator_names(self) -> list[str]:
+        """干员数据里全部干员的名字，不重复。"""
+        chars = self._battle_data["chars"]
+        return list(dict.fromkeys(c["name"] for char_id, c in chars.items() if char_id.startswith("char_")))
+
     def operators(self, name: str) -> list[Operator]:
         """按名字查干员；同名的不同形态（如阿米娅的几种职业）都会返回。"""
         return [
@@ -138,14 +150,16 @@ class Resources:
     def _skill_table(self) -> dict[str, Any]:
         return _load_json(self._gamedata(up.SKILL_TABLE, validate.skill_table))
 
-    def skills(self, char_id: str) -> list[Skill]:
-        """干员的技能列表，按一技能、二技能……排列。"""
+    def _character(self, char_id: str) -> dict[str, Any]:
         try:
-            char = self._characters[char_id]
+            return self._characters[char_id]
         except KeyError:
             raise ResourceError(f"游戏数据里没有干员 {char_id}") from None
+
+    def skills(self, char_id: str) -> list[Skill]:
+        """干员的技能列表，按一技能、二技能……排列。"""
         result = []
-        for entry in char["skills"]:
+        for entry in self._character(char_id)["skills"]:
             skill_id = entry.get("skillId")
             if skill_id is None:
                 continue
@@ -154,6 +168,10 @@ class Resources:
                 raise ResourceError(f"技能表里没有 {char_id} 的技能 {skill_id}")
             result.append(Skill(skill_id=skill_id, name=levels[0]["name"]))
         return result
+
+    def max_levels(self, char_id: str) -> tuple[int, ...]:
+        """干员各精英阶段的等级上限，按精英 0、精英 1……排列。"""
+        return tuple(phase["maxLevel"] for phase in self._character(char_id)["phases"])
 
     def detector_model(self) -> Path:
         """干员检测器 operators_det.onnx。"""

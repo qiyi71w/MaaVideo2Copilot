@@ -7,7 +7,7 @@ from enum import StrEnum
 import cv2
 import numpy as np
 
-from maavideo2copilot.analyze.ocr import TextRecognizer
+from maavideo2copilot.analyze.ocr import Text, TextRecognizer
 
 
 class Screen(StrEnum):
@@ -30,6 +30,15 @@ SPEED_BUTTON_REGION = (1060, 18, 1140, 82)  # 整个倍速按钮，用于证据�
 TITLE_REGION = (300, 330, 980, 440)  # 开场转场画面中央的关卡代号
 SETTLEMENT_REGION = (50, 170, 360, 260)  # 结算画面左侧的“行动结束”
 FORMATION_REGION = (1050, 450, 1170, 505)  # 编队界面右下角的“开始行动”
+# 拖卡时左侧的信息面板
+PANEL_NAME_REGION = (10, 180, 250, 212)  # 干员名
+PANEL_LEVEL_REGION = (58, 212, 125, 250)  # 干员名下方“LV”后面的等级；更左边的精英化是图标
+PANEL_SKILL_REGION = (88, 410, 440, 440)  # “技能”页签下的技能名
+# 编队界面每张干员卡底部的干员名：上排 7 张（最后一张是助战），下排 6 张（右边是“开始行动”）。
+_CARD_LEFTS = (108, 262, 417, 572, 727, 881, 1031)
+ROSTER_REGIONS = tuple((x + 5, 325, x + 125, 352) for x in _CARD_LEFTS) + tuple(
+    (x + 5, 615, x + 125, 642) for x in _CARD_LEFTS[:6]
+)
 
 _MIN_SCORE = 0.8
 _KILLS = re.compile(r"\d{1,3}/\d{1,3}")
@@ -37,6 +46,13 @@ _STAGE_CODE = re.compile(r"[0-9A-Z]+(?:-[0-9A-Z]+)+")
 _DASHES = str.maketrans({"—": "-", "–": "-", "－": "-", "_": "-", "一": "-"})
 _DARK_LEVEL = 40  # 整帧平均灰度低于它算暗场
 _ACTIVE_LEVEL = 200  # 倍速箭头最亮处达到它，按钮才是可点的状态
+# 面板文字是白色的；右边透出的战场画面也可能有亮色，只取从左边开始的第一段文字。
+_TEXT_SATURATION = 60  # 文字像素的饱和度上限
+_TEXT_RELATIVE = 0.75  # 文字像素至少有区域内最亮的不饱和像素这么亮（拖卡结束前面板会变暗）
+_TEXT_MIN_LEVEL = 100
+_TEXT_GAP = 12  # 文字中间的空列超过这么多像素，就算这段文字结束了
+_TEXT_MIN_WIDTH = 10  # 窄于它的一段亮列是杂点，不是文字
+_TEXT_PAD = 4
 
 
 @dataclass(frozen=True)
@@ -53,11 +69,38 @@ class Reading:
     cost: int | None = None
     speed: SpeedIcon | None = None  # 只在常规机位读
     title: str | None = None  # 关卡代号，只在要求时读
+    roster: tuple[Text, ...] = ()  # 编队界面上各干员卡的干员名，只在编队界面读
+
+
+@dataclass(frozen=True)
+class PanelText:
+    """拖卡时左侧信息面板上读到的内容；读不出的项为 None。"""
+
+    name: Text | None
+    skill: Text | None
+    level: int | None
 
 
 def _crop(frame: np.ndarray, region: tuple[int, int, int, int]) -> np.ndarray:
     x0, y0, x1, y1 = region
     return frame[y0:y1, x0:x1]
+
+
+def leading_text(image: np.ndarray) -> np.ndarray | None:
+    """一块画面里从左边开始的第一段白色文字；找不到时返回 None。"""
+    hsv = cv2.cvtColor(image, cv2.COLOR_BGR2HSV)
+    grey = hsv[..., 1] <= _TEXT_SATURATION
+    if not grey.any():
+        return None
+    level = max(_TEXT_MIN_LEVEL, _TEXT_RELATIVE * float(hsv[..., 2][grey].max()))
+    cols = np.flatnonzero((grey & (hsv[..., 2] >= level)).sum(axis=0) >= 2)
+    if cols.size == 0:
+        return None
+    breaks = np.flatnonzero(np.diff(cols) > _TEXT_GAP)
+    for start, end in zip((cols[0], *cols[breaks + 1]), (*cols[breaks], cols[-1]), strict=True):
+        if end - start + 1 >= _TEXT_MIN_WIDTH:
+            return image[:, max(0, start - _TEXT_PAD) : end + 1 + _TEXT_PAD]
+    return None
 
 
 def normalize_stage_code(text: str) -> str | None:
@@ -109,6 +152,26 @@ class ScreenReader:
         tabs = self._text(frame, PANEL_TABS_REGION) or ""
         return "技能" in tabs or "天赋" in tabs
 
+    def _line(self, image: np.ndarray | None) -> Text | None:
+        """一行文字的读数，带 OCR 置信度；什么都没读出时返回 None。"""
+        if image is None:
+            return None
+        text = self._ocr(image)
+        return text if text.text.strip() else None
+
+    def panel(self, frame: np.ndarray) -> PanelText:
+        """拖卡时左侧信息面板上的干员名、技能名和等级。"""
+        level = self._text(frame, PANEL_LEVEL_REGION)
+        return PanelText(
+            name=self._line(leading_text(_crop(frame, PANEL_NAME_REGION))),
+            skill=self._line(leading_text(_crop(frame, PANEL_SKILL_REGION))),
+            level=int(level) if level is not None and level.isdigit() and len(level) <= 2 else None,
+        )
+
+    def roster(self, frame: np.ndarray) -> tuple[Text, ...]:
+        """编队界面上各干员卡的干员名；空位和读不出的卡不返回。"""
+        return tuple(t for region in ROSTER_REGIONS if (t := self._line(_crop(frame, region))) is not None)
+
     def read(self, frame: np.ndarray, want_title: bool = False) -> Reading:
         title = self.title(frame) if want_title else None
         cost = self.cost(frame)
@@ -121,7 +184,7 @@ class ScreenReader:
         if "结束" in (self._text(frame, SETTLEMENT_REGION) or ""):
             return Reading(Screen.SETTLEMENT)
         if "开始" in (self._text(frame, FORMATION_REGION) or ""):
-            return Reading(Screen.FORMATION)
+            return Reading(Screen.FORMATION, roster=self.roster(frame))
         if title is not None or cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY).mean() < _DARK_LEVEL:
             return Reading(Screen.TRANSITION, title=title)
         return Reading(Screen.OTHER)

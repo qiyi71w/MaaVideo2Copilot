@@ -1,4 +1,4 @@
-"""analyze 的流水线：视频输入 → 画面状态与 HUD → 关卡 → 倍速 → 部署 → 部署观测 → 草稿。"""
+"""analyze 的流水线：视频输入 → 画面状态与 HUD → 关卡 → 倍速 → 编队名单 → 部署 → 部署观测 → 草稿。"""
 
 import json
 import sys
@@ -10,6 +10,7 @@ from pathlib import Path
 from maavideo2copilot.analyze import evidence
 from maavideo2copilot.analyze.deploy import DeployFinder, Sample, StageGeometry
 from maavideo2copilot.analyze.detector import OperatorDetector
+from maavideo2copilot.analyze.identity import Identifier
 from maavideo2copilot.analyze.ocr import TextRecognizer
 from maavideo2copilot.analyze.projection import tile_centers
 from maavideo2copilot.analyze.screen import (
@@ -40,6 +41,7 @@ _TITLE_AFTER_START = 3.0  # 对局开始后还在读关卡标题的时长（秒�
 # 同一段开场标题相邻两次读数之间最长的空档（秒）。开场标题每个扫描帧都能读出（误读也算读数），
 # 选关画面和开场之间隔着编队界面和黑场，空档远大于这个值。
 _TITLE_GAP = 1.0
+_FORMATION_GAP = 1.0  # 同一段编队界面相邻两个扫描帧之间最长的空档（秒）
 _RAID_SUFFIX = "#f#"
 DRAFT_FILE = "draft.json"
 
@@ -207,6 +209,19 @@ def stage_geometry(resources: Resources, info: StageInfo) -> StageGeometry:
     )
 
 
+def last_formation(samples: Sequence[Scanned], start: Scanned) -> list[Scanned]:
+    """对局开始前最后一段编队界面的扫描帧；相邻两帧相隔超过 _FORMATION_GAP 秒就算另一段。没拍到编队界面时为空。"""
+    run: list[Scanned] = []
+    for s in samples:
+        if s.index >= start.index:
+            break
+        if s.reading.screen == Screen.FORMATION:
+            if run and _seconds(s.time - run[-1].time) > _FORMATION_GAP:
+                run = []
+            run.append(s)
+    return run
+
+
 def analyze(video: Video, out_dir: Path, source: Source, resources: Resources) -> dict:
     """分析一个通关视频，把草稿和证据图写进 out_dir，返回草稿。视频不受支持时抛出 UnsupportedVideo。"""
     ocr = resources.ocr_models()
@@ -248,8 +263,12 @@ def analyze(video: Video, out_dir: Path, source: Source, resources: Resources) -
             for n, t in enumerate(speeds.toggles, 1)
         )
 
+    identifier = Identifier(resources)
+    roster = identifier.roster([s.reading.roster for s in last_formation(samples, start)])
+    _progress(f"编队名单：{'、'.join(roster)}" if roster else "没有读到编队名单，不核对干员是否在编队内")
     geometry = stage_geometry(resources, guess.infos[guess.stage[0].value])
-    finder = DeployFinder(video, reader, OperatorDetector(resources.detector_model()), geometry, out_dir)
+    detector = OperatorDetector(resources.detector_model())
+    finder = DeployFinder(video, reader, detector, geometry, out_dir, identifier, roster)
     deployments = finder.find([Sample(s.index, s.time, s.reading.screen, s.reading.cost) for s in battle])
 
     end_note = (
@@ -260,7 +279,7 @@ def analyze(video: Video, out_dir: Path, source: Source, resources: Resources) -
         battle=TimeSpan(start.time, end.time),
         stage=Estimate(guess.stage, title_evidence),
         difficulty=Estimate(guess.difficulty, title_evidence),
-        roster=(),
+        roster=roster,
         initial_speed=initial_speed,
         speed_toggles=toggles,
         deployments=tuple(deployments),

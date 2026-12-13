@@ -4,8 +4,9 @@
 - 拖卡界面：骤降之前出现过侧视机位（左侧有干员信息面板），或者找到了朝向选择 UI。
 - 检测器：骤降之后的常规机位画面里，候选格上检测到了干员。
 
+干员和几技能读拖卡时左侧的信息面板（见 identity.py）。
 格子的主要依据是朝向选择 UI 的中心在侧视机位下离哪个投影格心最近；部署后用常规机位的检测框复核。
-候选只取可部署、当时没有被占用的格子。
+候选只取可部署、当时没有被占用、格子类型和干员的 position 对得上的格子。
 """
 
 import math
@@ -19,9 +20,18 @@ import numpy as np
 from maavideo2copilot.analyze import evidence
 from maavideo2copilot.analyze.detector import Box, OperatorDetector, occupied_tiles
 from maavideo2copilot.analyze.direction_ui import DirectionUi, find_direction_ui
-from maavideo2copilot.analyze.screen import Screen, ScreenReader
+from maavideo2copilot.analyze.identity import Identifier
+from maavideo2copilot.analyze.screen import (
+    PANEL_LEVEL_REGION,
+    PANEL_NAME_REGION,
+    PANEL_SKILL_REGION,
+    PanelText,
+    Screen,
+    ScreenReader,
+)
 from maavideo2copilot.analyze.video import Video
 from maavideo2copilot.observation import Candidate, DeployEvent, Evidence
+from maavideo2copilot.resources import BUILDABLE_POSITIONS
 
 Tile = tuple[int, int]
 
@@ -36,6 +46,7 @@ _FREE_DISTANCE = 25.0  # 距离在这以内不降低把握
 _UNCONFIRMED = 0.2  # 检测器没有确认的格子，把握乘以这个系数
 _DETECTOR_ONLY = 0.85  # 没找到朝向选择 UI、只靠检测器时的最高把握
 _MIN_CONFIDENCE = 0.01
+_PANEL_EVERY = 3  # 朝向选择 UI 出现的帧里，每隔几帧读一次信息面板
 
 
 @dataclass(frozen=True)
@@ -54,9 +65,13 @@ class StageGeometry:
     normal: dict[Tile, tuple[float, float]]  # 常规机位的投影格心
     side: dict[Tile, tuple[float, float]]  # 侧视机位的投影格心
 
-    def deployable(self) -> set[Tile]:
+    def deployable(self, positions: frozenset[str] = frozenset()) -> set[Tile]:
+        """可部署的格子；给了 position 时，只取格子类型和其中某个 position 对得上的格子。"""
         return {
-            (c, r) for r, row in enumerate(self.tiles) for c, t in enumerate(row) if t.get("buildableType") in (1, 2)
+            (c, r)
+            for r, row in enumerate(self.tiles)
+            for c, t in enumerate(row)
+            if (kinds := BUILDABLE_POSITIONS.get(t.get("buildableType"))) and (not positions or kinds & positions)
         }
 
 
@@ -106,6 +121,8 @@ class _Window:
     ui_frame: np.ndarray | None = None
     before: list[set[Tile]] = field(default_factory=list)
     after: list[tuple[int, set[Tile], list[Box], np.ndarray]] = field(default_factory=list)
+    panels: list[PanelText] = field(default_factory=list)
+    panel_shown: tuple[int, PanelText, np.ndarray] | None = None  # 证据图用的那一帧：干员名读得最有把握的
 
 
 @dataclass(frozen=True)
@@ -122,13 +139,17 @@ class DeployFinder:
         detector: OperatorDetector,
         geometry: StageGeometry,
         out_dir: Path,
+        identifier: Identifier,
+        roster: tuple[str, ...],
     ):
+        """roster 是编队名单，没拍到编队界面时为空。"""
         self.video = video
         self.reader = reader
         self.detector = detector
         self.geo = geometry
         self.out_dir = out_dir
-        self._deployable = geometry.deployable()
+        self.identifier = identifier
+        self.roster = roster
 
     def find(self, samples: Sequence[Sample]) -> list[DeployEvent]:
         """samples 是对局内的扫描结果，按时间排列。"""
@@ -166,18 +187,22 @@ class DeployFinder:
         stop = drop.after.index + round(_AFTER * fps) + 1
         w = _Window()
         for i, frame in self.video.frames(start, stop):
+            sample = by_index.get(i)
             if w.drop_index is None:
                 if drop.before.index < i <= drop.after.index:
                     cost = self.reader.cost(frame)
                     if (cost is not None and cost < drop.before.cost) or i == drop.after.index:
                         w.drop_index = i
                         continue
+                panel = i >= first and sample is not None and sample.screen == Screen.BATTLE_SIDE
                 if i >= ui_start:
                     ui = find_direction_ui(frame)
                     if ui is not None and self.reader.side_panel(frame):  # 朝向选择 UI 只出现在侧视机位
                         w.ui.append((i, ui))
                         w.ui_frame = frame
-            sample = by_index.get(i)
+                        panel = panel or len(w.ui) % _PANEL_EVERY == 1
+                if panel:
+                    self._read_panel(w, i, frame)
             if sample is None or sample.screen != Screen.BATTLE:
                 continue
             if i < first:
@@ -186,6 +211,30 @@ class DeployFinder:
                 boxes = self.detector(frame)
                 w.after.append((i, occupied_tiles(boxes, self.geo.normal), boxes, frame))
         return w
+
+    def _read_panel(self, w: _Window, index: int, frame: np.ndarray) -> None:
+        text = self.reader.panel(frame)
+        w.panels.append(text)
+        score = text.name.score if text.name else 0.0
+        shown = w.panel_shown
+        if shown is None or score >= (shown[1].name.score if shown[1].name else 0.0):
+            w.panel_shown = (index, text, frame)
+
+    def _panel_evidence(self, w: _Window, number: int) -> Evidence | None:
+        if w.panel_shown is None:
+            return None
+        index, text, frame = w.panel_shown
+        img = frame
+        for region in (PANEL_NAME_REGION, PANEL_LEVEL_REGION, PANEL_SKILL_REGION):
+            img = evidence.mark_region(img, region)
+        path = evidence.save(self.out_dir, f"deploy-{number:02d}-panel.jpg", img)
+
+        def shown(t):
+            return f"「{t.text}」" if t else "没读出"
+
+        level = text.level if text.level is not None else "没读出"
+        note = f"拖卡时的信息面板：干员名{shown(text.name)}，技能名{shown(text.skill)}，等级 {level}"
+        return Evidence(path, note, self.video.time(index))
 
     def _examine(
         self,
@@ -203,10 +252,12 @@ class DeployFinder:
             print(f"  {when:.1f} 秒：骤降前没有拖卡界面，不算部署", file=sys.stderr)
             return None
 
+        identity = self.identifier.identify(w.panels)
+
         # 当时被占用的格子：之前部署过、拖卡前仍检测得到的格子（没有可用画面时按仍被占用处理）。
         seen_before = set().union(*w.before) if w.before else None
         occupied = {t for t in deployed if seen_before is None or t in seen_before}
-        allowed = self._deployable - occupied
+        allowed = self.geo.deployable(identity.positions) - occupied
 
         # 只用骤降前最后一段连续出现的朝向选择 UI；更早的可能是取消掉的另一次拖卡。
         run = w.ui[-1:]
@@ -248,7 +299,8 @@ class DeployFinder:
         top = location[0].value if location else None
         others = [c.value for c in location[1:]]
 
-        items = []
+        panel = self._panel_evidence(w, number)
+        items = [panel] if panel else []
         if w.ui_frame is not None:
             img = evidence.draw_grid(w.ui_frame, self.geo.side, self.geo.tiles, top, others, ui=w.ui[-1][1])
             path = evidence.save(self.out_dir, f"deploy-{number:02d}-side.jpg", img)
@@ -263,12 +315,14 @@ class DeployFinder:
 
         event = DeployEvent(
             video_time=round(when, 3),
-            operator=(),
-            skill=(),
-            elite=(),
+            operator=identity.operator,
+            skill=identity.skill,
+            elite=identity.elite,
             location=location,
             direction=(),
             evidence=tuple(items),
+            flags=identity.flags(self.roster),
         )
-        print(f"  {when:.2f} 秒：部署，格子 {list(top) if top else '未定'}", file=sys.stderr)
+        name = identity.operator[0].value if identity.operator else "未定"
+        print(f"  {when:.2f} 秒：部署，干员 {name}，格子 {list(top) if top else '未定'}", file=sys.stderr)
         return Deployment(event, top)

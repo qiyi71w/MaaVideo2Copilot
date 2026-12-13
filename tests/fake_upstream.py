@@ -138,20 +138,23 @@ def maa_files(tag: str) -> dict[str, bytes]:
 
 def gamedata_files(tag: str) -> dict[str, bytes]:
     """一个合成的游戏数据提交。tag 写进德克萨斯二技能的名字。"""
-    chars = {f"char_9{i:02d}_filler": {"name": f"填充{i}", "skills": []} for i in range(10)}
+    phases = [{"maxLevel": 50}, {"maxLevel": 70}, {"maxLevel": 80}]
+    chars = {f"char_9{i:02d}_filler": {"name": f"填充{i}", "skills": [], "phases": phases} for i in range(10)}
     chars["char_102_texas"] = {
         "name": "德克萨斯",
         "skills": [{"skillId": "skcom_charge_cost[3]"}, {"skillId": "skchr_texas_2"}],
+        "phases": phases,
     }
     skills = {f"sk_filler_{i}": {"levels": [{"name": f"填充技能{i}"}]} for i in range(10)}
     for char_id, name, _, _, count in OTHER_OPERATORS:
         ids = [f"sk_{char_id}_{n}" for n in range(1, count + 1)]
-        chars[char_id] = {"name": name, "skills": [{"skillId": s} for s in ids]}
+        chars[char_id] = {"name": name, "skills": [{"skillId": s} for s in ids], "phases": phases}
         skills.update({s: {"levels": [{"name": s}]} for s in ids})
     skills["skcom_charge_cost[3]"] = {"levels": [{"name": "冲锋号令·γ型"}]}
     skills["skchr_texas_2"] = {"levels": [{"name": f"剑雨 {tag}"}]}
     skills["skchr_amiya2_1"] = {"levels": [{"name": "影霄"}]}
-    patch = {"patchChars": {"char_1001_amiya2": {"name": "阿米娅", "skills": [{"skillId": "skchr_amiya2_1"}]}}}
+    amiya2 = {"name": "阿米娅", "skills": [{"skillId": "skchr_amiya2_1"}], "phases": phases}
+    patch = {"patchChars": {"char_1001_amiya2": amiya2}}
     return {
         up.CHARACTER_TABLE: _json(chars),
         up.CHAR_PATCH_TABLE: _json(patch),

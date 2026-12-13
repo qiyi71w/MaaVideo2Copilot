@@ -1,0 +1,184 @@
+"""干员身份、几技能、编队名单和格子类型约束：合成的游戏数据和面板读数。"""
+
+from maavideo2copilot.analyze.deploy import StageGeometry, tile_candidates
+from maavideo2copilot.analyze.identity import Identifier
+from maavideo2copilot.analyze.ocr import Text
+from maavideo2copilot.analyze.screen import PanelText
+from maavideo2copilot.draft import compile_draft
+from maavideo2copilot.observation import (
+    Candidate,
+    DeployEvent,
+    DeploymentObservation,
+    Difficulty,
+    Estimate,
+    Evidence,
+    Flag,
+    Source,
+    SpeedState,
+    TimeSpan,
+)
+from maavideo2copilot.resources import Operator, ResourceError, Skill
+
+# 名字 -> [(char_id, position, 技能名, 各精英阶段的等级上限)]。阿米娅有近战、远程两种形态。
+OPERATORS = {
+    "冻河": [("char_a", "RANGED", ["冰河之息", "寒潮"], (50, 80, 90))],
+    "塔露拉": [("char_b", "MELEE", ["焚烬", "灼痕", "寒潮"], (50, 80, 90))],
+    "德克萨斯": [("char_c", "MELEE", ["冲锋号令·γ型", "剑雨"], (50, 70, 80))],
+    "缄默德克萨斯": [("char_d", "MELEE", ["暗锋", "剑影"], (50, 80, 90))],
+    "阿米娅": [
+        ("char_e", "RANGED", ["战术咏唱·γ型", "精神爆发", "奇美拉"], (50, 80, 90)),
+        ("char_f", "MELEE", ["影霄", "铳影"], (50, 80, 90)),
+    ],
+}
+
+
+class Catalog:
+    def operator_names(self):
+        return list(OPERATORS)
+
+    def operators(self, name):
+        return [Operator(cid, name, pos, "", ()) for cid, pos, _, _ in OPERATORS.get(name, [])]
+
+    def _entry(self, char_id):
+        for forms in OPERATORS.values():
+            for cid, _, skills, levels in forms:
+                if cid == char_id:
+                    return skills, levels
+        raise ResourceError(f"游戏数据里没有干员 {char_id}")
+
+    def skills(self, char_id):
+        return [Skill(f"{char_id}_{n}", s) for n, s in enumerate(self._entry(char_id)[0], 1)]
+
+    def max_levels(self, char_id):
+        return self._entry(char_id)[1]
+
+
+def panels(name, skill, level=60, frames=5):
+    return [PanelText(Text(name, 0.99), Text(skill, 0.99), level) for _ in range(frames)]
+
+
+def identify(*args, **kwargs):
+    return Identifier(Catalog()).identify(panels(*args, **kwargs))
+
+
+def values(candidates):
+    return [c.value for c in candidates]
+
+
+def compile_one(identity, roster=()):
+    evidence = (Evidence("deploy-01-panel.jpg", "信息面板", 18.0),)
+    event = DeployEvent(
+        video_time=18.0,
+        operator=identity.operator,
+        skill=identity.skill,
+        elite=identity.elite,
+        location=(Candidate((1, 1), 0.99),),
+        direction=(),
+        evidence=evidence,
+        flags=identity.flags(roster),
+    )
+    observation = DeploymentObservation(
+        source=Source("sample.mp4"),
+        battle=TimeSpan(12.0, 104.0),
+        stage=Estimate((Candidate("act56side_ex04", 1.0),), evidence),
+        difficulty=Estimate((Candidate(Difficulty.RAID, 1.0),), evidence),
+        roster=tuple(roster),
+        initial_speed=SpeedState(1, evidence),
+        speed_toggles=(),
+        deployments=(event,),
+        battle_end=Evidence("battle-end.jpg", "结算", 104.0),
+    )
+    return compile_draft(observation, {"maa": "a" * 40, "gamedata": "b" * 40}, "v6.7.0")
+
+
+def pending_at(draft, pointer):
+    return [p for p in draft["pending"] if p["pointer"] == pointer]
+
+
+def test_clear_panel_gives_operator_and_skill_number():
+    identity = identify("德克萨斯", "冲锋号令·γ型")
+    assert identity.operator[0] == Candidate("德克萨斯", 0.99)
+    assert identity.operator[0].confidence - identity.operator[1].confidence >= 0.2  # 缄默德克萨斯 只是相近
+    assert values(identity.skill) == [1]
+    draft = compile_one(identity)
+    assert draft["copilot"]["actions"][0]["name"] == "德克萨斯"
+    assert draft["copilot"]["opers"][0]["skill"] == 1
+    assert not pending_at(draft, "/actions/0/name") and not pending_at(draft, "/opers/0/skill")
+
+
+def test_skill_name_is_matched_only_within_the_operators_own_skills():
+    # 塔露拉的三技能也叫“寒潮”，但冻河的“寒潮”是二技能。
+    assert values(identify("冻河", "寒潮").skill) == [2]
+    # 面板读到别人的技能名：只在冻河自己的技能里找，找不到相近的就没有候选，不会换成塔露拉的几技能。
+    identity = identify("冻河", "灼痕")
+    assert identity.skill == ()
+    assert pending_at(compile_one(identity), "/opers/0/skill")[0]["candidates"] == []
+
+
+def test_misread_skill_name_becomes_pending_with_the_right_number_among_candidates():
+    identity = identify("冻河", "冰河之")
+    draft = compile_one(identity)
+    [item] = pending_at(draft, "/opers/0/skill")
+    assert 1 in [c["value"] for c in item["candidates"]]
+
+
+def test_operator_not_in_roster_is_pending_with_roster_names_as_candidates():
+    identity = identify("冻河", "寒潮")
+    assert identity.flags(("塔露拉", "冻河")) == frozenset()
+    assert identity.flags(()) == frozenset()  # 没拍到编队界面时不核对
+    assert identity.flags(("塔露拉", "德克萨斯")) == {Flag.NOT_IN_ROSTER}
+    draft = compile_one(identity, roster=("塔露拉", "德克萨斯"))
+    [item] = pending_at(draft, "/actions/0/name")
+    assert "不在编队名单内" in item["reason"]
+    assert [c["value"] for c in item["candidates"]] == ["冻河", "塔露拉", "德克萨斯"]
+
+
+def test_name_not_in_operator_data_is_pending():
+    identity = identify("某位新干员", "新技能")
+    assert identity.operator == () and identity.skill == ()
+    draft = compile_one(identity)
+    assert draft["copilot"]["actions"][0]["name"] is None
+    assert pending_at(draft, "/actions/0/name")[0]["candidates"] == []
+
+
+def test_partly_read_name_is_pending_and_keeps_the_closest_operator():
+    draft = compile_one(identify("塔露", "焚烬"))
+    [item] = pending_at(draft, "/actions/0/name")
+    assert item["candidates"][0]["value"] == "塔露拉"
+
+
+def test_elite_is_narrowed_by_level_and_left_out_of_the_draft():
+    assert values(identify("冻河", "寒潮", level=60).elite) == [1, 2]
+    assert values(identify("冻河", "寒潮", level=85).elite) == [2]
+    assert values(identify("冻河", "寒潮", level=40).elite) == [0, 1, 2]
+    assert identify("冻河", "寒潮", level=None).elite == ()
+    draft = compile_one(identify("冻河", "寒潮", level=85))
+    assert "elite" not in str(draft["copilot"]) and not [p for p in draft["pending"] if "elite" in p["pointer"]]
+
+
+def test_roster_keeps_names_read_in_most_formation_frames():
+    clear = [Text("德克萨斯", 1.0), Text("冻河", 1.0), Text("助战干员", 0.99), Text("ISLAND", 0.95)]
+    frames = [clear, clear, [*clear, Text("塔露拉", 1.0)], [*clear[:2], Text("③河", 0.99)]]
+    assert Identifier(Catalog()).roster(frames) == ("德克萨斯", "冻河")
+
+
+def test_tile_type_follows_operator_position():
+    # 一行四格：近战位、远程位、两种都可以、不可部署。
+    geometry = StageGeometry(
+        tiles=[[{"buildableType": 1}, {"buildableType": 2}, {"buildableType": 3}, {"buildableType": 0}]],
+        normal={},
+        side={(0, 0): (100.0, 100.0), (1, 0): (140.0, 100.0), (2, 0): (180.0, 100.0), (3, 0): (220.0, 100.0)},
+    )
+    assert geometry.deployable() == {(0, 0), (1, 0), (2, 0)}
+    melee = identify("德克萨斯", "剑雨").positions
+    assert melee == {"MELEE"}
+    assert geometry.deployable(melee) == {(0, 0), (2, 0)}
+    assert geometry.deployable(identify("冻河", "寒潮").positions) == {(1, 0), (2, 0)}
+    # 朝向选择 UI 的中心落在远程位上，近战干员只能在近战位和两用格里选。
+    candidates = tile_candidates((140.0, 100.0), geometry.side, geometry.deployable(melee))
+    assert (1, 0) not in values(candidates)
+    assert set(values(candidates)) <= {(0, 0), (2, 0)}
+
+
+def test_operator_with_melee_and_ranged_forms_does_not_constrain_tile_type():
+    assert identify("阿米娅", "影霄").positions == {"MELEE", "RANGED"}

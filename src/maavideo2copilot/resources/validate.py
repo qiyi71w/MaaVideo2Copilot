@@ -89,7 +89,9 @@ def _check_characters(chars: dict[str, Any], what: str) -> None:
         _check(
             isinstance(char, dict)
             and isinstance(char.get("name"), str)
-            and isinstance(char.get("skills"), list),
+            and isinstance(char.get("skills"), list)
+            and isinstance(char.get("phases"), list)
+            and all(isinstance(p, dict) and isinstance(p.get("maxLevel"), int) for p in char["phases"]),
             f"{what}的条目缺少字段",
         )
 
