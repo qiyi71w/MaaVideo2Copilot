@@ -49,6 +49,8 @@ ROSTER_REGIONS = tuple((x + 5, 325, x + 125, 352) for x in _CARD_LEFTS) + tuple(
 
 _MIN_SCORE = 0.8
 _KILLS = re.compile(r"(\d{1,3})/\d{1,3}")
+# 击杀数裁图四周补边（复制边缘像素）的宽度。不补边时，文字识别常把“0/7”这类读数里的斜杠读成 1（“017”）。
+_KILLS_PAD = 8
 _STAGE_CODE = re.compile(r"[0-9A-Z]+(?:-[0-9A-Z]+)+")
 _DASHES = str.maketrans({"—": "-", "–": "-", "－": "-", "_": "-", "一": "-"})
 _DARK_LEVEL = 40  # 整帧平均灰度低于它算暗场
@@ -172,8 +174,11 @@ class ScreenReader:
         self._ocr = recognizer
         self._elite = elite_icons
 
-    def _text(self, frame: np.ndarray, region: tuple[int, int, int, int]) -> str | None:
-        text = self._ocr(_crop(frame, region))
+    def _text(self, frame: np.ndarray, region: tuple[int, int, int, int], pad: int = 0) -> str | None:
+        image = _crop(frame, region)
+        if pad:
+            image = cv2.copyMakeBorder(image, pad, pad, pad, pad, cv2.BORDER_REPLICATE)
+        text = self._ocr(image)
         return text.text if text.score >= _MIN_SCORE else None
 
     def cost(self, frame: np.ndarray) -> int | None:
@@ -213,7 +218,7 @@ class ScreenReader:
     def read(self, frame: np.ndarray, want_title: bool = False) -> Reading:
         title = self.title(frame) if want_title else None
         cost = self.cost(frame)
-        kills = self._text(frame, KILLS_REGION)
+        kills = self._text(frame, KILLS_REGION, pad=_KILLS_PAD)
         if cost is not None and kills is not None and (killed := _KILLS.fullmatch(kills)):
             if self.side_panel(frame):
                 return Reading(Screen.BATTLE_SIDE, cost=cost, kills=int(killed[1]), title=title)

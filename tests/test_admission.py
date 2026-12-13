@@ -46,6 +46,16 @@ def at(seq, k, **fields) -> list[AdmissionFrame]:
     return seq
 
 
+def hud_jump(seq, k, by=6) -> list[AdmissionFrame]:
+    """从第 k 帧起费用都多 by：第 k-1、k 帧之间 HUD 读数断开，像是中间的一段时间被剪掉了。"""
+    return [replace(f, cost=f.cost + by) if i >= k and f.cost is not None else f for i, f in enumerate(seq)]
+
+
+def cut(seq, k, change=12.0) -> list[AdmissionFrame]:
+    """第 k-1、k 帧之间剪掉了一段：画面整体突变，费用也接不上。"""
+    return hud_jump(at(seq, k, change=change), k)
+
+
 def no_operators(k):
     return 0
 
@@ -82,34 +92,50 @@ def test_operators_are_counted_on_the_first_battle_frame():
 
 
 def test_sudden_change_in_battle_is_a_jump_cut():
-    seq = at(frames((T, 10), (B, 60), (S, 5)), 40, change=12.0)
+    seq = cut(frames((T, 10), (B, 60), (S, 5)), 40)
     with pytest.raises(UnsupportedVideo, match="有跳剪") as e:
         admit(seq, no_operators)
     assert "0:07.8–0:08.0" in str(e.value)
+    assert "费用从 10 变成 16" in str(e.value)
+
+
+def test_sudden_change_with_several_kills_at_once_is_a_jump_cut():
+    seq = at(frames((T, 10), (B, 30), (B, 30, {"kills": 3}), (S, 5)), 40, change=12.0)
+    with pytest.raises(UnsupportedVideo, match="击杀数从 0 变成 3"):
+        admit(seq, no_operators)
+
+
+@pytest.mark.parametrize(
+    "hud",
+    [{}, {"cost": 11}, {"kills": 1}],
+    ids=["hud-unchanged", "cost-regenerates-one", "one-more-kill"],
+)
+def test_sudden_change_while_the_hud_runs_on_is_a_skill_effect_not_a_jump_cut(hud):
+    # 大范围技能特效、弹窗：画面整体突变，但费用、击杀数按正常的节奏走，没有一段时间被剪掉。
+    seq = frames((T, 10), (B, 30), (B, 30, hud), (S, 5))
+    seq = at(seq, 40, change=12.0)
+    assert admit(seq, no_operators) == Battle(10, 70)
 
 
 def test_camera_switch_is_not_a_jump_cut():
     # 拖卡：切到侧视机位、切回常规机位时画面整体突变；切换前一帧镜头已经开始转动，还没读到信息面板。
     seq = frames((T, 10), (B, 20), (SIDE, 5), (B, 30), (S, 5))
-    seq = at(seq, 29, change=21.0)
-    seq = at(seq, 30, change=40.0)
-    seq = at(seq, 35, change=45.0)
-    seq = at(seq, 36, change=11.0)
+    for k, change in ((29, 21.0), (30, 40.0), (35, 45.0), (36, 11.0)):
+        seq = cut(seq, k, change)
     assert admit(seq, no_operators) == Battle(10, 65)
 
 
 def test_pause_dimming_is_not_a_jump_cut():
     # 暂停：画面整体变暗再恢复，进出暂停时整体突变；暂停期间画面几乎不动。
     seq = frames((T, 10), (B, 20), (B, 15, {"level": 55.0, "change": 0.2}), (B, 30), (S, 5))
-    seq = at(seq, 30, change=30.0)
-    seq = at(seq, 45, change=30.0)
-    seq = at(seq, 46, change=6.0)  # 恢复后镜头上的东西一下子都动起来
+    for k, change in ((30, 30.0), (45, 30.0), (46, 6.0)):  # 恢复后镜头上的东西一下子都动起来
+        seq = cut(seq, k, change)
     assert admit(seq, no_operators) == Battle(10, 75)
 
 
 def test_busy_battle_with_large_but_steady_changes_is_not_a_jump_cut():
     seq = frames((T, 10), (B, 60, {"change": 8.0}), (S, 5))
-    seq = at(seq, 40, change=14.0)  # 技能特效：比前后大，但没有大到像跳剪
+    seq = cut(seq, 40, 14.0)  # 比前后大，但没有大到像跳剪
     assert admit(seq, no_operators) == Battle(10, 70)
 
 
@@ -206,15 +232,15 @@ def test_video_without_battle_screens_is_unsupported():
 
 def test_sudden_change_near_an_unreadable_frame_is_still_a_jump_cut():
     # 读不出 HUD 的一帧不是机位切换、暂停或拖卡，不能拿来解释旁边的突变。
-    seq = at(frames((T, 10), (B, 30), (O, 1), (B, 30), (S, 5)), 42, change=12.0)
+    seq = cut(frames((T, 10), (B, 30), (O, 1), (B, 30), (S, 5)), 42)
     with pytest.raises(UnsupportedVideo, match="有跳剪"):
         admit(seq, no_operators)
 
 
 def test_opening_fade_in_right_after_the_first_battle_frame_is_not_a_jump_cut():
     seq = frames((T, 10), (B, 60), (S, 5))
-    seq = at(seq, 11, change=19.0)
-    seq = at(seq, 12, change=14.0)
+    seq = cut(seq, 11, 19.0)
+    seq = cut(seq, 12, 14.0)
     assert admit(seq, no_operators) == Battle(10, 70)
 
 
@@ -228,7 +254,7 @@ def test_opening_fade_in_exactly_half_a_second_after_the_first_battle_frame_at_1
 
     seq = [at12(i, T, title="DS-EX-4") for i in range(0, 22, 2)]
     seq += [at12(i, B, **({"change": 12.0} if i == 30 else {})) for i in range(22, 400, 2)]
-    seq += [at12(400, S)]
+    seq = hud_jump(seq, 15) + [at12(400, S)]  # 第 15 个观测是第 30 帧
     assert admit(seq, no_operators) == Battle(11, len(seq) - 1)
 
 
@@ -243,7 +269,7 @@ def battle_with_ending():
         (S, 5),
     )
     for k, change in ((70, 18.5), (71, 9.5), (72, 12.0), (76, 10.7)):
-        seq = at(seq, k, change=change)
+        seq = cut(seq, k, change)
     return seq
 
 
@@ -252,7 +278,7 @@ def test_mission_accomplished_banner_at_battle_end_is_not_a_jump_cut():
 
 
 def test_jump_cut_a_second_before_the_battle_end_is_still_a_jump_cut():
-    seq = at(battle_with_ending(), 64, change=20.0)
+    seq = cut(battle_with_ending(), 64, 20.0)
     with pytest.raises(UnsupportedVideo, match="0:12.6–0:12.8"):
         admit(seq, no_operators)
 
@@ -260,7 +286,7 @@ def test_jump_cut_a_second_before_the_battle_end_is_still_a_jump_cut():
 def test_dark_button_at_the_opening_is_not_taken_as_the_battle_end():
     # 开局时按钮是暗的，之后一直读不出按钮（例如被水印挡住）：战斗中的跳剪照样要发现。
     seq = frames((T, 10), (B, 3, {"speed_active": False}), (B, 57), (S, 5))
-    seq = at(seq, 40, change=20.0)
+    seq = cut(seq, 40, 20.0)
     with pytest.raises(UnsupportedVideo, match="0:07.8–0:08.0"):
         admit(seq, no_operators)
 

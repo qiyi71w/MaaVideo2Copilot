@@ -5,9 +5,10 @@
 - 对局切分：候选对局从转场后（或视频开头、结算之后）的第一个战斗帧开始，到结算为止；没有结算画面时到最后一个
   战斗帧。战斗画面之间隔着转场、而且中断超过 _BREAK 秒，才算另一个对局，读数偶尔失败的一两帧不会把对局切开。
 - 开局检查：候选对局的第一个战斗帧上击杀数必须是 0、场上必须没有干员，开场标题里要读到关卡代号。
-- 跳剪：常规机位下，一帧的整体差异分数远高于前后正常画面的水平，而且不能用画面状态变化解释：前后 _MARGIN 秒内
-  没有侧视机位（机位切换、拖卡界面）或暂停，不在对局开头的淡入里，也不在对局结束以后（倍速按钮变暗，“任务完成”
-  横幅滑入，转入结算）；或者击杀数回退。费用跳涨不算依据，技能也会立即回费。
+- 跳剪：常规机位下，一帧的整体差异分数远高于前后正常画面的水平，同时 HUD 读数断开（见 _hud_break），而且不能用
+  画面状态变化解释：前后 _MARGIN 秒内没有侧视机位（机位切换、拖卡界面）或暂停，不在对局开头的淡入里，也不在对局
+  结束以后（倍速按钮变暗，“任务完成”横幅滑入，转入结算）；或者击杀数回退。只有画面突变、HUD 读数连续的，是技能
+  特效、弹窗一类，不算跳剪。费用跳涨不单独算依据，技能也会立即回费。
 """
 
 import statistics
@@ -24,6 +25,7 @@ _LOCAL = 10  # 估计正常画面的差异水平时，前后各取多少个扫�
 _FLOOR = 1.0  # 正常画面差异水平的下限，免得近乎静止的画面把小变化放大成突变
 _JUMP_RATIO = 4.0  # 整体差异分数至少是正常水平的这么多倍，才算突变
 _JUMP_MIN = 5.0  # 整体差异分数至少这么大（逐像素灰度差的平均值），才算突变
+_HUD_JUMP = 2  # 突变前后费用或击杀数一次至少涨这么多，才算 HUD 读数断开
 _PAUSE_LEVEL = 0.75  # 常规机位画面的亮度低于本对局中位数的这个比例，算暂停变暗
 _EXPLAINING = (Screen.BATTLE_SIDE, Screen.PAUSE)  # 能解释画面突变的画面状态：机位切换、拖卡界面、暂停
 TITLE_AFTER_START = 3.0  # 对局开始后还在读关卡标题的时长（秒），标题会叠在战斗画面上淡出
@@ -222,6 +224,17 @@ def _normal_change(frames: Sequence[AdmissionFrame], battle: Battle, k: int) -> 
     return max(statistics.median(nearby), _FLOOR) if nearby else _FLOOR
 
 
+def _hud_break(before: AdmissionFrame, after: AdmissionFrame) -> str | None:
+    """两个相邻扫描帧之间 HUD 读数断开时，返回给用户看的说明：费用下降或一次涨至少 _HUD_JUMP（自然回费在相邻
+    扫描帧之间通常不超过 1 点），或者击杀数一次涨至少 _HUD_JUMP。读不出的读数不算断开。"""
+    gained = None if before.cost is None or after.cost is None else after.cost - before.cost
+    if gained is not None and (gained < 0 or gained >= _HUD_JUMP):
+        return f"费用从 {before.cost} 变成 {after.cost}"
+    if before.kills is not None and after.kills is not None and after.kills - before.kills >= _HUD_JUMP:
+        return f"击杀数从 {before.kills} 变成 {after.kills}"
+    return None
+
+
 def jump_cut_problem(frames: Sequence[AdmissionFrame], battle: Battle) -> str | None:
     """对局里有跳剪时返回原因：先看画面突变，再看击杀数回退。frames 里的暂停应已标出（mark_pauses）。"""
     ended = _ended(frames, battle)
@@ -230,10 +243,13 @@ def jump_cut_problem(frames: Sequence[AdmissionFrame], battle: Battle) -> str | 
         if f.screen != Screen.BATTLE or frames[k - 1].screen != Screen.BATTLE or f.change < _JUMP_MIN:
             continue
         ratio = f.change / _normal_change(frames, battle, k)
-        if ratio >= _JUMP_RATIO and not _explained(frames, battle, k, ended):
+        if ratio < _JUMP_RATIO or _explained(frames, battle, k, ended):
+            continue
+        hud = _hud_break(frames[k - 1], f)
+        if hud is not None:
             return (
                 f"有跳剪：{clock(frames[k - 1].time)}–{clock(f.time)} 之间画面突变，"
-                f"变化是前后正常画面的 {ratio:.1f} 倍，不是机位切换、暂停或拖卡造成的"
+                f"变化是前后正常画面的 {ratio:.1f} 倍，{hud}，不是机位切换、暂停或拖卡造成的"
             )
     return _kills_regression(frames, battle)
 
