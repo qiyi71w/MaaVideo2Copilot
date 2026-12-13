@@ -3,7 +3,7 @@
 检查分三段，前一段有问题时只报告这一段：
 1. 草稿结构；
 2. 待确认项：都已选定，指向的位置存在；干员表里生成的条目没有被插入、删除、挪动或改名；
-3. 作业：先应用选定值、删除选了删除的动作、清理干员表，再按作业协议和资源做检查。
+3. 作业：先应用选定值（含类别型待确认项）、删除选了删除的动作、清理干员表，再按作业协议和资源做检查。
 """
 
 import json
@@ -11,16 +11,26 @@ import re
 from collections.abc import Callable
 from typing import Any
 
-from maavideo2copilot.draft.format import ACTION, DELETE, FIELD, FORMAT_VERSION, GENERATED, KEEP
+from maavideo2copilot.draft.format import ACTION, CATEGORY, DELETE, FIELD, FORMAT_VERSION, GENERATED, KEEP
 from maavideo2copilot.draft.protocol import (
+    ROLES,
     CopilotProtocol,
     action_type,
     check_copilot,
     is_int,
     is_location,
     load_protocol,
+    role_profession,
 )
-from maavideo2copilot.resources import BUILDABLE_POSITIONS, Operator, Resources, StageMap, open_resources
+from maavideo2copilot.observation import UnitKind
+from maavideo2copilot.resources import (
+    BUILDABLE_POSITIONS,
+    Operator,
+    Resources,
+    StageMap,
+    UnknownOperator,
+    open_resources,
+)
 from maavideo2copilot.resources.upstream import FULL_SHA
 
 _INDEX = re.compile(r"0|[1-9][0-9]*")
@@ -29,13 +39,8 @@ _RAID_SUFFIX = "#f#"
 
 _TILE_KIND = {1: "近战位", 2: "远程位", 3: "近战位和远程位"}
 _POSITION = {"MELEE": "近战", "RANGED": "远程"}
-
-# 作业里 role 的写法（不区分大小写）-> 干员数据的 profession，与 MAA 读作业时用的 parse_role_type 一致。
-# MAA 不认识的写法当作没写，不用来筛选形态。
-_ROLE_PROFESSION = {
-    role: role.upper()
-    for role in ("caster", "medic", "pioneer", "sniper", "special", "support", "tank", "warrior")
-}
+_KIND_LABELS = {ACTION: "操作型", CATEGORY: "类别型"}
+_CHOICES = {ACTION: (KEEP, DELETE), CATEGORY: tuple(UnitKind)}
 
 
 class DraftRejected(Exception):
@@ -92,10 +97,12 @@ def _structure_issues(data: Any) -> list[str]:
                 isinstance(item, dict)
                 and isinstance(item.get("id"), str)
                 and isinstance(item.get("pointer"), str)
-                and item.get("kind") in (FIELD, ACTION)
+                and item.get("kind") in (FIELD, ACTION, CATEGORY)
                 and "chosen" in item
             ):
-                issues.append(f"草稿 /pending/{i}：待确认项必须有 id、pointer、kind（field 或 action）和 chosen")
+                issues.append(
+                    f"草稿 /pending/{i}：待确认项必须有 id、pointer、kind（field、action 或 category）和 chosen"
+                )
     resources = data.get("resources")
     for key in ("maa", "gamedata"):
         sha = resources.get(key) if isinstance(resources, dict) else None
@@ -145,9 +152,12 @@ def _pending_issues(copilot: dict[str, Any], pending: list[dict[str, Any]], gene
         else:
             m = _ACTION_POINTER.fullmatch(item["pointer"])
             if m is None or int(m.group(1)) >= len(copilot["actions"]):
-                issues.append(f"{label}：操作型待确认项必须指向作业里的一个动作")
-            elif chosen is not None and chosen not in (KEEP, DELETE):
-                issues.append(f'{label}：chosen 只能是 "{KEEP}" 或 "{DELETE}"，现在是 {chosen!r}')
+                issues.append(f"{label}：{_KIND_LABELS[item['kind']]}待确认项必须指向作业里的一个动作")
+            elif item["kind"] == CATEGORY and not isinstance(copilot["actions"][int(m.group(1))], dict):
+                issues.append(f"{label}：类别型待确认项指向的动作必须是对象")
+            elif chosen is not None and chosen not in _CHOICES[item["kind"]]:
+                allowed = "、".join(f'"{c}"' for c in _CHOICES[item["kind"]])
+                issues.append(f"{label}：chosen 只能是 {allowed} 之一，现在是 {chosen!r}")
         if chosen is None:
             issues.append(f"{label}：还没有选定值（chosen 为 null）")
     return issues
@@ -218,25 +228,105 @@ def _stage_maps(res: Resources, stage_name: Any, difficulty: Any) -> list[StageM
 def _role(*values: Any) -> str | None:
     """依次看各处写的 role，返回第一个 MAA 认识的 role 对应的 profession；都没有时返回 None。"""
     for v in values:
-        if isinstance(v, str) and v.lower() in _ROLE_PROFESSION:
-            return _ROLE_PROFESSION[v.lower()]
+        if (profession := role_profession(v)) is not None:
+            return profession
     return None
 
 
-class _Semantics:
-    """按资源做的语义检查。同名干员有多种形态时，用 role 筛选；没写 role 时，任一形态同时满足格子类型和几技能即可。"""
+def _groups(copilot: dict[str, Any]) -> list[tuple[int, dict[str, Any]]]:
+    raw = copilot.get("groups", [])
+    return [
+        (g, group)
+        for g, group in enumerate(raw if isinstance(raw, list) else [])
+        if isinstance(group, dict) and isinstance(group.get("name"), str) and isinstance(group.get("opers"), list)
+    ]
 
-    def __init__(self, res: Resources, protocol: CopilotProtocol):
+
+def _entries(copilot: dict[str, Any]) -> dict[str, list[dict[str, Any]]]:
+    """部署名 -> 可能被部署的干员条目：干员表里的同名条目，或群组里的成员。"""
+    entries: dict[str, list[dict[str, Any]]] = {}
+    for oper in copilot.get("opers", []):
+        if isinstance(oper, dict) and isinstance(oper.get("name"), str):
+            entries.setdefault(oper["name"], []).append(oper)
+    for _, group in _groups(copilot):
+        members = [o for o in group["opers"] if isinstance(o, dict) and isinstance(o.get("name"), str)]
+        entries.setdefault(group["name"], []).extend(members)
+    return entries
+
+
+def _deploys_operator(action: dict[str, Any], units: set[str]) -> bool:
+    """部署动作部署的是不是干员。写了 role 的按干员；没写 role 时，名字是召唤物或关卡装置的按召唤物或装置，
+    否则按干员。同名冲突时只能靠 role 区分，MAA 选卡也是这样。"""
+    name = action.get("name")
+    return "role" in action or not (isinstance(name, str) and name in units)
+
+
+def _apply_categories(copilot: dict[str, Any], pending: list[dict[str, Any]], semantics: "_Semantics") -> list[str]:
+    """按类别型待确认项的选定值改写部署动作：选干员时写上这名干员的职业 role，选召唤物或关卡装置时去掉 role。
+    干员表里工具生成的同名条目，在清理干员表时按动作有没有 role 保留或删除。"""
+    issues = []
+    for item in pending:
+        if item["kind"] != CATEGORY:
+            continue
+        action = copilot["actions"][int(item["pointer"].rsplit("/", 1)[1])]
+        if item["chosen"] != UnitKind.OPERATOR:
+            action.pop("role", None)
+            continue
+        if role_profession(action.get("role")) is not None:
+            continue
+        name = action.get("name")
+        roles = semantics.roles(name) if isinstance(name, str) else []
+        if len(roles) == 1:
+            action["role"] = roles[0]
+        else:
+            issues.append(
+                f"待确认项 {item['id']}（{item['pointer']}）：选了干员，但干员 {name} 的职业定不下来；"
+                "请在这个部署动作里写上它的职业 role"
+            )
+    return issues
+
+
+class _Semantics:
+    """按资源做的语义检查。同名干员有多种形态时，用 role 筛选；没写 role 时，任一形态同时满足格子类型和几技能即可。
+    部署的召唤物和关卡装置只检查格子在地图内，不检查格子类型和占用。"""
+
+    def __init__(self, res: Resources, protocol: CopilotProtocol, copilot: dict[str, Any]):
         self.res = res
         self.protocol = protocol
         self.issues: list[str] = []
         self._operators: dict[str, list[Operator]] = {}
         self._skill_counts: dict[str, int] = {}
+        self._summons: dict[str, set[str]] = {}
+        maps = _stage_maps(res, copilot.get("stage_name"), copilot.get("difficulty"))
+        if isinstance(maps, str):
+            self.issues.append(f"/stage_name：{maps}")
+            maps = []
+        self.maps: list[StageMap] = maps
+        levels = {m.info.level_id: m.info for m in maps}  # 普通和突袭共用一个单关文件
+        self.devices = {c.token.name for info in levels.values() for c in res.stage_level(info).token_cards}
 
     def forms(self, name: str, profession: str | None) -> list[Operator]:
         if name not in self._operators:
             self._operators[name] = self.res.operators(name)
         return [f for f in self._operators[name] if profession is None or f.profession == profession]
+
+    def roles(self, name: str) -> list[str]:
+        """这个名字的干员各形态的职业，按作业 role 的写法。"""
+        return sorted({p.lower() for f in self.forms(name, None) if (p := f.profession).lower() in ROLES})
+
+    def units(self, entries: dict[str, list[dict[str, Any]]]) -> set[str]:
+        """部署名可以用的召唤物和关卡装置：干员表和群组里各干员的召唤物，加上本关 tokenCards 里的装置。"""
+        names = set(self.devices)
+        for members in entries.values():
+            for entry in members:
+                for form in self.forms(entry["name"], None):
+                    if form.char_id not in self._summons:
+                        try:
+                            self._summons[form.char_id] = {t.name for t in self.res.summons(form.char_id)}
+                        except UnknownOperator:  # MAA 有、游戏数据里还没有的干员
+                            self._summons[form.char_id] = set()
+                    names |= self._summons[form.char_id]
+        return names
 
     def skill_count(self, form: Operator) -> int:
         if form.char_id not in self._skill_counts:
@@ -259,32 +349,15 @@ class _Semantics:
             self.issues.append(f"{where}：几技能 {skill} 超出干员 {name} 的技能数量 {count}")
 
     def check(self, copilot: dict[str, Any], action_ids: list[int], oper_ids: list[int]) -> list[str]:
-        opers = copilot.get("opers", [])
-        raw_groups = copilot.get("groups", [])
-        groups = [
-            (g, group)
-            for g, group in enumerate(raw_groups if isinstance(raw_groups, list) else [])
-            if isinstance(group, dict) and isinstance(group.get("name"), str) and isinstance(group.get("opers"), list)
-        ]
-        for i, oper in zip(oper_ids, opers):
+        for i, oper in zip(oper_ids, copilot.get("opers", [])):
             self.check_oper(f"/opers/{i}", oper)
-        for g, group in groups:
+        for g, group in _groups(copilot):
             for j, oper in enumerate(group["opers"]):
                 self.check_oper(f"/groups/{g}/opers/{j}", oper)
 
-        # 部署名 -> 可能被部署的干员条目：干员表里的同名条目，或群组里的成员。
-        entries: dict[str, list[dict[str, Any]]] = {}
-        for oper in opers:
-            if isinstance(oper, dict) and isinstance(oper.get("name"), str):
-                entries.setdefault(oper["name"], []).append(oper)
-        for _, group in groups:
-            members = [o for o in group["opers"] if isinstance(o, dict) and isinstance(o.get("name"), str)]
-            entries.setdefault(group["name"], []).extend(members)
-
-        maps = _stage_maps(self.res, copilot.get("stage_name"), copilot.get("difficulty"))
-        if isinstance(maps, str):
-            self.issues.append(f"/stage_name：{maps}")
-            maps = []
+        entries = _entries(copilot)
+        units = self.units(entries)
+        # 占用检查只对干员做：召唤物和关卡装置（例如落地即爆的棋子）常在同一格连续部署，第一段还没有离场记录。
         occupied: dict[tuple[int, int], tuple[int, str]] = {}
         for i, action in zip(action_ids, copilot["actions"]):
             if not isinstance(action, dict) or action_type(action, self.protocol) != "Deploy":
@@ -293,22 +366,37 @@ class _Semantics:
             name = action.get("name")
             if not isinstance(name, str):
                 name = None
-            elif name.strip() and name not in entries:
-                self.issues.append(
-                    f"{where}：部署的干员 {name} 不在干员表里；请先在草稿的干员表（copilot.opers）"
-                    "末尾补上这名干员的条目，写明几技能（skill）和技能用法（skill_usage）"
-                )
+            operator = _deploys_operator(action, units)
+            if name is not None and name.strip() and name not in entries:
+                if name not in units:
+                    self.issues.append(
+                        f"{where}：部署的 {name} 不在干员表里，也不是干员表里干员的召唤物或本关的关卡装置；"
+                        "如果是干员，请先在草稿的干员表（copilot.opers）末尾补上这名干员的条目，"
+                        "写明几技能（skill）和技能用法（skill_usage）"
+                    )
+                elif operator:
+                    self.issues.append(
+                        f"{where}：写了 role 的部署按干员检查，干员 {name} 不在干员表里；"
+                        f"部署的是召唤物或关卡装置 {name} 时不要写 role"
+                    )
             if not is_location(action.get("location")):
                 continue
             x, y = action["location"]
+            if not operator:
+                self.check_in_map(where, (x, y))
+                continue
             candidates = [
                 (entry, form)
                 for entry in entries.get(name, [])
                 for form in self.forms(entry["name"], _role(action.get("role"), entry.get("role")))
             ]
-            if not candidates and _role(action.get("role")) and any(self.forms(e["name"], None) for e in entries.get(name, [])):
+            if (
+                not candidates
+                and _role(action.get("role"))
+                and any(self.forms(e["name"], None) for e in entries.get(name, []))
+            ):
                 self.issues.append(f"{where}：干员 {name} 没有职业为 {action['role']} 的形态")
-            self.check_tile(where, name, (x, y), maps, candidates)
+            self.check_tile(where, name, (x, y), candidates)
             if (x, y) in occupied:
                 j, other = occupied[(x, y)]
                 self.issues.append(f"{where}：格子 [{x}, {y}] 已经被 /actions/{j} 部署的 {other} 占用")
@@ -316,18 +404,27 @@ class _Semantics:
                 occupied[(x, y)] = (i, str(name))
         return self.issues
 
+    def check_in_map(self, where: str, cell: tuple[int, int]) -> None:
+        """召唤物和关卡装置的格子只要求在地图内：游戏允许的放置以画面为准（例如望的三技能把棋子放到不可部署的地面上）。"""
+        x, y = cell
+        found = [
+            f"{where}：格子 [{x}, {y}] 在地图外（地图 {stage.width}×{stage.height}）"
+            for stage in self.maps
+            if not (0 <= x < stage.width and 0 <= y < stage.height)
+        ]
+        self.issues += list(dict.fromkeys(found))
+
     def check_tile(
         self,
         where: str,
         name: str | None,
         cell: tuple[int, int],
-        maps: list[StageMap],
         candidates: list[tuple[dict[str, Any], Operator]],
     ) -> None:
         """格子在地图内、可部署，并且至少有一种（条目, 形态）同时满足格子类型和几技能。"""
         x, y = cell
         found: list[str] = []
-        for stage in maps:
+        for stage in self.maps:
             if not (0 <= x < stage.width and 0 <= y < stage.height):
                 found.append(f"{where}：格子 [{x}, {y}] 在地图外（地图 {stage.width}×{stage.height}）")
                 continue
@@ -374,6 +471,10 @@ def finalize_draft(text: str, open_res: Callable[..., Resources] = open_resource
 
     res = open_res(data["resources"]["maa"], data["resources"]["gamedata"])
     protocol = load_protocol(res)
+    semantics = _Semantics(res, protocol, copilot)
+    issues = _apply_categories(copilot, pending, semantics)
+    if issues:
+        raise DraftRejected(issues)
 
     # 从后往前删除选了删除的动作。
     actions: list[Any] = copilot["actions"]
@@ -383,11 +484,16 @@ def finalize_draft(text: str, open_res: Callable[..., Resources] = open_resource
         del actions[index]
         del action_ids[index]
 
-    # 干员表：只删除工具生成、已经没有部署动作引用的条目；留下的条目去掉 generated 标记。
+    # 干员表：只删除工具生成、已经没有部署动作把它当干员部署的条目；留下的条目去掉 generated 标记。
+    entries = _entries(copilot)
+    units = semantics.units(entries)
     deployed = {
         a["name"]
         for a in actions
-        if isinstance(a, dict) and action_type(a, protocol) == "Deploy" and isinstance(a.get("name"), str)
+        if isinstance(a, dict)
+        and action_type(a, protocol) == "Deploy"
+        and isinstance(a.get("name"), str)
+        and _deploys_operator(a, units)
     }
     oper_ids: list[int] = []
     if "opers" in copilot:
@@ -401,7 +507,7 @@ def finalize_draft(text: str, open_res: Callable[..., Resources] = open_resource
 
     issues = _duplicate_opers(copilot.get("opers", []), oper_ids)
     issues += check_copilot(copilot, protocol, action_ids, oper_ids)
-    issues += _Semantics(res, protocol).check(copilot, action_ids, oper_ids)
+    issues += semantics.check(copilot, action_ids, oper_ids)
     if issues:
         raise DraftRejected([f"作业 {m}" for m in issues])
     return copilot

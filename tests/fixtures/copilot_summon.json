@@ -1,0 +1,14 @@
+{
+  "minimum_required": "v6.7.0",
+  "stage_name": "act56side_ex04",
+  "difficulty": 2,
+  "doc": {"title": "合成的人写作业：凯尔希和召唤物 Mon3tr，加一个障碍物"},
+  "opers": [{"name": "凯尔希", "skill": 3, "skill_usage": 1}],
+  "actions": [
+    {"type": "Deploy", "name": "凯尔希", "location": [2, 0], "direction": "Up"},
+    {"type": "Deploy", "name": "Mon3tr", "location": [1, 0], "direction": "Up"},
+    {"type": "Deploy", "name": "障碍物", "location": [1, 1]},
+    {"type": "Deploy", "name": "Mon3tr", "location": [2, 1], "direction": "上"},
+    {"type": "SkillDaemon"}
+  ]
+}

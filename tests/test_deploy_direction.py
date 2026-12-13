@@ -106,7 +106,7 @@ def compile_direction(direction):
     evidence = (Evidence("deploy-01-direction.jpg", "朝向选择 UI", 18.0),)
     event = DeployEvent(
         video_time=18.0,
-        operator=(Candidate("冻河", 0.99),),
+        name=(Candidate("冻河", 0.99),),
         skill=(Candidate(2, 0.99),),
         elite=(Candidate(2, 0.97),),
         location=(Candidate(TILE, 0.99),),
@@ -389,6 +389,6 @@ def test_second_deployment_of_the_same_operator_is_flagged_as_redeploy(tmp_path)
         for i in range(0, video.frame_count, 2)
     ]
     first, second = finder.find(samples)
-    assert first.operator[0].value == second.operator[0].value == "冻河"
+    assert first.name[0].value == second.name[0].value == "冻河"
     assert Flag.REDEPLOY not in first.flags
     assert Flag.REDEPLOY in second.flags

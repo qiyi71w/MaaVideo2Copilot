@@ -1,0 +1,402 @@
+"""召唤物与关卡装置：单关文件、部署识别里的身份候选、定稿、评估，以及合成读数序列 → 草稿 → 定稿 → 评估的全流程。
+资源来自本地假上游（tests/fake_upstream.py）：凯尔希带召唤物 Mon3tr，另有同名干员 Mon3tr；本关 tokenCards 有障碍物。"""
+
+import copy
+import json
+from dataclasses import dataclass
+from pathlib import Path
+
+import numpy as np
+import pytest
+from fake_upstream import LEVEL_FILE, gamedata_files
+from test_deploy_direction import SIDE, canvas, with_arrow, with_diamond
+from test_summon_identity import event
+
+from maavideo2copilot.analyze.deploy import DeployFinder, Sample, StageGeometry
+from maavideo2copilot.analyze.detector import Box
+from maavideo2copilot.analyze.identity import Identifier
+from maavideo2copilot.analyze.ocr import Text
+from maavideo2copilot.analyze.pipeline import stage_devices, summons_of
+from maavideo2copilot.analyze.screen import PanelText, Screen
+from maavideo2copilot.draft import DraftRejected, compile_draft, finalize_draft, load_protocol
+from maavideo2copilot.draft.format import ACTION, CATEGORY, FIELD
+from maavideo2copilot.evaluate.compare import NOT_COMPARED, compare, reference_deploys
+from maavideo2copilot.observation import (
+    Candidate,
+    DeploymentObservation,
+    Difficulty,
+    Direction,
+    Estimate,
+    Evidence,
+    Source,
+    SpeedState,
+    TimeSpan,
+    UnitKind,
+)
+from maavideo2copilot.resources import GAMEDATA, ResourceError, StageInfo, Token, TokenCard, open_resources
+
+REFERENCE = Path(__file__).parent / "fixtures" / "copilot_summon.json"
+
+
+@pytest.fixture
+def res(fake):
+    return open_resources(*fake.publish_both("v1"))
+
+
+# ---- 资源：召唤物、费用和单关文件 ----
+
+
+def test_summons_costs_and_stage_level_come_from_the_pinned_data(res):
+    assert res.summons("char_9108_kalts") == [Token("token_9201_kalts_mon3tr", "Mon3tr", (10, 10, 10))]
+    assert res.costs("char_9109_monstr") == (16, 18, 18)
+    level = res.stage_level(res.find_stages("act56side_ex04#f#")[0])
+    assert level.token_cards == (TokenCard(Token("trap_9301_crate", "障碍物", (5,)), 10, False),)
+    # 单关文件的行号自下而上：2 行地图的第 0 行是作业坐标里的第 1 行
+    (inst,) = level.token_insts
+    assert (inst.token.name, inst.location, inst.hidden) == ("障碍物", (2, 1), False)
+
+
+def test_stage_level_is_cached_for_offline_use(fake, res):
+    info = res.find_stages("act56side_ex04")[0]
+    first = res.stage_level(info)
+    fake.stop()
+    assert open_resources(res.maa_sha, res.gamedata_sha).stage_level(info) == first
+
+
+def test_malformed_stage_level_is_rejected_and_not_cached(fake):
+    files = gamedata_files("v1")
+    files[LEVEL_FILE] = json.dumps(
+        {"mapData": {"map": [[0]]}, "predefines": {"tokenCards": [{"initialCnt": 1}]}}
+    ).encode()
+    maa = fake.publish_both("v1")[0]
+    res = open_resources(maa, fake.publish(GAMEDATA, files))
+    info = res.find_stages("act56side_ex04")[0]
+    with pytest.raises(ResourceError, match="校验失败"):
+        res.stage_level(info)
+    assert not any(p.name.endswith(".json") for p in res._cache.root.joinpath("files", "gamedata").rglob("level_*"))
+
+
+def test_level_id_must_stay_inside_the_levels_directory(res):
+    info = StageInfo("x", "activities/../../excel/character_table", "X-1", "x", 3, 2, "x.json")
+    with pytest.raises(ResourceError, match="levelId"):
+        res.stage_level(info)
+
+
+# ---- 部署识别：合成的读数序列 ----
+#
+# 每一段是一次部署，10 帧/秒、120 帧：帧 40–66 拖卡（侧视机位），有朝向选择界面时 60 起出现菱形、62 起箭头朝 Up，
+# 67 起单位落地、费用降下来、检测器在目标格上看到单位。画面左上角的像素记录读数：(0,0) 费用，(0,1) 侧视机位的面板，
+# (0,2) 已落地，(0,3) 第几段（信息面板读数按它给出）。假上游的地图是 3 列 2 行，画面上借用朝向测试的格心（右移 4 列、下移 3 行）。
+
+FPS, FRAMES = 10.0, 120
+DRAG, DIAMOND, CHOSEN, LANDED = 40, 60, 62, 67
+SCREEN = {(c, r): SIDE[(c + 4, r + 3)] for c in range(3) for r in range(2)}
+
+
+@dataclass(frozen=True)
+class Segment:
+    name: str
+    skill: str | None
+    drop: tuple[int, int]  # 骤降前、后的费用
+    tile: tuple[int, int]
+    diamond: bool = True
+
+
+def frame(segments: list[Segment], i: int) -> np.ndarray:
+    n, j = divmod(i, FRAMES)
+    seg = segments[n]
+    side = DRAG <= j < LANDED
+    shown = (seg.tile[0] + 4, seg.tile[1] + 3)
+    img = canvas()
+    if side and seg.diamond and j >= DIAMOND:
+        img = with_diamond(img, shown)
+        if j >= CHOSEN:
+            img = with_arrow(img, Direction.UP, tile=shown)
+    img[0, 0] = (seg.drop[0] if j < LANDED else seg.drop[1], 0, 0)
+    img[0, 1] = (200 if side else 0, 0, 0)
+    img[0, 2] = (1 if j >= LANDED else 0, 0, 0)
+    img[0, 3] = (n, 0, 0)
+    return img
+
+
+class Video:
+    fps = FPS
+
+    def __init__(self, segments):
+        self.segments = segments
+        self.frame_count = FRAMES * len(segments)
+
+    def time(self, index):
+        return round(index / FPS, 3)
+
+    def frames(self, start, stop):
+        for i in range(max(0, start), min(stop, self.frame_count)):
+            yield i, frame(self.segments, i)
+
+    def frame(self, index):
+        return frame(self.segments, index)
+
+
+class Reader:
+    def __init__(self, segments):
+        self.segments = segments
+
+    def cost(self, img):
+        return int(img[0, 0, 0])
+
+    def side_panel(self, img):
+        return img[0, 1, 0] == 200
+
+    def panel(self, img):
+        seg = self.segments[int(img[0, 3, 0])]
+        return PanelText(Text(seg.name, 0.99), Text(seg.skill, 0.99) if seg.skill else None, 60, ())
+
+
+def find(res, segments, tmp_path, roster=()):
+    def detector(img):
+        if img[0, 2, 0] != 1:
+            return []
+        x, y = SCREEN[segments[int(img[0, 3, 0])].tile]
+        return [Box(round(x) - 30, round(y) + 20, 60, 60, 0.9)]
+
+    tmp_path.mkdir(exist_ok=True)
+    stage_map = res.stage_map(res.find_stages("act56side_ex04#f#")[0])
+    geometry = StageGeometry(stage_map.tiles, SCREEN, SCREEN)
+    finder = DeployFinder(
+        Video(segments),
+        Reader(segments),
+        detector,
+        geometry,
+        tmp_path,
+        Identifier(res),
+        tuple(roster),
+        stage_devices(res, stage_map.info),
+        summons_of(res),
+    )
+    samples = []
+    for i in range(0, FRAMES * len(segments), 2):
+        seg, j = segments[i // FRAMES], i % FRAMES
+        screen = Screen.BATTLE_SIDE if DRAG <= j < LANDED else Screen.BATTLE
+        samples.append(Sample(i, i / FPS, screen, seg.drop[0] if j < LANDED else seg.drop[1]))
+    return finder.find(samples), finder
+
+
+KALTSIT = Segment("凯尔希", "sk_char_9108_kalts_3", (20, 4), (2, 0))
+MON3TR = Segment("Mon3tr", None, (20, 10), (1, 0))  # 降 10：凯尔希的召唤物 Mon3tr 的费用
+CRATE = Segment("障碍物", None, (20, 15), (1, 1), diamond=False)  # 没有朝向选择界面
+MON3TR_UNSURE = Segment("Mon3tr", None, (20, 8), (2, 1))  # 降 12：召唤物和干员的费用都对不上
+
+
+def kind_of(event):
+    return [c.value for c in event.kind]
+
+
+def test_without_roster_summons_come_from_operators_identified_earlier(res, tmp_path):
+    (kaltsit, mon3tr), finder = find(res, [KALTSIT, MON3TR], tmp_path)
+    assert kind_of(kaltsit) == [UnitKind.OPERATOR]
+    assert mon3tr.name[0].value == "Mon3tr" and kind_of(mon3tr) == [UnitKind.SUMMON]
+    assert mon3tr.signals.cost_drop == 10
+    assert mon3tr.skill == () and mon3tr.role == ()
+    assert {u.name for u in finder.units} == {"Mon3tr", "障碍物"}
+    # 之前没有识别出凯尔希时，Mon3tr 只可能是干员
+    tocka_first = Segment("冻河", None, (20, 4), (2, 0))
+    ranged = Segment("Mon3tr", None, (20, 10), (2, 1))  # 干员 Mon3tr 是远程干员
+    (_, alone), _ = find(res, [tocka_first, ranged], tmp_path / "b")
+    assert kind_of(alone) == [UnitKind.OPERATOR]
+
+
+def test_with_roster_summons_come_from_the_roster(res, tmp_path):
+    (mon3tr,), finder = find(res, [MON3TR_UNSURE], tmp_path, roster=("凯尔希",))
+    # 编队名单里没有干员 Mon3tr：费用对不上也能定下是召唤物
+    assert kind_of(mon3tr) == [UnitKind.SUMMON]
+    assert {u.name for u in finder.units} == {"Mon3tr", "障碍物"}
+
+
+def test_devices_come_from_token_cards_and_get_no_direction(res, tmp_path):
+    (_, crate), _ = find(res, [KALTSIT, CRATE], tmp_path)
+    assert crate.name[0].value == "障碍物" and kind_of(crate) == [UnitKind.DEVICE]
+    assert crate.direction_ui is False
+    note = next(e.note for e in crate.evidence if e.image.endswith("direction.jpg"))
+    assert "朝向写“无”" in note
+
+
+def test_repeated_summon_deploys_are_not_flagged_as_redeploys(res, tmp_path):
+    events, _ = find(res, [KALTSIT, MON3TR, MON3TR], tmp_path)
+    assert [bool(e.flags) for e in events] == [False, False, False]
+
+
+# ---- 草稿 → 定稿 ----
+
+EVIDENCE = (Evidence("stage-title.jpg", "开场标题", 10.0),)
+
+
+def draft_of(res, events, units=None, roster=()):
+    units = (
+        units
+        if units is not None
+        else (*summons_of(res)("凯尔希"), *stage_devices(res, res.find_stages("act56side_ex04#f#")[0]))
+    )
+    obs = DeploymentObservation(
+        source=Source("sample.mp4"),
+        battle=TimeSpan(10.0, 10.0 + 12.0 * len(events)),
+        stage=Estimate((Candidate("act56side_ex04", 1.0),), EVIDENCE),
+        difficulty=Estimate((Candidate(Difficulty.RAID, 1.0),), EVIDENCE),
+        roster=tuple(roster),
+        initial_speed=SpeedState(1, EVIDENCE),
+        speed_toggles=(),
+        deployments=tuple(events),
+        battle_end=Evidence("battle-end.jpg", "结算", 99.0),
+        units=tuple(units),
+    )
+    return compile_draft(obs, res.versions, load_protocol(res).minimum_required)
+
+
+DEFAULTS = {"skill": 1, "skill_usage": 0, "direction": "Up"}
+
+
+def choose(draft, category=None):
+    """模拟用户处理待确认项：字段型取最高候选（没有候选时按字段填一个合法值），类别型选 category，操作型保留。"""
+    draft = copy.deepcopy(draft)
+    for item in draft["pending"]:
+        if item["kind"] == CATEGORY:
+            item["chosen"] = category
+        elif item["kind"] == ACTION:
+            item["chosen"] = "keep"
+        elif item["candidates"]:
+            item["chosen"] = item["candidates"][0]["value"]
+        else:
+            item["chosen"] = DEFAULTS[item["pointer"].rsplit("/", 1)[1]]
+    return draft
+
+
+def finalize(draft):
+    return finalize_draft(json.dumps(draft, ensure_ascii=False))
+
+
+def rejected(draft) -> list[str]:
+    with pytest.raises(DraftRejected) as e:
+        finalize(draft)
+    return e.value.issues
+
+
+def deploy_event(name, tile, kind=UnitKind.OPERATOR, direction=Direction.UP, t=20.0, role=()):
+    direction_ui = direction is not None
+    return event(
+        t,
+        name,
+        location=tile,
+        direction=(Candidate(direction, 0.99),) if direction else (),
+        direction_ui=direction_ui,
+        kind=(Candidate(kind, 1.0),),
+        role=role,
+    )
+
+
+def test_summon_and_device_names_pass_without_tile_type_checks(res):
+    events = [
+        deploy_event("凯尔希", (2, 0)),
+        deploy_event("Mon3tr", (0, 0), UnitKind.SUMMON, t=30.0),  # 突袭地图 (0, 0) 不可部署：召唤物不按格子类型拦截
+        deploy_event("障碍物", (2, 0), UnitKind.DEVICE, direction=None, t=40.0),
+        deploy_event("障碍物", (2, 0), UnitKind.DEVICE, direction=None, t=50.0),  # 同一格再放：不做占用检查
+    ]
+    copilot = finalize(choose(draft_of(res, events)))
+    assert copilot["opers"] == [{"name": "凯尔希", "skill": 1, "skill_usage": 0}]
+    assert copilot["actions"][1:4] == [
+        {"type": "Deploy", "name": "Mon3tr", "location": [0, 0], "direction": "Up"},
+        {"type": "Deploy", "name": "障碍物", "location": [2, 0], "direction": "None"},
+        {"type": "Deploy", "name": "障碍物", "location": [2, 0], "direction": "None"},
+    ]
+
+
+@pytest.mark.parametrize(
+    ("mutate", "issue"),
+    [
+        (lambda d: d["copilot"]["actions"][1].update(location=[3, 0]), "/actions/1：格子 [3, 0] 在地图外"),
+        (lambda d: d["copilot"]["actions"][1].update(name="棋子"), "/actions/1：部署的 棋子 不在干员表里，也不是"),
+        (lambda d: d["copilot"]["actions"][1].update(role="medic"), "/actions/1：写了 role 的部署按干员检查"),
+        (lambda d: d["copilot"]["actions"][0].update(role="召唤物"), "/actions/0：role 必须是 MAA 认识的职业名之一"),
+        (lambda d: d["copilot"]["actions"][0].update(role="guard"), "/actions/0：role 必须是 MAA 认识的职业名之一"),
+        (lambda d: d["copilot"]["opers"][0].update(role="Summon"), "/opers/0：role 必须是 MAA 认识的职业名之一"),
+        (lambda d: d["copilot"]["actions"][2].update(location=[2, 0]), "/actions/2：格子 [2, 0] 已经被 /actions/0"),
+    ],
+)
+def test_finalize_rejects(res, mutate, issue):
+    events = [
+        deploy_event("凯尔希", (2, 0)),
+        deploy_event("Mon3tr", (1, 0), UnitKind.SUMMON, t=30.0),
+        deploy_event("能天使", (2, 1), t=40.0),
+    ]
+    draft = choose(draft_of(res, events))
+    mutate(draft)
+    issues = rejected(draft)
+    assert any(issue in m for m in issues), issues
+
+
+def test_role_on_the_operator_side_passes_and_is_checked_against_its_forms(res):
+    events = [
+        deploy_event("凯尔希", (2, 0)),
+        deploy_event("Mon3tr", (2, 1), t=30.0, role=(Candidate("medic", 1.0),)),
+        deploy_event("Mon3tr", (1, 0), UnitKind.SUMMON, t=40.0),
+    ]
+    draft = choose(draft_of(res, events))
+    assert draft["copilot"]["actions"][1]["role"] == "medic"
+    copilot = finalize(draft)
+    assert [o["name"] for o in copilot["opers"]] == ["凯尔希", "Mon3tr"]
+    assert "role" not in copilot["actions"][2]
+    draft["copilot"]["actions"][1]["role"] = "sniper"
+    assert any("干员 Mon3tr 没有职业为 sniper 的形态" in m for m in rejected(draft))
+
+
+# ---- 全流程：合成读数序列 → 草稿 → 定稿 → 评估 ----
+
+
+def test_synthetic_readings_to_draft_finalize_and_evaluate(res, tmp_path):
+    segments = [KALTSIT, MON3TR, CRATE, MON3TR_UNSURE]
+    events, finder = find(res, segments, tmp_path)
+    draft = draft_of(res, events, finder.units)
+    copilot = draft["copilot"]
+    actions = copilot["actions"]
+
+    # 召唤物 Mon3tr：不进干员表、不写 role；跨类别分不开的第二个 Mon3tr 列为类别型待确认项
+    assert draft["unit_kinds"] == ["operator", "summon", "device", "operator", None]
+    assert actions[1] == {"type": "Deploy", "name": "Mon3tr", "location": [1, 0], "direction": "Up"}
+    assert actions[2]["direction"] == "None"
+    assert draft["generated_opers"] == ["凯尔希", "Mon3tr"]
+    (category,) = [p for p in draft["pending"] if p["kind"] == CATEGORY]
+    assert category["pointer"] == "/actions/3"
+    assert {c["value"] for c in category["candidates"]} == {"operator", "summon"}
+    assert not [p for p in draft["pending"] if p["kind"] == FIELD and p["pointer"].startswith("/actions/1/")]
+
+    # 评估：对照人写作业（召唤物和装置不在干员表里，装置没写朝向）
+    protocol = load_protocol(res)
+    reference = json.loads(REFERENCE.read_text("utf-8"))
+    result = compare(draft, reference, protocol)
+    assert result["compared"]
+    summon, device, unsure = result["positions"][1:]
+    assert summon["operator"]["result"] == "correct" and summon["operator"]["tool_kind"] == "summon"
+    assert summon["skill"]["result"] == NOT_COMPARED
+    assert device["direction"]["result"] == NOT_COMPARED and result["direction_not_compared"] == 1
+    assert unsure["operator"]["result"] == "pending_hit"
+    assert result["fields"]["operator"]["silent_error"] == 0
+    assert sum(result["fields"]["skill"].values()) == 1
+
+    # 定稿：类别型待确认项分别选干员和召唤物，作业不同，两种都通过检查
+    as_summon = finalize(choose(draft, "summon"))
+    as_operator = finalize(choose(draft, "operator"))
+    assert [o["name"] for o in as_summon["opers"]] == ["凯尔希"]
+    assert "role" not in as_summon["actions"][3]
+    assert [o["name"] for o in as_operator["opers"]] == ["凯尔希", "Mon3tr"]
+    assert as_operator["actions"][3]["role"] == "medic"
+    # 两份作业里没写 role 的召唤物 Mon3tr 都在近战位 [1, 0]：没有被当成远程干员 Mon3tr 检查格子类型
+    assert as_summon["actions"][1] == as_operator["actions"][1] == actions[1]
+    # 人写作业按召唤物写的那一份，部署和人写作业逐个对得上
+    ref = reference_deploys(reference, protocol)
+    assert [(a["name"], a["location"]) for a in as_summon["actions"] if a["type"] == "Deploy"] == [
+        (r.operator, r.location) for r in ref
+    ]
+
+
+def test_category_choice_must_be_a_unit_kind(res, tmp_path):
+    events, finder = find(res, [KALTSIT, MON3TR_UNSURE], tmp_path)
+    draft = choose(draft_of(res, events, finder.units), "干员")
+    assert any("chosen 只能是" in m for m in rejected(draft))

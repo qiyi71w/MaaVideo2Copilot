@@ -25,9 +25,21 @@ OTHER_OPERATORS = [
     ("char_9105_amiya_guard", "阿米娅", "MELEE", "WARRIOR", 2),
     ("char_9106_amiya_caster", "阿米娅", "RANGED", "CASTER", 3),
     ("char_9107_gladiia", "歌蕾蒂娅", "MELEE", "SPECIAL", 3),
+    ("char_9108_kalts", "凯尔希", "RANGED", "MEDIC", 3),
+    ("char_9109_monstr", "Mon3tr", "RANGED", "MEDIC", 3),
 ]
 # 游戏数据里的职业描述：钩索师是近战干员，特性写着可以放置于远程位。
 DESCRIPTIONS = {"char_9107_gladiia": "技能可以使敌人产生<@ba.kw>位移</>\n可以放置于远程位"}
+# 召唤物和关卡装置：(id, 名字, position, profession, 各阶段费用)。凯尔希的召唤物 Mon3tr 和干员 Mon3tr 同名。
+TOKENS = [
+    ("token_9201_kalts_mon3tr", "Mon3tr", "MELEE", "TOKEN", [10, 10, 10]),
+    ("trap_9301_crate", "障碍物", "NONE", "TRAP", [5]),
+]
+# 各阶段的部署费用（游戏数据 phases[].attributesKeyFrames[0].data.cost）；没列的干员不写费用。
+COSTS = {"char_9108_kalts": [16, 18, 18], "char_9109_monstr": [16, 18, 18]}
+SUMMONS = {"char_9108_kalts": ["token_9201_kalts_mon3tr"]}
+# 单关文件（普通和突袭共用）：待部署区有 10 个障碍物，地图上预先摆着一个障碍物，在单关文件的第 0 行（最下面一行）第 2 列。
+LEVEL_FILE = up.LEVEL_DIR + "activities/act56side/level_act56side_ex04.json"
 
 # 工单规定的“最新”：MAA 是 dev-v2 分支，游戏数据是默认分支（GitHub 的 HEAD）。
 # 这里写死，不引用生产代码的常量，改错分支时测试才会失败。
@@ -129,6 +141,8 @@ def maa_files(tag: str) -> dict[str, bytes]:
     }
     for char_id, name, position, profession, _ in OTHER_OPERATORS:
         chars[char_id] = {"name": name, "position": position, "profession": profession, "rangeId": ["1-1"]}
+    for token_id, name, position, profession, _ in TOKENS:
+        chars[token_id] = {"name": name, "position": position, "profession": profession, "rangeId": ["1-1"]}
     return {
         up.STAGE_INDEX: _json(stages),
         up.TILE_DIR + RAID_STAGE_FILE: _json(stage_map("act56side_ex04#f#", 0)),
@@ -149,9 +163,35 @@ def icon_png(tag: str) -> bytes:
     return cv2.imencode(".png", np.full((24, 24), level, np.uint8))[1].tobytes()
 
 
+def _phases(costs: list[int] | None = None) -> list[dict]:
+    levels = [50, 70, 80]
+    if costs is None:
+        return [{"maxLevel": top} for top in levels]
+    return [
+        {"maxLevel": top, "attributesKeyFrames": [{"level": 1, "data": {"cost": cost}}]}
+        for top, cost in zip(levels, costs, strict=False)
+    ]
+
+
+def level_file() -> dict:
+    """单关文件：mapData.map 和关卡地图一样 2 行 3 列；tokenInsts 的行号自下而上。"""
+
+    def token(key: str) -> dict:
+        return {"characterKey": key, "level": 1, "phase": "PHASE_0"}
+
+    return {
+        "options": {"initialCost": 10, "maxCost": 99, "costIncreaseTime": 1.0},
+        "mapData": {"map": [[0, 1, 2], [3, 4, 5]], "tiles": []},
+        "predefines": {
+            "tokenCards": [{"initialCnt": 10, "hidden": False, "inst": token("trap_9301_crate")}],
+            "tokenInsts": [{"position": {"row": 0, "col": 2}, "hidden": False, "inst": token("trap_9301_crate")}],
+        },
+    }
+
+
 def gamedata_files(tag: str) -> dict[str, bytes]:
     """一个合成的游戏数据提交。tag 写进德克萨斯二技能的名字。"""
-    phases = [{"maxLevel": 50}, {"maxLevel": 70}, {"maxLevel": 80}]
+    phases = _phases()
     chars = {f"char_9{i:02d}_filler": {"name": f"填充{i}", "skills": [], "phases": phases} for i in range(10)}
     chars["char_102_texas"] = {
         "name": "德克萨斯",
@@ -161,10 +201,14 @@ def gamedata_files(tag: str) -> dict[str, bytes]:
     skills = {f"sk_filler_{i}": {"levels": [{"name": f"填充技能{i}"}]} for i in range(10)}
     for char_id, name, _, _, count in OTHER_OPERATORS:
         ids = [f"sk_{char_id}_{n}" for n in range(1, count + 1)]
-        chars[char_id] = {"name": name, "skills": [{"skillId": s} for s in ids], "phases": phases}
+        chars[char_id] = {"name": name, "skills": [{"skillId": s} for s in ids], "phases": _phases(COSTS.get(char_id))}
         if char_id in DESCRIPTIONS:
             chars[char_id]["description"] = DESCRIPTIONS[char_id]
+        if char_id in SUMMONS:
+            chars[char_id]["displayTokenDict"] = dict.fromkeys(SUMMONS[char_id], True)
         skills.update({s: {"levels": [{"name": s}]} for s in ids})
+    for token_id, name, _, _, costs in TOKENS:
+        chars[token_id] = {"name": name, "skills": [], "phases": _phases(costs)}
     skills["skcom_charge_cost[3]"] = {"levels": [{"name": "冲锋号令·γ型"}]}
     skills["skchr_texas_2"] = {"levels": [{"name": f"剑雨 {tag}"}]}
     skills["skchr_amiya2_1"] = {"levels": [{"name": "影霄"}]}
@@ -174,6 +218,7 @@ def gamedata_files(tag: str) -> dict[str, bytes]:
         up.CHARACTER_TABLE: _json(chars),
         up.CHAR_PATCH_TABLE: _json(patch),
         up.SKILL_TABLE: _json(skills),
+        LEVEL_FILE: _json(level_file()),
     }
 
 

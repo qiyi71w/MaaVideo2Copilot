@@ -2,16 +2,19 @@
 
 只看两边的部署动作，按部署顺序一一对应；比较的字段本身不用来决定对应关系，只在部署数量对不上、
 需要从带删除候选的部署里挑出多出来的那几个时，用干员和格子判断剩下的部署是否与人写作业一致。
+部署的可以是干员，也可以是召唤物或关卡装置：人写作业里不在干员表里的部署名按召唤物或关卡装置处理。
 """
 
 from collections import Counter
 from dataclasses import dataclass
 from typing import Any
 
-from maavideo2copilot.draft.format import ACTION, DELETE, FIELD
+from maavideo2copilot.draft.format import ACTION, CATEGORY, DELETE, FIELD
 from maavideo2copilot.draft.protocol import CopilotProtocol, action_type, is_int, is_location
+from maavideo2copilot.observation import UnitKind
 
 DEPLOY = "Deploy"
+NO_DIRECTION = "None"  # 协议里“无”朝向的英文写法
 
 # 比较的字段，依次是干员、几技能、格子、朝向、部署顺序。
 FIELDS = ("operator", "skill", "location", "direction", "order")
@@ -22,6 +25,8 @@ PENDING_HIT = "pending_hit"  # 待确认且候选中有正确值
 PENDING_MISS = "pending_miss"  # 待确认但候选中没有正确值
 SILENT_ERROR = "silent_error"  # 静默错误：没有列为待确认项，而且是错的
 CATEGORIES = (CORRECT, PENDING_HIT, PENDING_MISS, SILENT_ERROR)
+# 逐位对照里不参加比较的字段：召唤物和关卡装置的几技能，以及工具有“没有朝向选择界面”证据的部署的朝向。
+NOT_COMPARED = "not_compared"
 
 
 class InvalidReference(Exception):
@@ -31,14 +36,18 @@ class InvalidReference(Exception):
 @dataclass(frozen=True)
 class _RefDeploy:
     action: int  # 在人写作业 actions 里的下标
-    operator: str
-    skill: int
+    operator: str  # 部署名：干员、召唤物或关卡装置的名字
+    skill: int | None  # 召唤物和关卡装置没有几技能
     location: list[int]
-    direction: str  # 协议里的英文写法
+    direction: str  # 协议里的英文写法；没写或写 null 时是 "None"
+
+    @property
+    def is_operator(self) -> bool:
+        return self.skill is not None
 
 
 def reference_deploys(copilot: Any, protocol: CopilotProtocol) -> list[_RefDeploy]:
-    """人写作业里的部署动作，几技能取自干员表。"""
+    """人写作业里的部署动作，几技能取自干员表。部署名不在干员表里、也没写职业 role 的，是召唤物或关卡装置。"""
     if not isinstance(copilot, dict) or not isinstance(copilot.get("actions"), list):
         raise InvalidReference("不是作业：没有动作列表 actions")
     opers: dict[str, dict[str, Any]] = {}
@@ -60,19 +69,25 @@ def reference_deploys(copilot: Any, protocol: CopilotProtocol) -> list[_RefDeplo
         name = action.get("name")
         if name in groups:
             raise InvalidReference(f"{where} 部署的是干员组 {name}；评估只比较直接写干员名的部署")
-        oper = opers.get(name) if isinstance(name, str) else None
-        if oper is None:
-            raise InvalidReference(f"{where} 的干员 {name!r} 不在干员表 opers 里")
-        skill = oper.get("skill")
-        if not (is_int(skill) and 1 <= skill <= 3):
-            raise InvalidReference(f"干员表里 {name} 的几技能 skill 不是 1–3：{skill!r}")
+        if not isinstance(name, str) or not name.strip():
+            raise InvalidReference(f"{where} 没有写部署的名字 name：{name!r}")
+        oper = opers.get(name)
+        skill = None
+        if oper is not None:
+            skill = oper.get("skill")
+            if not (is_int(skill) and 1 <= skill <= 3):
+                raise InvalidReference(f"干员表里 {name} 的几技能 skill 不是 1–3：{skill!r}")
+        elif "role" in action:
+            raise InvalidReference(f"{where} 写了职业 role，部署的是干员，但干员 {name!r} 不在干员表 opers 里")
         location = action.get("location")
         if not is_location(location):
             raise InvalidReference(f"{where} 的格子 location 不是两个整数：{location!r}")
         direction = action.get("direction")
-        if not isinstance(direction, str) or direction not in protocol.directions:
+        if direction is None:  # 召唤物和关卡装置的部署常常不写朝向，按“无”比较
+            direction = NO_DIRECTION
+        elif not isinstance(direction, str) or direction not in protocol.directions:
             raise InvalidReference(f"{where} 的朝向 direction 不认识：{direction!r}")
-        deploys.append(_RefDeploy(i, name, skill, location, protocol.directions[direction]))
+        deploys.append(_RefDeploy(i, name, skill, location, protocol.directions.get(direction, direction)))
     return deploys
 
 
@@ -91,7 +106,8 @@ class _Field:
 class _ToolDeploy:
     action: int  # 在草稿 copilot.actions 里的原始下标
     operator: _Field
-    skill: _Field | None  # None：干员表里没有这名干员的条目
+    kind: _Field  # 单位类别（UnitKind 的取值）；pending 是类别型待确认项
+    skill: _Field | None  # None：干员表里没有这个名字的条目
     location: _Field
     direction: _Field
     deletable: bool  # 有操作型待确认项，候选里有删除
@@ -100,15 +116,26 @@ class _ToolDeploy:
         """干员和格子的最高候选或待确认候选里，包含人写作业的值。"""
         return ref.operator in self.operator.options() and ref.location in self.location.options()
 
+    def no_direction_ui(self, protocol: CopilotProtocol) -> bool:
+        """工具有“没有朝向选择界面”的画面证据：召唤物或关卡装置的部署，朝向直接写了“无”、没有待确认项。"""
+        return (
+            self.kind.pending is None
+            and self.kind.value != UnitKind.OPERATOR
+            and self.direction.pending is None
+            and protocol.directions.get(self.direction.value) == NO_DIRECTION
+        )
+
 
 def _tool_deploys(draft: dict[str, Any], protocol: CopilotProtocol) -> list[_ToolDeploy]:
     copilot = draft["copilot"]
     fields = {p["pointer"]: p for p in draft["pending"] if p["kind"] == FIELD}
+    categories = {p["pointer"]: p for p in draft["pending"] if p["kind"] == CATEGORY}
     deletable = {
         p["pointer"]
         for p in draft["pending"]
         if p["kind"] == ACTION and any(c["value"] == DELETE for c in p["candidates"])
     }
+    kinds = draft.get("unit_kinds") or []
     oper_index: dict[Any, int] = {}
     for j, oper in enumerate(copilot["opers"]):
         oper_index.setdefault(oper.get("name"), j)
@@ -124,10 +151,12 @@ def _tool_deploys(draft: dict[str, Any], protocol: CopilotProtocol) -> list[_Too
         name = action.get("name")
         j = oper_index.get(name)
         skill = None if j is None else field(f"/opers/{j}/skill", copilot["opers"][j].get("skill"))
+        kind = kinds[i] if i < len(kinds) and kinds[i] else UnitKind.OPERATOR
         deploys.append(
             _ToolDeploy(
                 action=i,
                 operator=field(f"{where}/name", name),
+                kind=_Field(kind, categories.get(where)),
                 skill=skill,
                 location=field(f"{where}/location", action.get("location")),
                 direction=field(f"{where}/direction", action.get("direction")),
@@ -142,6 +171,12 @@ def _judge(field: _Field, truth: Any, normalize=lambda v: v) -> str:
         hit = any(normalize(c["value"]) == truth for c in field.pending["candidates"])
         return PENDING_HIT if hit else PENDING_MISS
     return CORRECT if normalize(field.value) == truth else SILENT_ERROR
+
+
+def _worst(*results: str) -> str:
+    """几部分合成一个字段时取最差的结果：静默错误 > 待确认无正确值 > 待确认有正确值 > 正确。"""
+    order = (SILENT_ERROR, PENDING_MISS, PENDING_HIT, CORRECT)
+    return min(results, key=order.index)
 
 
 def _deletions(tool: list[_ToolDeploy], ref: list[_RefDeploy]) -> tuple[int, list[int]]:
@@ -217,25 +252,45 @@ def compare(draft: dict[str, Any], reference: dict[str, Any], protocol: CopilotP
     def direction(value: Any) -> Any:
         return protocol.directions.get(value, value) if isinstance(value, str) else value
 
+    def is_operator(value: Any) -> bool:
+        return value == UnitKind.OPERATOR
+
     positions = []
+    no_direction_ui = 0
     for t, r in zip(aligned, ref, strict=True) if aligned is not None else ():
-        # 草稿的干员表里没有这名干员（干员名没有候选）时，也就没有几技能的值和待确认项。
-        skill = _judge(t.skill, r.skill) if t.skill is not None else SILENT_ERROR
+        # 干员一项同时比较名字和类别（干员，还是召唤物或关卡装置）。
+        operator = _worst(_judge(t.operator, r.operator), _judge(t.kind, r.is_operator, is_operator))
+        if not r.is_operator:
+            skill = NOT_COMPARED  # 召唤物和关卡装置没有几技能
+        elif t.skill is None:
+            # 草稿的干员表里没有这个名字（名字没有候选，或认成了召唤物、关卡装置）时，也就没有几技能的值和待确认项。
+            skill = SILENT_ERROR
+        else:
+            skill = _judge(t.skill, r.skill)
+        if t.no_direction_ui(protocol):
+            facing = NOT_COMPARED  # 工具有“没有朝向选择界面”的证据，朝向不比较，单列数量
+            no_direction_ui += 1
+        else:
+            facing = _judge(t.direction, r.direction, direction)
         results = {
-            "operator": (t.operator.value, r.operator, _judge(t.operator, r.operator)),
+            "operator": (t.operator.value, r.operator, operator),
             "skill": (t.skill.value if t.skill else None, r.skill, skill),
             "location": (t.location.value, r.location, _judge(t.location, r.location)),
-            "direction": (t.direction.value, r.direction, _judge(t.direction, r.direction, direction)),
+            "direction": (t.direction.value, r.direction, facing),
         }
         entry: dict[str, Any] = {"tool_action": t.action, "reference_action": r.action}
         for name, (value, truth, category) in results.items():
-            counts[name][category] += 1
+            if category != NOT_COMPARED:
+                counts[name][category] += 1
             entry[name] = {"tool": value, "reference": truth, "result": category}
+        entry["operator"]["tool_kind"] = t.kind.value
+        entry["operator"]["reference_kind"] = UnitKind.OPERATOR.value if r.is_operator else "summon_or_device"
         positions.append(entry)
     return {
         "deploys": {"tool": len(tool), "reference": len(ref)},
         "compared": aligned is not None,
         "order_note": note,
         "fields": counts,
+        "direction_not_compared": no_direction_ui,
         "positions": positions,
     }

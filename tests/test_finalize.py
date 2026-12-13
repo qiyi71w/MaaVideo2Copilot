@@ -159,7 +159,7 @@ REJECTIONS = {
     "not-buildable": (_set(lambda d: action(d, 1), location=[0, 0]), "/actions/1：格子 [0, 0] 不可部署"),
     "tile-type": (_set(lambda d: action(d, 3), location=[1, 1]), "/actions/3：格子 [1, 1] 是近战位，冻河 是远程干员"),
     "occupied": (_set(lambda d: action(d, 1), location=[0, 1]), "/actions/2：格子 [0, 1] 已经被 /actions/1 部署的 塔露拉 占用"),
-    "not-in-opers": (_set(lambda d: action(d, 3), name="能天使"), "/actions/3：部署的干员 能天使 不在干员表里"),
+    "not-in-opers": (_set(lambda d: action(d, 3), name="能天使"), "/actions/3：部署的 能天使 不在干员表里"),
     "empty-group": (
         _all(lambda d: d["copilot"].update(groups=[{"name": "空群组", "opers": []}]), _set(lambda d: action(d, 3), name="空群组")),
         "/groups/0：群组里至少要有一名干员",
@@ -301,7 +301,7 @@ def test_switching_operator_requires_an_oper_entry(tmp_path, draft):
     _switch_texas_to_skadi(draft)
     proc, out = finalize(tmp_path, draft)
     assert proc.returncode == 5
-    assert "/actions/2：部署的干员 斯卡蒂 不在干员表里" in proc.stdout
+    assert "/actions/2：部署的 斯卡蒂 不在干员表里" in proc.stdout
     assert not out.exists()
 
 

@@ -21,6 +21,24 @@ REQUIRED_FIELDS: dict[str, tuple[str | tuple[str, ...], ...]] = {
     "SetUnitLocation": ("name", "location"),
 }
 
+# MAA 读作业时 role 只认这 8 个职业名（不区分大小写，见 MaaCore 的 parse_role_type），其他写法当作没写。
+# 值是干员数据的 profession。
+ROLES = {
+    role: role.upper() for role in ("caster", "medic", "pioneer", "sniper", "special", "support", "tank", "warrior")
+}
+
+
+def role_profession(role: Any) -> str | None:
+    """作业里 role 的写法对应的 profession；不是 8 个职业名之一时返回 None。"""
+    return ROLES.get(role.lower()) if isinstance(role, str) else None
+
+
+def _role_issue(where: str, owner: dict[str, Any]) -> list[str]:
+    if "role" in owner and role_profession(owner["role"]) is None:
+        names = "、".join(ROLES)
+        return [f"{where}：role 必须是 MAA 认识的职业名之一（{names}，不区分大小写），现在是 {owner['role']!r}"]
+    return []
+
 _ALTERNATIVES = re.compile(r'^\s*//\s*("[^"]+"(?:\s*\|\s*"[^"]+")+)\s*$', re.MULTILINE)
 _MINIMUM_REQUIRED = re.compile(r'"minimum_required"\s*:\s*"([^"]+)"')
 _VERSION = re.compile(r"v\d+(\.\d+)*(-[0-9A-Za-z.]+)?")
@@ -122,7 +140,7 @@ def _check_oper(where: str, oper: Any) -> list[str]:
         if key in requirements and not (is_int(value) and (allowed is None or value in allowed)):
             span = f" {allowed.start}–{allowed.stop - 1} 的" if allowed is not None else "一个"
             issues.append(f"{where}：练度要求 requirements.{key} 必须是{span}整数，现在是 {value!r}")
-    return issues
+    return issues + _role_issue(where, oper)
 
 
 def _check_action(where: str, action: Any, protocol: CopilotProtocol) -> list[str]:
@@ -138,6 +156,7 @@ def _check_action(where: str, action: Any, protocol: CopilotProtocol) -> list[st
             issues.append(f"{where}：{kind} 动作缺少必填字段 {' 或 '.join(options)}")
     if "name" in action and not _is_name(action["name"]):
         issues.append(f"{where}：name 必须是非空字符串，现在是 {action['name']!r}")
+    issues += _role_issue(where, action)
     if "location" in action and not is_location(action["location"]):
         issues.append(f"{where}：location 必须是两个整数 [列, 行]，现在是 {action['location']!r}")
     if "direction" in action and not (

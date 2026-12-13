@@ -117,6 +117,35 @@ def skill_table(path: Path) -> None:
         _check(isinstance(skill, dict) and isinstance(skill.get("levels"), list), "技能表的条目缺少字段")
 
 
+def _is_token_entry(entry: Any, positioned: bool) -> bool:
+    if not (isinstance(entry, dict) and isinstance(entry.get("inst"), dict)):
+        return False
+    if not isinstance(entry["inst"].get("characterKey"), str):
+        return False
+    position = entry.get("position")
+    return not positioned or (
+        isinstance(position, dict) and all(isinstance(position.get(k), int) for k in ("row", "col"))
+    )
+
+
+def level(path: Path) -> None:
+    data = _json(path)
+    _check(isinstance(data, dict), "单关文件不是 JSON 对象")
+    map_data = data.get("mapData")
+    _check(
+        isinstance(map_data, dict) and isinstance(map_data.get("map"), list) and len(map_data["map"]) > 0,
+        "单关文件缺少地图",
+    )
+    predefines = data.get("predefines")
+    _check(predefines is None or isinstance(predefines, dict), "单关文件的 predefines 不是对象")
+    for key, positioned in (("tokenCards", False), ("tokenInsts", True)):
+        entries = (predefines or {}).get(key) or []
+        _check(
+            isinstance(entries, list) and all(_is_token_entry(e, positioned) for e in entries),
+            f"单关文件的 {key} 条目缺少字段",
+        )
+
+
 def onnx_model(path: Path) -> None:
     data = path.read_bytes()
     _check(len(data) >= MIN_ONNX_BYTES, f"文件只有 {len(data)} 字节")

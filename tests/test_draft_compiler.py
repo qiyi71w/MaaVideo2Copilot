@@ -35,7 +35,7 @@ def cands(*pairs) -> tuple[Candidate, ...]:
 def deploy(t: float, name: str, *, operator=None, direction=None, flags=(), location=(1, 1)) -> DeployEvent:
     return DeployEvent(
         video_time=t,
-        operator=operator if operator is not None else cands((name, 0.99)),
+        name=operator if operator is not None else cands((name, 0.99)),
         skill=cands((2, 0.99)),
         elite=cands((2, 0.4), (1, 0.35)),
         location=cands((location, 0.99)),

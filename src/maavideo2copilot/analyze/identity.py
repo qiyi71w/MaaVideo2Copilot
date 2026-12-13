@@ -1,8 +1,10 @@
-"""干员身份与几技能：把信息面板和编队界面上读到的内容对到干员数据上。
+"""部署的身份与几技能：把信息面板和编队界面上读到的内容对到干员、召唤物和关卡装置的数据上。
 
-- 干员名：在干员数据的全部名字里取最接近的。
+- 名字：在干员数据的全部名字，加上这次部署可能的召唤物和关卡装置（调用方给出，见 DeployFinder）的名字里取最接近的。
+- 类别：名字只对应一种单位时就是它；干员和召唤物、关卡装置同名（如 Mon3tr）时是跨类别同名，依次用编队名单、
+  召唤物面板、剩余可放置角色的变化和费用降幅排除不可能的类别（见 _kinds），仍剩几种时类别列为待确认项。
 - 技能名：只在这名干员自己的技能列表里取最接近的，换算成几技能。同名干员有几种形态（如阿米娅）时，
-  技能名能区分形态就只用对得上的形态。
+  技能名能区分形态就只用对得上的形态。召唤物和关卡装置不读几技能。
 - 精英化：面板上的精英化是图标。和 MAA 的精英化图标模板比对，认得出就取那个阶段；
   认不出时读图标旁边的等级，按各精英阶段的等级上限排除不可能的阶段。精英化只用来查攻击范围，供朝向交叉验证。
 - 把握程度 = OCR 置信度 × 文字相似度，再在读到的各帧之间取平均。
@@ -21,7 +23,8 @@ from maavideo2copilot.analyze.ocr import Text
 from maavideo2copilot.analyze.screen import PanelText
 from maavideo2copilot.draft import DEFAULT_THRESHOLDS
 from maavideo2copilot.draft.compiler import uncertainty
-from maavideo2copilot.observation import Candidate, Flag
+from maavideo2copilot.draft.protocol import ROLES
+from maavideo2copilot.observation import Candidate, DeploySignals, Flag, Unit, UnitKind
 from maavideo2copilot.resources import Operator, Skill, UnknownOperator
 
 _MIN_SIMILARITY = 0.5  # 文字与名字的相似度低于它就不算这个名字
@@ -32,6 +35,11 @@ _ELITE_MARGIN = 0.15  # 并且比第二像的模板高出这么多，才算认�
 _ROSTER_CONFIDENCE = 0.8  # 编队界面上一张卡的读数至少要有这个把握才算这名干员
 _ROSTER_SHARE = 0.5  # 在编队界面这么多比例的帧里都读到，才算进编队名单
 _CONFLICT_CAP = 0.5  # 读数来自两张卡、又分不出拖下去的是哪张时，任一干员名的把握最多这么高
+# 费用降幅和数据费用对得上的范围：骤降前后可能回了 1–2 点费，潜能、天赋也可能降费（望的棋子数据 3 费，实际 2 费），
+# 所以降幅可以比数据少 _COST_BELOW；扫描误读可能多读 _COST_ABOVE。
+_COST_BELOW = 3
+_COST_ABOVE = 1
+NO_SIGNALS = DeploySignals()  # 画面上没有读到任何区分类别的信号
 
 
 class OperatorCatalog(Protocol):
@@ -46,6 +54,8 @@ class OperatorCatalog(Protocol):
     def max_levels(self, char_id: str) -> tuple[int, ...]: ...
 
     def attack_range(self, range_id: str) -> tuple[tuple[int, int], ...]: ...
+
+    def costs(self, char_id: str) -> tuple[int, ...]: ...
 
 
 def edit_distance(a: str, b: str) -> int:
@@ -66,35 +76,47 @@ def similarity(a: str, b: str) -> float:
 
 @dataclass(frozen=True)
 class Identity:
-    """一次部署的干员、几技能和精英化候选。"""
+    """一次部署的名字、类别、几技能和精英化候选。几技能、精英化、形态和职业只对干员有意义。"""
 
-    operator: tuple[Candidate[str], ...]
+    name: tuple[Candidate[str], ...]
     skill: tuple[Candidate[int], ...]  # 几技能，从 1 开始
     elite: tuple[Candidate[int], ...]
-    forms: tuple[Operator, ...]  # 把握最高的干员的形态；技能名能区分形态时只有对得上的形态
-    shown: int | None  # 用作证据的那一帧在 panels 里的下标：干员名读得最有把握的一帧，同样有把握时取靠后的
+    forms: tuple[Operator, ...]  # 把握最高的名字的干员形态；技能名能区分形态时只有对得上的形态
+    shown: int | None  # 用作证据的那一帧在 panels 里的下标：名字读得最有把握的一帧，同样有把握时取靠后的
+    kind: tuple[Candidate[UnitKind], ...] = (Candidate(UnitKind.OPERATOR, 1.0),)  # 把握最高的名字的类别
+    role: tuple[Candidate[str], ...] = ()  # 干员的职业，按作业 role 的写法
+
+    @property
+    def operator(self) -> bool:
+        """最可能是干员（没读出名字时也按干员处理，和里程碑 1 一样）。"""
+        return not self.kind or self.kind[0].value == UnitKind.OPERATOR
 
     def flags(self, roster: Sequence[str]) -> frozenset[Flag]:
-        """拍到了编队界面、而识别出的干员不在编队名单里时，标记“不在编队名单内”。"""
-        if roster and self.operator and self.operator[0].value not in roster:
+        """拍到了编队界面、而识别出的干员不在编队名单里时，标记“不在编队名单内”。召唤物和关卡装置本来就不在编队名单里。"""
+        if roster and self.name and self.operator and self.name[0].value not in roster:
             return frozenset({Flag.NOT_IN_ROSTER})
         return frozenset()
 
     def known(self, roster: Sequence[str]) -> bool:
-        """干员名不会列为待确认项（把握达标，也不在编队名单外）。只有这时才用干员的数据约束格子、核对朝向：
+        """名字和类别都不会列为待确认项（把握达标，也不在编队名单外）。只有这时才用干员的数据约束格子、核对朝向：
         按一个拿不准的干员排除格子，可能把真正部署的格子排除掉，连这次部署都认不出来。"""
-        return not self.flags(roster) and not uncertainty(self.operator, DEFAULT_THRESHOLDS)
+        return (
+            not self.flags(roster)
+            and not uncertainty(self.name, DEFAULT_THRESHOLDS)
+            and not uncertainty(self.kind, DEFAULT_THRESHOLDS)
+        )
 
     def tile_positions(self, roster: Sequence[str]) -> frozenset[str]:
-        """约束格子类型用的 position（含职业特性额外允许的）；空集表示不约束（干员拿不准时）。"""
-        if not self.known(roster):
+        """约束格子类型用的 position（含职业特性额外允许的）；空集表示不约束：干员拿不准时，以及召唤物和关卡装置
+        （它们的格子不按同名干员的 position 约束）。"""
+        if not self.operator or not self.known(roster):
             return frozenset()
         return frozenset(p for form in self.forms for p in form.tile_positions)
 
     def range_ids(self, roster: Sequence[str]) -> tuple[str, ...]:
         """核对朝向用的攻击范围 id：各形态在可能的精英阶段（精英化没有候选时每个阶段）的 rangeId，不重复。
-        干员拿不准时为空，不核对。"""
-        if not self.known(roster):
+        干员拿不准时、以及召唤物和关卡装置为空，不核对。"""
+        if not self.operator or not self.known(roster):
             return ()
         phases = {c.value for c in self.elite}
         return tuple(
@@ -150,19 +172,45 @@ class Identifier:
         except UnknownOperator:
             return ()
 
-    def identify(self, panels: Sequence[PanelText], one_card: bool = True) -> Identity:
+    def _matcher(self, units: Sequence[Unit]) -> Callable[[str], dict[str, float]]:
+        """读到的文字与干员名、以及这次部署可能的召唤物和关卡装置名字的相似度。"""
+        unit_names = {u.name for u in units}
+
+        def match(text: str) -> dict[str, float]:
+            result = dict(self.match_name(text))
+            for name in unit_names:
+                if (s := similarity(text, name)) >= _MIN_SIMILARITY:
+                    result[name] = s
+            return result
+
+        return match
+
+    def identify(
+        self,
+        panels: Sequence[PanelText],
+        one_card: bool = True,
+        units: Sequence[Unit] = (),
+        signals: DeploySignals = NO_SIGNALS,
+        roster: Sequence[str] = (),
+    ) -> Identity:
         """panels 是拖卡时各帧的信息面板读数，按时间排列。one_card 为 False 表示读数可能来自不止一张卡
-        （没找到朝向选择 UI，分不出哪些帧是真正拖下去的那张卡）：这时读数里有两个互不相像的干员名都读得有把握，
-        就是换过卡，各名字的把握最多 _CONFLICT_CAP，干员名列为待确认项。"""
+        （没找到朝向选择 UI，分不出哪些帧是真正拖下去的那张卡）：这时读数里有两个互不相像的名字都读得有把握，
+        就是换过卡，各名字的把握最多 _CONFLICT_CAP，名字列为待确认项。
+
+        units 是这次部署可能的召唤物和关卡装置，signals 和 roster（编队名单，没拍到时为空）用来区分跨类别同名。"""
+        match = self._matcher(units)
         name_score = [p.name.score if p.name else 0.0 for p in panels]
         shown = max(reversed(range(len(panels))), key=lambda k: name_score[k]) if panels else None
-        scores = _average((p.name for p in panels), self.match_name)
-        if not one_card and self._two_cards(panels):
+        scores = _average((p.name for p in panels), match)
+        if not one_card and self._two_cards(panels, match):
             scores = {name: min(s, _CONFLICT_CAP) for name, s in scores.items()}
-        operator = _ranked(scores)
-        if not operator:
+        name = _ranked(scores)
+        if not name:
             return Identity((), (), (), (), shown)
-        forms = self._forms(operator[0].value, [p.skill for p in panels])
+        kind = self._kinds(name[0].value, units, signals, roster)
+        if all(c.value != UnitKind.OPERATOR for c in kind):
+            return Identity(name, (), (), (), shown, kind)
+        forms = self._forms(name[0].value, [p.skill for p in panels])
 
         def match_skill(text: str) -> dict[int, float]:
             """技能名只和这名干员自己的技能比；几种形态都对得上时，同一个几技能取最像的那个。"""
@@ -174,14 +222,62 @@ class Identifier:
 
         skill = _ranked(_average((p.skill for p in panels), match_skill))
         elite = self._elite(panels, forms)
-        return Identity(operator, skill, elite, tuple(forms), shown)
+        roles = list(dict.fromkeys(r for f in forms if (r := f.profession.lower()) in ROLES))
+        role = tuple(Candidate(r, round(1 / len(roles), 3)) for r in roles)
+        return Identity(name, skill, elite, tuple(forms), shown, kind, role)
 
-    def _two_cards(self, panels: Sequence[PanelText]) -> bool:
-        """读数里有没有两个互不相像（相似度低于 _MIN_SIMILARITY）、又都读得有把握的干员名。
+    def _kinds(
+        self, name: str, units: Sequence[Unit], signals: DeploySignals, roster: Sequence[str]
+    ) -> tuple[Candidate[UnitKind], ...]:
+        """名字对应的单位类别。名字只对应一种类别时就是它；跨类别同名时依次排除不可能的类别，每一步都至少留下一种
+        （画面读数和所有类别都对不上时不用这个读数）：
+        1. 拍到了编队界面、干员不在编队名单里：不是干员；
+        2. 召唤物面板：是召唤物；面板上明确没有召唤物图标：不是召唤物；
+        3. 剩余可放置角色不变：不是干员（干员都占位）；减 1：不是关卡装置（装置都不占位）；
+        4. 费用降幅只和一部分类别的数据费用对得上：只留这些类别。
+        仍剩几种时平分把握，类别列为待确认项。"""
+        options: dict[UnitKind, set[int]] = {}
+        forms = self._catalog.operators(name)
+        if forms:
+            options[UnitKind.OPERATOR] = set()
+        for unit in units:
+            if unit.name == name:
+                options.setdefault(unit.kind, set()).update(unit.costs)
+        if len(options) > 1:
+
+            def narrow(keep: Callable[[UnitKind], bool]) -> None:
+                nonlocal options
+                kept = {k: v for k, v in options.items() if keep(k)}
+                if kept:
+                    options = kept
+
+            if roster and name not in roster:
+                narrow(lambda k: k != UnitKind.OPERATOR)
+            if signals.summon_panel is not None:
+                narrow(lambda k: (k == UnitKind.SUMMON) == signals.summon_panel)
+            if signals.remaining_change == 0:
+                narrow(lambda k: k != UnitKind.OPERATOR)
+            elif signals.remaining_change == -1:
+                narrow(lambda k: k != UnitKind.DEVICE)
+            if signals.cost_drop is not None:
+                drop = signals.cost_drop
+                if UnitKind.OPERATOR in options:
+                    options[UnitKind.OPERATOR] = {c for f in forms for c in self._costs(f)}
+                narrow(lambda k: any(c - _COST_BELOW <= drop <= c + _COST_ABOVE for c in options[k]))
+        return tuple(Candidate(k, round(1 / len(options), 3)) for k in options) or (Candidate(UnitKind.OPERATOR, 1.0),)
+
+    def _costs(self, operator: Operator) -> tuple[int, ...]:
+        try:
+            return self._catalog.costs(operator.char_id)
+        except UnknownOperator:
+            return ()
+
+    def _two_cards(self, panels: Sequence[PanelText], match: Callable[[str], dict[str, float]]) -> bool:
+        """读数里有没有两个互不相像（相似度低于 _MIN_SIMILARITY）、又都读得有把握的名字。
         只是读丢了几个字（缄默德克萨斯 → 德克萨斯）的两个名字彼此相像，不算两张卡。"""
         clear = set()
         for p in panels:
-            similar = self.match_name(p.name.text) if p.name else {}
+            similar = match(p.name.text) if p.name else {}
             if similar:
                 name, s = max(similar.items(), key=lambda item: item[1])
                 if p.name.score * s >= DEFAULT_THRESHOLDS.min_confidence:

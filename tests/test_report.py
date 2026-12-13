@@ -177,3 +177,48 @@ def test_guide_gives_a_finalize_command_that_runs_where_the_report_is(tmp_path, 
     write_report(tmp_path, draft)
     guide = Page((tmp_path / REPORT_FILE).read_text("utf-8")).text["guide"]
     assert "在这份报告所在的目录里运行 mv2c finalize draft.json --out 作业.json" in guide
+
+
+def summon_draft(waiting: bool) -> dict:
+    """凯尔希、召唤物 Mon3tr、障碍物（没有朝向选择界面）和一个分不开类别的 Mon3tr。"""
+    from test_summon_identity import CRATE, MON3TR, UP, compile_, event, identify, observe, summon_event
+
+    from maavideo2copilot.observation import DeploySignals
+
+    unsure = identify("Mon3tr", signals=DeploySignals(cost_drop=12))
+    return compile_(
+        observe(
+            event(20.0, "凯尔希", direction=UP),
+            summon_event(30.0, waiting),
+            event(40.0, identify("障碍物", units=(CRATE,)), direction_ui=False),
+            event(50.0, unsure, direction=UP),
+            units=(MON3TR, CRATE),
+        )
+    )
+
+
+def test_summon_deploys_category_items_and_hints_are_shown(tmp_path):
+    draft = summon_draft(waiting=True)
+    write_report(tmp_path, draft)
+    page = Page((tmp_path / REPORT_FILE).read_text("utf-8"))
+    assert "部署召唤物 Mon3tr" in page.text["a2"]
+    assert "部署关卡装置 障碍物" in page.text["a3"] and "朝向None 无" in page.text["a3"]
+    assert "职业（role）medic" in page.text["a4"]
+    (category,) = [p for p in draft["pending"] if p["kind"] == "category"]
+    pid = category["id"]
+    assert "第 4 个动作（部署 Mon3tr，格子 [1, 1]）：部署的是干员还是召唤物" in page.text[pid]
+    assert [row[0] for row in page.rows[pid][1:]] == ['"operator" 干员', '"summon" 召唤物']
+    assert '草稿里现在按 "operator" 干员 写' in page.text[pid]
+    assert pid in page.anchors["a4"]
+    assert '"summon"（召唤物）' in page.text["guide"]
+    # 提示区：每条提示链接到它涉及的动作，动作也链接回提示
+    (hint,) = draft["hints"]
+    assert "第 2 个动作（部署召唤物 Mon3tr，格子 [1, 1]）" in page.text[hint["id"]]
+    assert hint["message"] in page.text["hints"]
+    assert "a2" in page.anchors[hint["id"]] and hint["id"] in page.anchors["a2"]
+
+
+def test_hints_section_without_hints(tmp_path):
+    write_report(tmp_path, summon_draft(waiting=False))
+    page = Page((tmp_path / REPORT_FILE).read_text("utf-8"))
+    assert "没有提示。" in page.text["hints"]

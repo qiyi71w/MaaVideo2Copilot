@@ -4,9 +4,10 @@ from typing import Any, Literal, TypedDict
 
 FORMAT_VERSION = 1
 
-# 待确认项的两种类型。
+# 待确认项的三种类型。
 FIELD = "field"  # 指向作业里的一个字段，候选是这个字段可能的取值
 ACTION = "action"  # 指向整个动作，候选只有保留和删除；不改作业内容
+CATEGORY = "category"  # 指向一个部署动作，候选是单位的类别（observation.UnitKind 的取值）：干员、召唤物或关卡装置
 
 KEEP = "keep"
 DELETE = "delete"
@@ -29,7 +30,7 @@ class CandidateJSON(TypedDict):
 class PendingJSON(TypedDict):
     id: str
     pointer: str  # 作业内的 JSON Pointer，按草稿里的原始位置
-    kind: Literal["field", "action"]
+    kind: Literal["field", "action", "category"]
     reason: str
     candidates: list[CandidateJSON]
     evidence: list[EvidenceJSON]
@@ -49,6 +50,14 @@ class SourceJSON(TypedDict):
     up: str | None
 
 
+class HintJSON(TypedDict):
+    """提示：不阻止定稿的说明，例如同名冲突时 MAA 可能拖错卡。不写进作业。"""
+
+    id: str  # 如 h1
+    pointer: str  # 作业内的 JSON Pointer，指向提示涉及的动作（按草稿里的原始位置）
+    message: str
+
+
 class ResourcesJSON(TypedDict):
     maa: str  # 完整提交 SHA
     gamedata: str
@@ -62,3 +71,5 @@ class DraftJSON(TypedDict):
     resources: ResourcesJSON
     generated_opers: list[str]  # 生成的干员表条目的干员名，依次对应 copilot.opers 最前面的条目
     evidence: list[list[EvidenceJSON]]  # 下标与 copilot.actions 的原始下标一致
+    unit_kinds: list[str | None]  # 每个动作部署的单位类别（UnitKind 的取值），不是部署动作时为 None；下标同上
+    hints: list[HintJSON]  # 提示列表
