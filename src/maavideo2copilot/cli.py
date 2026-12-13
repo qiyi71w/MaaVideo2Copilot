@@ -1,6 +1,6 @@
 """命令行入口 mv2c。
 
-退出码：0 成功；1 其他错误；2 命令行用法错误；3 视频不受支持；5 定稿检查不通过。原因说明输出到标准输出。
+退出码：0 成功；1 其他错误；2 命令行用法错误；3 视频不受支持；4 需要指定对局；5 定稿检查不通过。原因说明输出到标准输出。
 """
 
 import argparse
@@ -12,7 +12,15 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import NoReturn
 
-from maavideo2copilot.analyze import DRAFT_FILE, AnalysisError, UnsupportedVideo, Video, analyze
+from maavideo2copilot.analyze import (
+    DRAFT_FILE,
+    AnalysisError,
+    BattleChoiceNeeded,
+    UnsupportedVideo,
+    Video,
+    analyze,
+    battle_list,
+)
 from maavideo2copilot.draft import DraftRejected, finalize_draft
 from maavideo2copilot.observation import Source
 from maavideo2copilot.resources import UPSTREAMS, ResourceCache, ResourceError, open_resources
@@ -21,6 +29,7 @@ EXIT_OK = 0
 EXIT_ERROR = 1
 EXIT_USAGE = 2
 EXIT_UNSUPPORTED = 3
+EXIT_CHOOSE_BATTLE = 4
 EXIT_REJECTED = 5
 
 
@@ -194,11 +203,15 @@ def _analyze(args: argparse.Namespace) -> int:
     try:
         with tempfile.TemporaryDirectory(prefix="mv2c-analyze-") as staging:
             try:
-                draft = analyze(video, Path(staging), source, open_resources())
+                draft = analyze(video, Path(staging), source, open_resources(), args.battle)
             except UnsupportedVideo as e:
                 print(f"视频不受支持：{e}")
                 print("没有写出草稿。")
                 return EXIT_UNSUPPORTED
+            except BattleChoiceNeeded as e:
+                print("\n".join(battle_list(e)))
+                print("没有写出草稿。")
+                return EXIT_CHOOSE_BATTLE
             except AnalysisError as e:
                 print(f"错误：{e}")
                 print("没有写出草稿。")
@@ -218,6 +231,16 @@ def _analyze(args: argparse.Namespace) -> int:
     print(f"关卡 {draft['copilot']['stage_name']}，部署动作 {deploys} 个，待确认项 {len(draft['pending'])} 个。")
     print("处理完待确认项后，用 mv2c finalize 定稿。")
     return EXIT_OK
+
+
+def _battle_number(text: str) -> int:
+    try:
+        number = int(text)
+    except ValueError:
+        number = 0
+    if number < 1:
+        raise argparse.ArgumentTypeError(f"对局编号要是从 1 开始的整数：{text}")
+    return number
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -242,6 +265,12 @@ def build_parser() -> argparse.ArgumentParser:
     analyze_cmd.add_argument("--bv", metavar="BV号", help="视频的 BV 号，写进作业说明")
     analyze_cmd.add_argument("--part", type=int, metavar="分P", help="视频的分 P 序号，写进作业说明")
     analyze_cmd.add_argument("--up", metavar="UP主", help="视频作者，写进作业说明")
+    analyze_cmd.add_argument(
+        "--battle",
+        type=_battle_number,
+        metavar="编号",
+        help="文件里有多个对局时，只处理第几个（从 1 开始）；不指定时会列出各个对局",
+    )
     analyze_cmd.set_defaults(handler=_analyze)
 
     finalize = commands.add_parser("finalize", help="检查处理完待确认项的草稿，通过后写出作业")

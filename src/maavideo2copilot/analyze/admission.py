@@ -1,0 +1,230 @@
+"""视频准入：把通关视频切分成候选对局，检查每个对局是否拍到了开局、有没有跳剪，再确定要处理哪一个对局。
+
+判定只看逐帧的准入观测序列（见 AdmissionFrame），不碰视频，可以用合成的序列测试。
+
+- 对局切分：候选对局从转场后（或视频开头、结算之后）的第一个战斗帧开始，到结算为止；没有结算画面时到最后一个
+  战斗帧。战斗画面之间隔着转场、而且中断超过 _BREAK 秒，才算另一个对局，读数偶尔失败的一两帧不会把对局切开。
+- 开局检查：候选对局的第一个战斗帧上击杀数必须是 0、场上必须没有干员。
+- 跳剪：常规机位下，一帧的整体差异分数远高于前后正常画面的水平，而且前后 _MARGIN 秒内没有机位切换、暂停、
+  拖卡界面这类画面状态变化可以解释；或者击杀数回退。费用跳涨不算依据，技能也会立即回费。
+"""
+
+import statistics
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass, replace
+
+from maavideo2copilot.analyze.screen import BATTLE_SCREENS, Screen
+from maavideo2copilot.analyze.video import UnsupportedVideo
+
+_BREAK = 1.0  # 两个对局之间的中断（含转场）至少这么长（秒）
+_MARGIN = 0.5  # 画面状态变化前后这么多秒内的突变，算状态变化造成的
+_LOCAL = 10  # 估计正常画面的差异水平时，前后各取多少个扫描帧
+_FLOOR = 1.0  # 正常画面差异水平的下限，免得近乎静止的画面把小变化放大成突变
+_JUMP_RATIO = 4.0  # 整体差异分数至少是正常水平的这么多倍，才算突变
+_JUMP_MIN = 5.0  # 整体差异分数至少这么大（逐像素灰度差的平均值），才算突变
+_PAUSE_LEVEL = 0.75  # 常规机位画面的亮度低于本局中位数的这个比例，算暂停变暗
+
+NO_BATTLE = "视频里没有识别到对局：没有找到带费用和击杀数的战斗画面"
+
+
+@dataclass(frozen=True)
+class AdmissionFrame:
+    """准入观测：低帧率扫描中的一帧。"""
+
+    index: int  # 帧号
+    time: float  # 视频时间（秒）
+    screen: Screen
+    kills: int | None = None
+    cost: int | None = None
+    change: float = 0.0  # 整体差异分数：与上一个扫描帧之间，相邻两帧逐像素灰度差平均值的最大值
+    operators: int | None = None  # 场上检测到的干员数量；只在候选对局的第一个战斗帧上检测
+    level: float | None = None  # 常规机位画面战场中央的平均灰度，用来标出暂停
+
+
+@dataclass(frozen=True)
+class Battle:
+    """候选对局：first 是第一个战斗帧、end 是结算画面（没有时为最后一个战斗帧）在观测序列里的位置。"""
+
+    first: int
+    end: int
+
+
+@dataclass(frozen=True)
+class BattleSummary:
+    number: int  # 从 1 开始的对局编号
+    start: float
+    end: float
+    problem: str | None  # 不受支持的原因；受支持时为 None
+
+
+class BattleChoiceNeeded(Exception):
+    """文件里有多个对局，需要用 --battle 指定一个；或者指定的编号不存在。"""
+
+    def __init__(self, battles: list[BattleSummary], requested: int | None):
+        super().__init__(f"需要指定对局（共 {len(battles)} 个）")
+        self.battles = battles
+        self.requested = requested
+
+
+def clock(seconds: float) -> str:
+    """视频时间写成“分:秒.十分之一秒”，方便在播放器里定位。"""
+    tenths = round(seconds * 10)
+    return f"{tenths // 600}:{tenths % 600 / 10:04.1f}"
+
+
+def split_battles(frames: Sequence[AdmissionFrame]) -> list[Battle]:
+    """把观测序列切分成候选对局。"""
+    battles: list[Battle] = []
+    first = last = None  # 当前对局的第一个、最后一个战斗帧
+    transition = False  # 当前对局最后一个战斗帧之后出现过转场
+    for k, f in enumerate(frames):
+        if f.screen in BATTLE_SCREENS:
+            if first is not None and transition and f.time - frames[last].time > _BREAK:
+                battles.append(Battle(first, last))
+                first = None
+            if first is None:
+                first = k
+            last, transition = k, False
+        elif first is not None:
+            if f.screen == Screen.SETTLEMENT:
+                battles.append(Battle(first, k))
+                first = None
+            elif f.screen == Screen.TRANSITION:
+                transition = True
+    if first is not None:
+        battles.append(Battle(first, last))
+    return battles
+
+
+def mark_pauses(frames: Sequence[AdmissionFrame], battle: Battle) -> list[AdmissionFrame]:
+    """把对局里明显比本局常规机位画面暗的常规机位帧标为暂停。"""
+    inside = range(battle.first, battle.end + 1)
+    levels = [frames[k].level for k in inside if frames[k].screen == Screen.BATTLE and frames[k].level is not None]
+    if not levels:
+        return list(frames)
+    dim = statistics.median(levels) * _PAUSE_LEVEL
+    return [
+        replace(f, screen=Screen.PAUSE)
+        if k in inside and f.screen == Screen.BATTLE and f.level is not None and f.level < dim
+        else f
+        for k, f in enumerate(frames)
+    ]
+
+
+def opening_problem(frames: Sequence[AdmissionFrame], battle: Battle) -> str | None:
+    """第一个战斗帧上击杀数不是 0、或场上有干员时，返回“没拍到开局”的原因。"""
+    f = frames[battle.first]
+    if f.operators is None:
+        raise ValueError(f"{f.time} 秒的第一个战斗帧没有检测场上的干员")
+    if f.kills == 0 and f.operators == 0:
+        return None
+    return (
+        f"没拍到对局开局：对局的第一个战斗帧（{clock(f.time)}）上击杀数是 {f.kills}，"
+        f"场上检测到 {f.operators} 名干员；开局时两者都应该是 0"
+    )
+
+
+def _explained(frames: Sequence[AdmissionFrame], k: int) -> bool:
+    """第 k-1、k 帧之间的突变前后 _MARGIN 秒内有常规机位战斗之外的画面状态（机位切换、暂停、拖卡界面、转场等）。"""
+    lo, hi = frames[k - 1].time - _MARGIN, frames[k].time + _MARGIN
+    j = k - 1
+    while j >= 0 and frames[j].time >= lo:
+        if frames[j].screen != Screen.BATTLE:
+            return True
+        j -= 1
+    j = k
+    while j < len(frames) and frames[j].time <= hi:
+        if frames[j].screen != Screen.BATTLE:
+            return True
+        j += 1
+    return False
+
+
+def _normal_change(frames: Sequence[AdmissionFrame], battle: Battle, k: int) -> float:
+    """第 k 帧前后正常画面（常规机位）的整体差异水平。"""
+    nearby = [
+        frames[j].change
+        for j in range(max(battle.first + 1, k - _LOCAL), min(battle.end, k + _LOCAL) + 1)
+        if j != k and frames[j].screen == Screen.BATTLE
+    ]
+    return max(statistics.median(nearby), _FLOOR) if nearby else _FLOOR
+
+
+def jump_cut_problem(frames: Sequence[AdmissionFrame], battle: Battle) -> str | None:
+    """对局里有跳剪时返回原因：先看画面突变，再看击杀数回退。frames 里的暂停应已标出（mark_pauses）。"""
+    for k in range(battle.first + 1, battle.end + 1):
+        f = frames[k]
+        if f.screen != Screen.BATTLE or frames[k - 1].screen != Screen.BATTLE or f.change < _JUMP_MIN:
+            continue
+        ratio = f.change / _normal_change(frames, battle, k)
+        if ratio >= _JUMP_RATIO and not _explained(frames, k):
+            return (
+                f"有跳剪：{clock(frames[k - 1].time)}–{clock(f.time)} 之间画面突变，"
+                f"变化是前后正常画面的 {ratio:.1f} 倍，不是机位切换、暂停或拖卡造成的"
+            )
+    return _kills_regression(frames, battle)
+
+
+def _kills_regression(frames: Sequence[AdmissionFrame], battle: Battle) -> str | None:
+    """击杀数回退。连续两次读到同一个值才算数，单独一次的误读不算。"""
+    readings = [f for f in frames[battle.first : battle.end + 1] if f.kills is not None]
+    highest = None  # 到目前为止读准的最高击杀数，以及最后一次读到它的那一帧
+    for k in range(1, len(readings)):
+        cur = readings[k]
+        if readings[k - 1].kills != cur.kills:
+            continue
+        if highest is not None and cur.kills < highest[0]:
+            return (
+                f"有跳剪：{clock(highest[1].time)}–{clock(readings[k - 1].time)} 之间"
+                f"击杀数从 {highest[0]} 回退到 {cur.kills}"
+            )
+        if highest is None or cur.kills >= highest[0]:
+            highest = (cur.kills, cur)
+    return None
+
+
+def battle_problem(frames: Sequence[AdmissionFrame], battle: Battle) -> str | None:
+    """候选对局不受支持的原因；受支持时返回 None。第一个战斗帧上应已检测干员数量。"""
+    return opening_problem(frames, battle) or jump_cut_problem(mark_pauses(frames, battle), battle)
+
+
+def admit(frames: Sequence[AdmissionFrame], count_operators: Callable[[int], int], choice: int | None = None) -> Battle:
+    """确定要处理的对局。
+
+    count_operators(k) 检测观测序列第 k 帧场上的干员数量，只对需要判定的对局调用。choice 是 --battle 给的编号
+    （从 1 开始）。指定了对局时只判定这一个；没有指定时，只有一个对局就判定它，有多个对局就列出每个对局。
+    不受支持时抛出 UnsupportedVideo，需要指定对局或编号不存在时抛出 BattleChoiceNeeded。
+    """
+    battles = split_battles(frames)
+    if not battles:
+        raise UnsupportedVideo(NO_BATTLE)
+
+    def problem(battle: Battle) -> str | None:
+        measured = list(frames)
+        measured[battle.first] = replace(frames[battle.first], operators=count_operators(battle.first))
+        return battle_problem(measured, battle)
+
+    if (choice is None and len(battles) == 1) or (choice is not None and 1 <= choice <= len(battles)):
+        battle = battles[(choice or 1) - 1]
+        reason = problem(battle)
+        if reason is not None:
+            raise UnsupportedVideo(reason)
+        return battle
+    raise BattleChoiceNeeded(
+        [BattleSummary(n, frames[b.first].time, frames[b.end].time, problem(b)) for n, b in enumerate(battles, 1)],
+        choice,
+    )
+
+
+def battle_list(error: BattleChoiceNeeded) -> list[str]:
+    """给用户看的对局列表：开头一句说明要做什么，之后每个对局一行。"""
+    count = len(error.battles)
+    if error.requested is None:
+        head = f"文件里有 {count} 个对局，用 --battle 编号 指定要处理哪一个："
+    else:
+        head = f"文件里只有 {count} 个对局，没有第 {error.requested} 个。用 --battle 编号 指定要处理哪一个："
+    lines = [head]
+    for b in error.battles:
+        state = "受支持" if b.problem is None else f"不受支持，{b.problem}"
+        lines.append(f"  {b.number}. {clock(b.start)}–{clock(b.end)}  {state}")
+    return lines

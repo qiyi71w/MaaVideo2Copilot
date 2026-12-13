@@ -1,4 +1,5 @@
-"""analyze 的流水线：视频输入 → 画面状态与 HUD → 关卡 → 倍速 → 编队名单 → 部署 → 部署观测 → 草稿。"""
+"""analyze 的流水线：视频输入 → 画面状态与 HUD → 视频准入（对局切分、开局、跳剪）→ 关卡 → 倍速 → 编队名单 → 部署
+→ 部署观测 → 草稿。"""
 
 import json
 import sys
@@ -8,6 +9,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from maavideo2copilot.analyze import evidence
+from maavideo2copilot.analyze.admission import AdmissionFrame, admit
 from maavideo2copilot.analyze.deploy import DeployFinder, Sample, StageGeometry
 from maavideo2copilot.analyze.detector import OperatorDetector
 from maavideo2copilot.analyze.identity import Identifier
@@ -56,6 +58,7 @@ class Scanned:
     index: int
     time: float
     reading: Reading
+    change: float = 0.0  # 整体差异分数（见 Video.scan）
 
 
 def _progress(message: str) -> None:
@@ -63,33 +66,32 @@ def _progress(message: str) -> None:
 
 
 def scan(video: Video, reader: ScreenReader) -> list[Scanned]:
-    """低帧率扫描全片，判定每帧的画面状态并读出 HUD；开局前后读关卡标题。"""
+    """低帧率扫描全片，判定每帧的画面状态并读出 HUD；每个对局开局前后读关卡标题。"""
     step = max(1, round(video.fps / SCAN_FPS))
     result = []
-    battle_start = None
+    battle_start = None  # 当前这一段连续战斗画面的开始时间
     total = video.frame_count // step
-    for n, (index, frame) in enumerate(video.scan(step)):
+    for n, (index, frame, change) in enumerate(video.scan(step)):
         t = video.time(index)
         want_title = battle_start is None or t - battle_start <= _TITLE_AFTER_START
         reading = reader.read(frame, want_title=want_title)
-        if battle_start is None and reading.screen in BATTLE_SCREENS:
+        if reading.screen not in BATTLE_SCREENS:
+            battle_start = None
+        elif battle_start is None:
             battle_start = t
-        result.append(Scanned(index, t, reading))
+        result.append(Scanned(index, t, reading, change))
         if n % 100 == 0:
             _progress(f"扫描画面 {n}/{total}")
     return result
 
 
-def battle_span(samples: Sequence[Scanned]) -> tuple[Scanned, Scanned]:
-    """对局的第一个战斗帧，以及之后第一张结算画面（没有结算画面时取最后一个战斗帧）。"""
-    first = next((s for s in samples if s.reading.screen in BATTLE_SCREENS), None)
-    if first is None:
-        raise UnsupportedVideo("视频里没有识别到对局：没有找到带费用和击杀数的战斗画面")
-    after = [s for s in samples if s.index > first.index]
-    end = next((s for s in after if s.reading.screen == Screen.SETTLEMENT), None)
-    if end is None:
-        end = [s for s in samples if s.reading.screen in BATTLE_SCREENS][-1]
-    return first, end
+def admission_frames(samples: Sequence[Scanned]) -> list[AdmissionFrame]:
+    return [
+        AdmissionFrame(
+            s.index, s.time, s.reading.screen, s.reading.kills, s.reading.cost, s.change, level=s.reading.level
+        )
+        for s in samples
+    ]
 
 
 @dataclass(frozen=True)
@@ -223,13 +225,18 @@ def last_formation(samples: Sequence[Scanned], start: Scanned) -> list[Scanned]:
     return run
 
 
-def analyze(video: Video, out_dir: Path, source: Source, resources: Resources) -> dict:
-    """分析一个通关视频，把草稿和证据图写进 out_dir，返回草稿。视频不受支持时抛出 UnsupportedVideo。"""
+def analyze(video: Video, out_dir: Path, source: Source, resources: Resources, battle: int | None = None) -> dict:
+    """分析一个通关视频，把草稿和证据图写进 out_dir，返回草稿。battle 是 --battle 指定的对局编号（从 1 开始）。
+
+    视频或选中的对局不受支持时抛出 UnsupportedVideo；有多个对局又没有指定、或指定的编号不存在时抛出 BattleChoiceNeeded。
+    """
     ocr = resources.ocr_models()
     reader = ScreenReader(TextRecognizer(ocr.rec, ocr.keys), EliteIcons(resources.elite_icons()))
     samples = scan(video, reader)
-    start, end = battle_span(samples)
-    battle = [s for s in samples if start.index <= s.index < end.index]
+    detector = OperatorDetector(resources.detector_model())
+    chosen = admit(admission_frames(samples), lambda k: len(detector(video.frame(samples[k].index))), battle)
+    start, end = samples[chosen.first], samples[chosen.end]
+    battle_samples = [s for s in samples if start.index <= s.index < end.index]
 
     guess = guess_stage(samples, start, resources)
     title_image = evidence.mark_region(video.frame(guess.title.index), TITLE_REGION)
@@ -237,7 +244,7 @@ def analyze(video: Video, out_dir: Path, source: Source, resources: Resources) -
         Evidence(evidence.save(out_dir, "stage-title.jpg", title_image), "开场标题：关卡代号", guess.title.time),
     )
 
-    speeds = speed_timeline(battle)
+    speeds = speed_timeline(battle_samples)
     if speeds is None:
         note = "没有读到倍速指示，按 1 倍速处理"
         initial_speed = SpeedState(
@@ -268,9 +275,8 @@ def analyze(video: Video, out_dir: Path, source: Source, resources: Resources) -
     roster = identifier.roster([s.reading.roster for s in last_formation(samples, start)])
     _progress(f"编队名单：{'、'.join(roster)}" if roster else "没有读到编队名单，不核对干员是否在编队内")
     geometry = stage_geometry(resources, guess.infos[guess.stage[0].value])
-    detector = OperatorDetector(resources.detector_model())
     finder = DeployFinder(video, reader, detector, geometry, out_dir, identifier, roster)
-    deployments = finder.find([Sample(s.index, s.time, s.reading.screen, s.reading.cost) for s in battle])
+    deployments = finder.find([Sample(s.index, s.time, s.reading.screen, s.reading.cost) for s in battle_samples])
 
     end_note = (
         "第一张结算画面" if end.reading.screen == Screen.SETTLEMENT else "视频里没有结算画面，用最后一个战斗帧代替"

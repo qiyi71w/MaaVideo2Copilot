@@ -1,4 +1,4 @@
-"""视频输入：裁掉四周的纯黑边，检查画幅，统一缩放到 1280×720 的内部画面。"""
+"""视频输入：裁掉四周的纯黑边，检查画幅，统一缩放到 1280×720 的内部画面；扫描时逐帧比较相邻两帧的整体差异。"""
 
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
@@ -16,6 +16,7 @@ _CONTENT_FRACTION = 0.01
 # 有效画面的宽高比与 16:9 相差不超过这个比例时视为 16:9。
 ASPECT_TOLERANCE = 0.02
 _SAMPLES = 24
+_CHANGE_SIZE = (320, 180)  # 比较相邻帧时先缩到这么大的灰度图
 
 
 class UnsupportedVideo(Exception):
@@ -52,6 +53,17 @@ def aspect_problem(rect: Rect) -> str | None:
     if abs(ratio / (16 / 9) - 1) <= ASPECT_TOLERANCE:
         return None
     return f"裁掉黑边后的有效画面是 {rect.width}×{rect.height}（宽高比 {ratio:.3f}），不是 16:9（1.778）"
+
+
+def change_thumbnail(frame: np.ndarray) -> np.ndarray:
+    """比较整体差异用的小灰度图。"""
+    small = cv2.resize(frame, _CHANGE_SIZE, interpolation=cv2.INTER_AREA)
+    return cv2.cvtColor(small, cv2.COLOR_BGR2GRAY).astype(np.int16)
+
+
+def frame_change(a: np.ndarray, b: np.ndarray) -> float:
+    """两张小灰度图的整体差异：逐像素灰度差（0–255）的平均值。"""
+    return float(np.abs(a - b).mean())
 
 
 class Video:
@@ -96,19 +108,25 @@ class Video:
         """帧号对应的视频时间（秒）。"""
         return round(index / self.fps, 3)
 
-    def scan(self, step: int) -> Iterator[tuple[int, np.ndarray]]:
-        """从头按顺序每隔 step 帧取一帧。"""
+    def scan(self, step: int) -> Iterator[tuple[int, np.ndarray, float]]:
+        """从头按顺序每隔 step 帧取一帧，同时给出整体差异分数：从上一个取出的帧到这一帧之间，
+        相邻两帧整体差异的最大值（第一帧为 0）。跳剪可能落在任意两帧之间，所以逐帧解码比较。"""
         self._cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
+        r = self.rect
         index = 0
+        previous = None
+        change = 0.0
         while True:
-            if index % step:
-                if not self._cap.grab():
-                    return
-            else:
-                ok, frame = self._cap.read()
-                if not ok:
-                    return
-                yield index, self._normalize(frame)
+            ok, frame = self._cap.read()
+            if not ok:
+                return
+            thumbnail = change_thumbnail(frame[r.y : r.y + r.height, r.x : r.x + r.width])
+            if previous is not None:
+                change = max(change, frame_change(previous, thumbnail))
+            previous = thumbnail
+            if index % step == 0:
+                yield index, self._normalize(frame), round(change, 3)
+                change = 0.0
             index += 1
 
     def frames(self, start: int, stop: int) -> Iterator[tuple[int, np.ndarray]]:

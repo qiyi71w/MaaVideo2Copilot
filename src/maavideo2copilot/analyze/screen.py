@@ -18,10 +18,13 @@ class Screen(StrEnum):
     BATTLE = "战斗·常规机位"
     BATTLE_SIDE = "战斗·侧视机位"
     SETTLEMENT = "结算"
+    # 暂停时整个画面变暗。单看一帧分不出暂停还是本来就暗的关卡，所以画面读数不会给出暂停，
+    # 视频准入在同一个对局里比较常规机位画面的亮度后才标出（见 admission.py）。
+    PAUSE = "暂停"
     OTHER = "其他"
 
 
-BATTLE_SCREENS = (Screen.BATTLE, Screen.BATTLE_SIDE)
+BATTLE_SCREENS = (Screen.BATTLE, Screen.BATTLE_SIDE, Screen.PAUSE)
 
 # (x0, y0, x1, y1)
 COST_REGION = (1195, 490, 1275, 545)  # 右下角费用数字
@@ -32,6 +35,7 @@ SPEED_BUTTON_REGION = (1060, 18, 1140, 82)  # 整个倍速按钮，用于证据�
 TITLE_REGION = (300, 330, 980, 440)  # 开场转场画面中央的关卡代号
 SETTLEMENT_REGION = (50, 170, 360, 260)  # 结算画面左侧的“行动结束”
 FORMATION_REGION = (1050, 450, 1170, 505)  # 编队界面右下角的“开始行动”
+FIELD_REGION = (160, 120, 1120, 600)  # 战场中央，避开四周的 HUD，用它的亮度判断暂停
 # 拖卡时左侧的信息面板
 PANEL_NAME_REGION = (10, 180, 250, 212)  # 干员名
 PANEL_LEVEL_REGION = (58, 212, 125, 250)  # 干员名下方“LV”后面的等级
@@ -44,7 +48,7 @@ ROSTER_REGIONS = tuple((x + 5, 325, x + 125, 352) for x in _CARD_LEFTS) + tuple(
 )
 
 _MIN_SCORE = 0.8
-_KILLS = re.compile(r"\d{1,3}/\d{1,3}")
+_KILLS = re.compile(r"(\d{1,3})/\d{1,3}")
 _STAGE_CODE = re.compile(r"[0-9A-Z]+(?:-[0-9A-Z]+)+")
 _DASHES = str.maketrans({"—": "-", "–": "-", "－": "-", "_": "-", "一": "-"})
 _DARK_LEVEL = 40  # 整帧平均灰度低于它算暗场
@@ -70,6 +74,8 @@ class Reading:
 
     screen: Screen
     cost: int | None = None
+    kills: int | None = None  # 击杀数，只在战斗画面读
+    level: float | None = None  # 战场中央的平均灰度，只在常规机位读
     speed: SpeedIcon | None = None  # 只在常规机位读
     title: str | None = None  # 关卡代号，只在要求时读
     roster: tuple[Text, ...] = ()  # 编队界面上各干员卡的干员名，只在编队界面读
@@ -208,11 +214,18 @@ class ScreenReader:
         title = self.title(frame) if want_title else None
         cost = self.cost(frame)
         kills = self._text(frame, KILLS_REGION)
-        if cost is not None and kills is not None and _KILLS.fullmatch(kills):
+        if cost is not None and kills is not None and (killed := _KILLS.fullmatch(kills)):
             if self.side_panel(frame):
-                return Reading(Screen.BATTLE_SIDE, cost=cost, title=title)
-            gray = cv2.cvtColor(_crop(frame, SPEED_ICON_REGION), cv2.COLOR_BGR2GRAY)
-            return Reading(Screen.BATTLE, cost=cost, speed=speed_from_icon(gray), title=title)
+                return Reading(Screen.BATTLE_SIDE, cost=cost, kills=int(killed[1]), title=title)
+            gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+            return Reading(
+                Screen.BATTLE,
+                cost=cost,
+                kills=int(killed[1]),
+                level=round(float(_crop(gray, FIELD_REGION).mean()), 1),
+                speed=speed_from_icon(_crop(gray, SPEED_ICON_REGION)),
+                title=title,
+            )
         if "结束" in (self._text(frame, SETTLEMENT_REGION) or ""):
             return Reading(Screen.SETTLEMENT)
         if "开始" in (self._text(frame, FORMATION_REGION) or ""):

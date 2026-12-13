@@ -5,6 +5,8 @@ import os
 import pytest
 
 from maavideo2copilot import cli
+from maavideo2copilot.analyze import BattleChoiceNeeded
+from maavideo2copilot.analyze.admission import BattleSummary
 
 IMAGE = "deploy-01-grid.jpg"
 NEW_IMAGE = b"new evidence"
@@ -18,7 +20,7 @@ class FakeVideo:
         pass
 
 
-def fake_analyze(video, staging, source, resources):
+def fake_analyze(video, staging, source, resources, battle=None):
     (staging / IMAGE).write_bytes(NEW_IMAGE)
     (staging / "draft.json").write_text('{"format": 1}', "utf-8")
     return {"copilot": {"actions": [{"type": "Deploy"}], "stage_name": "act56side_ex04"}, "pending": []}
@@ -134,7 +136,7 @@ def test_unreadable_output_dir_is_reported_on_stdout(tmp_path, run):
 
 
 def test_temporary_write_failure_is_reported_on_stdout(tmp_path, run, monkeypatch):
-    def failing(video, staging, source, resources):
+    def failing(video, staging, source, resources, battle=None):
         raise OSError(28, "No space left on device")
 
     monkeypatch.setattr(cli, "analyze", failing)
@@ -143,3 +145,41 @@ def test_temporary_write_failure_is_reported_on_stdout(tmp_path, run, monkeypatc
     assert code == 1
     assert "No space left on device" in stdout
     assert not out.exists()
+
+
+def test_multiple_battles_without_choice_list_them_with_exit_4_and_write_nothing(tmp_path, run, monkeypatch):
+    def several(video, staging, source, resources, battle=None):
+        (staging / IMAGE).write_bytes(NEW_IMAGE)  # 判定之前已经写出的证据图也不能发布
+        summaries = [BattleSummary(1, 12.4, 108.0, None), BattleSummary(2, 130.2, 226.0, "有跳剪：……")]
+        raise BattleChoiceNeeded(summaries, battle)
+
+    monkeypatch.setattr(cli, "analyze", several)
+    out = tmp_path / "out"
+    code, stdout = run(out)
+    assert code == 4
+    assert "0:12.4–1:48.0  受支持" in stdout
+    assert "2:10.2–3:46.0  不受支持，有跳剪" in stdout
+    assert "--battle" in stdout
+    assert not out.exists()
+
+
+def test_battle_choice_is_passed_to_analysis(tmp_path, run, monkeypatch):
+    chosen = []
+
+    def record(video, staging, source, resources, battle=None):
+        chosen.append(battle)
+        return fake_analyze(video, staging, source, resources, battle)
+
+    monkeypatch.setattr(cli, "analyze", record)
+    code, _ = run(tmp_path / "out", "--battle", "2")
+    assert code == 0
+    assert chosen == [2]
+
+
+@pytest.mark.parametrize("number", ["0", "-1", "第二个"])
+def test_battle_number_must_be_positive(tmp_path, run, capsys, number):
+    with pytest.raises(SystemExit) as e:
+        run(tmp_path / "out", "--battle", number)
+    assert e.value.code == 2
+    assert "对局编号" in capsys.readouterr().out
+    assert not (tmp_path / "out").exists()

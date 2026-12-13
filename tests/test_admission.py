@@ -1,0 +1,198 @@
+"""视频准入：用合成的准入观测序列测试对局切分、开局检查、跳剪判定和 --battle 的选择。"""
+
+from dataclasses import replace
+
+import pytest
+
+from maavideo2copilot.analyze.admission import (
+    AdmissionFrame,
+    Battle,
+    BattleChoiceNeeded,
+    admit,
+    battle_list,
+    split_battles,
+)
+from maavideo2copilot.analyze.screen import Screen
+from maavideo2copilot.analyze.video import UnsupportedVideo
+
+B, SIDE, T, S, O = Screen.BATTLE, Screen.BATTLE_SIDE, Screen.TRANSITION, Screen.SETTLEMENT, Screen.OTHER
+NORMAL_CHANGE = (1.5, 2.5, 3.0, 2.0, 1.0)  # 正常战斗画面每 0.2 秒的整体差异分数
+
+
+def frames(*runs) -> list[AdmissionFrame]:
+    """runs：(画面状态, 帧数, 各帧共同的字段)。每 0.2 秒一帧；战斗画面默认击杀数 0、正常的差异分数、亮度 100。"""
+    result = []
+    for screen, n, *fields in runs:
+        extra = fields[0] if fields else {}
+        for _ in range(n):
+            i = len(result)
+            values = {}
+            if screen in (B, SIDE):
+                values = {"kills": 0, "cost": 10, "change": NORMAL_CHANGE[i % len(NORMAL_CHANGE)]}
+                if screen == B:
+                    values["level"] = 100.0
+            values.update(extra)
+            result.append(AdmissionFrame(i * 6, round(i * 0.2, 3), screen, **values))
+    return result
+
+
+def at(seq, k, **fields) -> list[AdmissionFrame]:
+    """把第 k 帧的字段换掉。"""
+    seq = list(seq)
+    seq[k] = replace(seq[k], **fields)
+    return seq
+
+
+def no_operators(k):
+    return 0
+
+
+# ---- 开局 ----
+
+
+def test_battle_after_transition_with_clean_opening_is_admitted():
+    seq = frames((T, 10), (B, 60), (S, 5))
+    assert admit(seq, no_operators) == Battle(10, 70)
+
+
+def test_video_starting_mid_battle_is_rejected_as_missing_opening():
+    seq = frames((B, 40, {"kills": 7}), (S, 5))
+    with pytest.raises(UnsupportedVideo, match="没拍到对局开局") as e:
+        admit(seq, lambda k: 2)
+    assert "击杀数是 7" in str(e.value)
+
+
+def test_operators_on_field_at_first_battle_frame_mean_missing_opening_even_with_zero_kills():
+    seq = frames((T, 10), (B, 40), (S, 5))
+    with pytest.raises(UnsupportedVideo, match="场上检测到 1 名干员"):
+        admit(seq, lambda k: 1)
+
+
+def test_operators_are_counted_on_the_first_battle_frame():
+    seq = frames((T, 10), (B, 40), (S, 5))
+    asked = []
+    admit(seq, lambda k: asked.append(k) or 0)
+    assert asked == [10]
+
+
+# ---- 跳剪 ----
+
+
+def test_sudden_change_in_battle_is_a_jump_cut():
+    seq = at(frames((T, 10), (B, 60), (S, 5)), 40, change=12.0)
+    with pytest.raises(UnsupportedVideo, match="有跳剪") as e:
+        admit(seq, no_operators)
+    assert "0:07.8–0:08.0" in str(e.value)
+
+
+def test_camera_switch_is_not_a_jump_cut():
+    # 拖卡：切到侧视机位、切回常规机位时画面整体突变；切换前一帧镜头已经开始转动，还没读到信息面板。
+    seq = frames((T, 10), (B, 20), (SIDE, 5), (B, 30), (S, 5))
+    seq = at(seq, 29, change=21.0)
+    seq = at(seq, 30, change=40.0)
+    seq = at(seq, 35, change=45.0)
+    seq = at(seq, 36, change=11.0)
+    assert admit(seq, no_operators) == Battle(10, 65)
+
+
+def test_pause_dimming_is_not_a_jump_cut():
+    # 暂停：画面整体变暗再恢复，进出暂停时整体突变；暂停期间画面几乎不动。
+    seq = frames((T, 10), (B, 20), (B, 15, {"level": 55.0, "change": 0.2}), (B, 30), (S, 5))
+    seq = at(seq, 30, change=30.0)
+    seq = at(seq, 45, change=30.0)
+    seq = at(seq, 46, change=6.0)  # 恢复后镜头上的东西一下子都动起来
+    assert admit(seq, no_operators) == Battle(10, 75)
+
+
+def test_busy_battle_with_large_but_steady_changes_is_not_a_jump_cut():
+    seq = frames((T, 10), (B, 60, {"change": 8.0}), (S, 5))
+    seq = at(seq, 40, change=14.0)  # 技能特效：比前后大，但没有大到像跳剪
+    assert admit(seq, no_operators) == Battle(10, 70)
+
+
+def test_cost_jump_from_skill_refund_is_not_a_jump_cut():
+    seq = frames((T, 10), (B, 30, {"cost": 3}), (B, 30, {"cost": 28}), (S, 5))
+    assert admit(seq, no_operators) == Battle(10, 70)
+
+
+def test_kills_going_back_is_a_jump_cut():
+    seq = frames((T, 10), (B, 20), (B, 20, {"kills": 9}), (B, 20, {"kills": 4}), (S, 5))
+    with pytest.raises(UnsupportedVideo, match="击杀数从 9 回退到 4"):
+        admit(seq, no_operators)
+
+
+def test_single_misread_of_kills_is_not_a_jump_cut():
+    seq = frames((T, 10), (B, 20), (B, 20, {"kills": 9}), (S, 5))
+    seq = at(seq, 40, kills=3)
+    assert admit(seq, no_operators) == Battle(10, 50)
+
+
+# ---- 对局切分 ----
+
+
+def two_battles(second_kills=0):
+    return frames(
+        (T, 10),
+        (B, 40),
+        (S, 10),
+        (O, 20),
+        (Screen.FORMATION, 10),
+        (T, 10),
+        (B, 40, {"kills": second_kills}),
+        (S, 5),
+    )
+
+
+def test_battles_are_split_at_settlement_and_transition():
+    assert split_battles(two_battles()) == [Battle(10, 50), Battle(100, 140)]
+
+
+def test_battle_without_settlement_ends_at_its_last_battle_frame_before_a_transition():
+    seq = frames((T, 10), (B, 40, {"kills": 3}), (T, 10), (B, 40), (S, 5))
+    assert split_battles(seq) == [Battle(10, 49), Battle(60, 100)]
+
+
+def test_brief_unreadable_frame_inside_battle_does_not_split_it():
+    seq = frames((T, 10), (B, 20), (T, 2), (B, 20), (S, 5))
+    assert split_battles(seq) == [Battle(10, 52)]
+
+
+def test_multiple_battles_without_choice_list_every_battle():
+    with pytest.raises(BattleChoiceNeeded) as e:
+        admit(two_battles(), no_operators)
+    battles = e.value.battles
+    assert [(b.number, b.start, b.end, b.problem) for b in battles] == [(1, 2.0, 10.0, None), (2, 20.0, 28.0, None)]
+    lines = battle_list(e.value)
+    assert "--battle" in lines[0]
+    assert lines[1:] == ["  1. 0:02.0–0:10.0  受支持", "  2. 0:20.0–0:28.0  受支持"]
+
+
+def test_battle_list_gives_reason_for_unsupported_battles():
+    with pytest.raises(BattleChoiceNeeded) as e:
+        admit(two_battles(second_kills=5), no_operators)
+    assert e.value.battles[0].problem is None
+    assert "没拍到对局开局" in e.value.battles[1].problem
+    assert "不受支持，没拍到对局开局" in battle_list(e.value)[2]
+
+
+def test_choosing_a_supported_battle_ignores_the_others():
+    assert admit(two_battles(), no_operators, choice=2) == Battle(100, 140)
+    seq = at(two_battles(), 30, change=20.0)  # 第一个对局有跳剪
+    assert admit(seq, no_operators, choice=2) == Battle(100, 140)
+
+
+def test_choosing_an_unsupported_battle_is_rejected():
+    with pytest.raises(UnsupportedVideo, match="没拍到对局开局"):
+        admit(two_battles(second_kills=5), no_operators, choice=2)
+
+
+def test_choosing_a_battle_that_does_not_exist_lists_the_battles():
+    with pytest.raises(BattleChoiceNeeded) as e:
+        admit(two_battles(), no_operators, choice=3)
+    assert e.value.requested == 3
+    assert "没有第 3 个" in battle_list(e.value)[0]
+
+
+def test_video_without_battle_screens_is_unsupported():
+    with pytest.raises(UnsupportedVideo, match="没有识别到对局"):
+        admit(frames((T, 10), (O, 10)), no_operators)

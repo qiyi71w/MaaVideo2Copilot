@@ -2,7 +2,7 @@ import cv2
 import numpy as np
 import pytest
 
-from maavideo2copilot.analyze.video import Rect, aspect_problem, content_rect
+from maavideo2copilot.analyze.video import Rect, Video, aspect_problem, content_rect
 from maavideo2copilot.cli import main
 
 
@@ -94,3 +94,18 @@ def test_analyze_refuses_non_empty_output_dir(tmp_path, capsys):
     assert "--force" in capsys.readouterr().out
     assert [p.name for p in out.iterdir()] == ["keep.txt"]
     assert (out / "keep.txt").read_text() == "用户的文件"
+
+
+def test_scan_reports_a_cut_that_falls_between_two_scanned_frames(tmp_path):
+    # 每 3 帧取一帧（0、3、6、9），画面在第 4、5 帧之间突变：突变要算在第 6 帧上，不能因为没取第 4、5 帧而漏掉。
+    a, b = np.full((180, 320, 3), 60, np.uint8), np.full((180, 320, 3), 180, np.uint8)
+    path = tmp_path / "cut.mp4"
+    write_video(path, [a] * 5 + [b] * 7)
+    video = Video(path)
+    try:
+        changes = [change for _, _, change in video.scan(3)]
+    finally:
+        video.close()
+    assert changes[0] == 0
+    assert changes[2] > 50
+    assert max(changes[1], changes[3]) < 10
