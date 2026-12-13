@@ -30,7 +30,7 @@ _VERSION = re.compile(r"v\d+(\.\d+)*(-[0-9A-Za-z.]+)?")
 class CopilotProtocol:
     minimum_required: str  # 协议文档示例里的版本号
     action_types: dict[str, str]  # 中英文写法 -> 英文名
-    directions: frozenset[str]  # 中英文写法
+    directions: dict[str, str]  # 中英文写法 -> 英文名
 
 
 def parse_protocol(doc: str) -> CopilotProtocol:
@@ -42,7 +42,7 @@ def parse_protocol(doc: str) -> CopilotProtocol:
     return CopilotProtocol(
         minimum_required=version.group(1),
         action_types=_aliases(lists, "Deploy"),
-        directions=frozenset(_aliases(lists, "Left")),
+        directions=_aliases(lists, "Left"),
     )
 
 

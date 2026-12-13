@@ -1,0 +1,128 @@
+"""对每个样本运行 analyze，与人写作业比较，汇总成评估结果。"""
+
+import json
+import os
+import statistics
+import subprocess
+import sys
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
+from maavideo2copilot.analyze import DRAFT_FILE
+from maavideo2copilot.draft.protocol import CopilotProtocol
+from maavideo2copilot.evaluate.compare import CATEGORIES, FIELDS, SILENT_ERROR, compare
+from maavideo2copilot.evaluate.manifest import Case, Sample
+
+RESULT_FILE = "evaluation.json"
+SAMPLES_DIR = "samples"
+
+# 运行 analyze：(样本, 视频, 输出目录) -> (退出码, 标准输出)
+Analyze = Callable[[Sample, Path, Path], tuple[int, str]]
+
+FIELD_LABELS = {"operator": "干员", "skill": "几技能", "location": "格子", "direction": "朝向", "order": "部署顺序"}
+CATEGORY_LABELS = {
+    "correct": "正确",
+    "pending_hit": "待确认·候选有正确值",
+    "pending_miss": "待确认·候选无正确值",
+    "silent_error": "静默错误",
+}
+
+
+def run_analyze(sample: Sample, video: Path, out: Path, force: bool = False) -> tuple[int, str]:
+    """在子进程里运行 mv2c analyze，进度照常输出到标准错误。"""
+    argv = [sys.executable, "-m", "maavideo2copilot", "analyze", str(video), "--out", str(out)]
+    argv += ["--battle", str(sample.battle)]
+    if sample.bv is not None:
+        argv += ["--bv", sample.bv]
+    if sample.part is not None:
+        argv += ["--part", str(sample.part)]
+    if force:
+        argv.append("--force")
+    env = {**os.environ, "PYTHONIOENCODING": "utf-8"}
+    proc = subprocess.run(
+        argv, check=False, stdout=subprocess.PIPE, text=True, encoding="utf-8", errors="replace", env=env
+    )
+    return proc.returncode, proc.stdout
+
+
+def evaluate(
+    cases: list[Case],
+    protocol: CopilotProtocol,
+    out: Path,
+    analyze: Analyze,
+    resources: dict[str, str],
+    progress: Callable[[str], None] = lambda line: None,
+) -> dict[str, Any]:
+    """逐个样本运行 analyze 并比较；analyze 返回非零的样本计为失败，不参与计数。"""
+    totals = {f: dict.fromkeys(CATEGORIES, 0) for f in FIELDS}
+    samples: list[dict[str, Any]] = []
+    failed: list[dict[str, Any]] = []
+    for n, case in enumerate(cases, 1):
+        sample = case.sample
+        rel = Path(SAMPLES_DIR, sample.id)
+        progress(f"[{n}/{len(cases)}] 样本 {sample.id}：{case.video}")
+        code, output = analyze(sample, case.video, out / rel)
+        entry: dict[str, Any] = {
+            "id": sample.id,
+            "copilot": sample.copilot,
+            "bv": sample.bv,
+            "part": sample.part,
+            "battle": sample.battle,
+            "corrections": [{"pointer": c.pointer, "value": c.value, "reason": c.reason} for c in sample.corrections],
+            "output": rel.as_posix(),
+            "analyze_exit_code": code,
+        }
+        if code != 0:
+            entry["analyze_output"] = output
+            failed.append({"id": sample.id, "exit_code": code, "output": output})
+            progress(f"  analyze 失败，退出码 {code}")
+        else:
+            draft = json.loads((out / rel / DRAFT_FILE).read_text("utf-8"))
+            result = compare(draft, case.reference, protocol)
+            for field, counts in result["fields"].items():
+                for category, count in counts.items():
+                    totals[field][category] += count
+            entry["pending"] = len(draft["pending"])
+            entry["resources"] = draft["resources"]
+            entry.update(result)
+        samples.append(entry)
+    silent = sum(counts[SILENT_ERROR] for counts in totals.values())
+    return {
+        "resources": resources,
+        "samples": samples,
+        "failed": failed,
+        "totals": totals,
+        "silent_errors": silent,
+        "zero_silent_errors": not failed and silent == 0,
+    }
+
+
+def summary_lines(result: dict[str, Any]) -> list[str]:
+    """标准输出里打印的汇总。"""
+    samples, failed = result["samples"], result["failed"]
+    lines = [f"评估了 {len(samples)} 个样本，analyze 失败 {len(failed)} 个。"]
+    lines.append("字段：" + " / ".join(CATEGORY_LABELS[c] for c in CATEGORIES))
+    for field in FIELDS:
+        counts = result["totals"][field]
+        lines.append(f"  {FIELD_LABELS[field]}：" + " / ".join(str(counts[c]) for c in CATEGORIES))
+    not_compared = [s["id"] for s in samples if s["analyze_exit_code"] == 0 and not s["compared"]]
+    if not_compared:
+        lines.append(f"部署对应不上、其他字段未比较的样本：{'、'.join(not_compared)}")
+    pending = [s["pending"] for s in samples if "pending" in s]
+    if pending:
+        lines.append(
+            f"每个对局的待确认项：最少 {min(pending)}，中位数 {statistics.median(pending):g}，"
+            f"最多 {max(pending)}，共 {sum(pending)}"
+        )
+    lines.append(f"资源版本：MAA {result['resources']['maa']}，游戏数据 {result['resources']['gamedata']}")
+    for f in failed:
+        reason = f["output"].strip().splitlines()
+        lines.append(f"失败样本 {f['id']}：退出码 {f['exit_code']}" + (f"，{reason[0]}" if reason else ""))
+    if result["zero_silent_errors"]:
+        lines.append("零静默错误：成立")
+    else:
+        lines.append(
+            f"零静默错误：不成立（静默错误 {result['silent_errors']} 个，analyze 失败的样本 {len(failed)} 个）"
+        )
+    return lines

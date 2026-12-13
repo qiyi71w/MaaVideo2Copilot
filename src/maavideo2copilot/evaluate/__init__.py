@@ -1,0 +1,19 @@
+"""evaluate：用配对样本评估草稿，按字段统计正确、待确认和静默错误。"""
+
+from maavideo2copilot.evaluate.compare import CATEGORIES, FIELDS, compare
+from maavideo2copilot.evaluate.manifest import Case, ManifestError, Sample, prepare
+from maavideo2copilot.evaluate.run import RESULT_FILE, evaluate, run_analyze, summary_lines
+
+__all__ = [
+    "CATEGORIES",
+    "FIELDS",
+    "RESULT_FILE",
+    "Case",
+    "ManifestError",
+    "Sample",
+    "compare",
+    "evaluate",
+    "prepare",
+    "run_analyze",
+    "summary_lines",
+]

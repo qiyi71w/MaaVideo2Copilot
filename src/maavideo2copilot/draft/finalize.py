@@ -50,7 +50,7 @@ def _tokens(pointer: str) -> list[str] | None:
     return [t.replace("~1", "/").replace("~0", "~") for t in pointer[1:].split("/")]
 
 
-def _locate(doc: Any, pointer: str) -> tuple[Any, Any] | None:
+def locate(doc: Any, pointer: str) -> tuple[Any, Any] | None:
     """JSON Pointer 指向的（容器, 键）；位置不存在时返回 None。"""
     tokens = _tokens(pointer)
     if not tokens:
@@ -140,7 +140,7 @@ def _pending_issues(copilot: dict[str, Any], pending: list[dict[str, Any]], gene
             tokens = _tokens(item["pointer"])
             if tokens and tokens[0] in ("actions", "opers") and len(tokens) < 3:
                 issues.append(f"{label}：字段型待确认项必须指向某个动作或干员条目里的字段")
-            elif _locate(copilot, item["pointer"]) is None:
+            elif locate(copilot, item["pointer"]) is None:
                 issues.append(f"{label}：指向的位置在作业里不存在")
         else:
             m = _ACTION_POINTER.fullmatch(item["pointer"])
@@ -177,7 +177,7 @@ def _apply_choices(copilot: dict[str, Any], pending: list[dict[str, Any]]) -> li
     for item in pending:
         if item["kind"] != FIELD:
             continue
-        target = _locate(copilot, item["pointer"])
+        target = locate(copilot, item["pointer"])
         if target is None:
             issues.append(
                 f"待确认项 {item['id']}（{item['pointer']}）：写回前面的选定值后这个位置已经不存在；"

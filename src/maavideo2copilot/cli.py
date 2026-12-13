@@ -4,6 +4,7 @@
 """
 
 import argparse
+import functools
 import json
 import os
 import sys
@@ -22,7 +23,8 @@ from maavideo2copilot.analyze import (
     analyze,
     battle_list,
 )
-from maavideo2copilot.draft import DraftRejected, finalize_draft
+from maavideo2copilot.draft import DraftRejected, finalize_draft, load_protocol
+from maavideo2copilot.evaluate import RESULT_FILE, ManifestError, evaluate, prepare, run_analyze, summary_lines
 from maavideo2copilot.observation import Source
 from maavideo2copilot.resources import UPSTREAMS, ResourceCache, ResourceError, open_resources
 
@@ -234,6 +236,50 @@ def _analyze(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def _evaluate(args: argparse.Namespace) -> int:
+    out = Path(args.out)
+    try:
+        _check_output_dir(out, args.force)
+    except _OutputProblem as e:
+        print(f"错误：{e}")
+        return EXIT_ERROR
+    root = args.video_root or os.environ.get("MV2C_VIDEO_ROOT") or None
+    res = open_resources()
+    protocol = load_protocol(res)
+    try:
+        cases = prepare(Path(args.manifest), Path(root) if root else None, protocol)
+    except ManifestError as e:
+        print(f"错误：{e}")
+        print("没有运行评估。")
+        return EXIT_ERROR
+    try:
+        out.mkdir(parents=True, exist_ok=True)
+    except OSError as e:
+        print(f"错误：写不了输出目录 {out}：{e}")
+        return EXIT_ERROR
+    result = evaluate(
+        cases,
+        protocol,
+        out,
+        functools.partial(run_analyze, force=args.force),
+        res.versions,
+        progress=lambda line: print(line, file=sys.stderr, flush=True),
+    )
+    data = (json.dumps(result, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+    path = out / RESULT_FILE
+    try:
+        _write_new(path, data, args.force)
+    except FileExistsError:
+        print(f"错误：输出目录里已经有 {path}，没有覆盖。加 --force 才会覆盖。")
+        return EXIT_ERROR
+    except OSError as e:
+        print(f"错误：写不了评估结果 {path}：{e}")
+        return EXIT_ERROR
+    print("\n".join(summary_lines(result)))
+    print(f"评估结果：{path}")
+    return EXIT_OK
+
+
 def _battle_number(text: str) -> int:
     try:
         number = int(text)
@@ -279,6 +325,17 @@ def build_parser() -> argparse.ArgumentParser:
     finalize.add_argument("--out", required=True, metavar="作业文件", help="作业的输出路径；文件必须不存在")
     finalize.add_argument("--force", action="store_true", help="输出文件已存在时覆盖")
     finalize.set_defaults(handler=_finalize)
+
+    evaluate_cmd = commands.add_parser("evaluate", help="用配对样本评估草稿：逐个样本运行 analyze，与人写作业比较")
+    evaluate_cmd.add_argument("manifest", metavar="样本清单", help="样本清单文件（JSON）")
+    evaluate_cmd.add_argument(
+        "--out", required=True, metavar="目录", help="评估结果和各样本 analyze 输出的目录；必须不存在或为空"
+    )
+    evaluate_cmd.add_argument(
+        "--video-root", metavar="目录", help="视频根目录，清单里的相对视频路径相对它；默认取环境变量 MV2C_VIDEO_ROOT"
+    )
+    evaluate_cmd.add_argument("--force", action="store_true", help="输出目录不是空的时也写入，覆盖同名文件")
+    evaluate_cmd.set_defaults(handler=_evaluate)
     return parser
 
 
