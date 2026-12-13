@@ -38,6 +38,9 @@ STAGE_NAME_REGION = (440, 440, 840, 510)  # 关卡代号下方的关卡名
 SETTLEMENT_REGION = (50, 170, 360, 260)  # 结算画面左侧的“行动结束”
 FORMATION_REGION = (1050, 450, 1170, 505)  # 编队界面右下角的“开始行动”
 START_BUTTON_REGION = (1090, 632, 1270, 676)  # 开战前画面右下角按钮上的字，如“开始行动”“开始突袭”
+# 开战前画面右侧关卡详情顶部的“OPERATION DS-EX-4”和下面的关卡名。突袭时左边多一个“突袭”标签，整行右移一些。
+PRE_BATTLE_CODE_REGION = (760, 78, 1060, 112)
+PRE_BATTLE_NAME_REGION = (760, 110, 1060, 150)
 FIELD_REGION = (160, 120, 1120, 600)  # 战场中央，避开四周的 HUD，用它的亮度判断暂停
 # 拖卡时左侧的信息面板
 PANEL_NAME_REGION = (10, 180, 250, 212)  # 干员名
@@ -97,6 +100,10 @@ class Reading:
     stage_name: str | None = None  # 关卡代号下方的关卡名，读到关卡代号时才读；可能带着背景里读出的杂字
     roster: tuple[Text, ...] = ()  # 编队界面上各干员卡的干员名，只在编队界面读
     start_button: str | None = None  # 开战前画面按钮上的字（START_BUTTONS 之一），只在开战前画面读
+    # 开战前画面关卡详情顶部读到的文字，只在开战前画面读。代号一行连着“OPERATION”和突袭标签读出，按关卡代号的写法
+    # 整理过（大写、统一连字符、去掉空格）；两项都可能带着杂字，用“包含”比对。
+    pre_battle_code: str | None = None
+    pre_battle_name: str | None = None
 
 
 @dataclass(frozen=True)
@@ -255,6 +262,12 @@ class ScreenReader:
         text = self._text(frame, START_BUTTON_REGION) or ""
         return next((b for b in START_BUTTONS if b in text), None)
 
+    def pre_battle_stage(self, frame: np.ndarray) -> tuple[str | None, str | None]:
+        """开战前画面关卡详情顶部的关卡代号一行和关卡名；什么都没读出时为 None。"""
+        code = self._ocr(_crop(frame, PRE_BATTLE_CODE_REGION)).text.upper().translate(_DASHES).replace(" ", "")
+        name = self._ocr(_crop(frame, PRE_BATTLE_NAME_REGION)).text.strip()
+        return code or None, name or None
+
     def read(self, frame: np.ndarray, want_title: bool = False) -> Reading:
         title = self.title(frame) if want_title else None
         stage_name = self.stage_name(frame) if title else None
@@ -278,7 +291,15 @@ class ScreenReader:
         if "开始" in (self._text(frame, FORMATION_REGION) or ""):
             return Reading(Screen.FORMATION, roster=self.roster(frame))
         if (button := self.start_button(frame)) is not None:
-            return Reading(Screen.PRE_BATTLE, title=title, stage_name=stage_name, start_button=button)
+            code, name = self.pre_battle_stage(frame)
+            return Reading(
+                Screen.PRE_BATTLE,
+                title=title,
+                stage_name=stage_name,
+                start_button=button,
+                pre_battle_code=code,
+                pre_battle_name=name,
+            )
         if title is not None or cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY).mean() < _DARK_LEVEL:
             return Reading(Screen.TRANSITION, title=title, stage_name=stage_name)
         return Reading(Screen.OTHER)

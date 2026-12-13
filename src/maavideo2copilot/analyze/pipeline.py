@@ -2,6 +2,7 @@
 → 部署 → 部署观测 → 草稿。"""
 
 import json
+import re
 import sys
 from collections import Counter
 from collections.abc import Sequence
@@ -222,13 +223,21 @@ def last_formation(samples: Sequence[Scanned], start: Scanned) -> list[Scanned]:
     return run
 
 
-def judge_difficulty(
-    samples: Sequence[Scanned], start: Scanned, chosen: Difficulty | None = None
-) -> tuple[Difficulty, DifficultyBasis, Scanned | None]:
-    """作业的难度、依据和用作证据的开战前画面帧。chosen 是 --difficulty 指定的难度，优先于画面。
+def shows_stage(reading: Reading, stage: StageInfo) -> bool:
+    """开战前画面上的关卡详情是不是这一关：读到的代号一行里有这一关的代号（后面不紧跟数字或连字符，免得把 1-11 当成
+    1-1），关卡名一行里有这一关的名字。详情页只显示基础代号，普通和突袭共用。"""
+    code = re.search(re.escape(stage.code) + r"(?![0-9-])", reading.pre_battle_code or "")
+    return code is not None and stage.name in (reading.pre_battle_name or "")
 
-    看对局开始前最后一帧开战前画面（中间隔着战斗画面的属于前一个对局）：按钮是“开始突袭”时是突袭，否则是普通。
-    没拍到开战前画面时按普通。视频里只看得到打的那一种难度，所以不会判成兼容。
+
+def judge_difficulty(
+    samples: Sequence[Scanned], start: Scanned, stage: StageInfo, chosen: Difficulty | None = None
+) -> tuple[Difficulty, DifficultyBasis, Scanned | None]:
+    """作业的难度、依据和用作证据的开战前画面帧。stage 是本对局的关卡，chosen 是 --difficulty 指定的难度，优先于画面。
+
+    看对局开始前、显示的正是本关的最后一帧开战前画面（中间隔着战斗画面的属于前一个对局）：按钮是“开始突袭”时是突袭，
+    否则是普通。别的关卡的、读不出是哪一关的开战前画面都不算。没拍到本关的开战前画面时按普通。
+    视频里只看得到打的那一种难度，所以不会判成兼容。
     """
     if chosen is not None:
         return chosen, DifficultyBasis.ARGUMENT, None
@@ -238,7 +247,7 @@ def judge_difficulty(
             break
         if s.reading.screen in BATTLE_SCREENS:
             last = None
-        elif s.reading.screen == Screen.PRE_BATTLE:
+        elif s.reading.screen == Screen.PRE_BATTLE and shows_stage(s.reading, stage):
             last = s
     if last is None:
         return Difficulty.NORMAL, DifficultyBasis.NO_PRE_BATTLE, None
@@ -273,7 +282,8 @@ def analyze(
     title_evidence = (
         Evidence(evidence.save(out_dir, "stage-title.jpg", title_image), "开场标题：关卡代号", guess.title.time),
     )
-    level, basis, pre_battle = judge_difficulty(samples, start, difficulty)
+    stage_info = guess.infos[guess.stage[0].value]
+    level, basis, pre_battle = judge_difficulty(samples, start, stage_info, difficulty)
     difficulty_evidence: tuple[Evidence, ...] = ()
     if pre_battle is not None:
         image = _save_frame(video, out_dir, "pre-battle.jpg", pre_battle, START_BUTTON_REGION)
@@ -310,7 +320,7 @@ def analyze(
     identifier = Identifier(resources)
     roster = identifier.roster([s.reading.roster for s in last_formation(samples, start)])
     _progress(f"编队名单：{'、'.join(roster)}" if roster else "没有读到编队名单，不核对干员是否在编队内")
-    geometry = stage_geometry(resources, guess.infos[guess.stage[0].value])
+    geometry = stage_geometry(resources, stage_info)
     finder = DeployFinder(video, reader, detector, geometry, out_dir, identifier, roster)
     deployments = finder.find([Sample(s.index, s.time, s.reading.screen, s.reading.cost) for s in battle_samples])
 

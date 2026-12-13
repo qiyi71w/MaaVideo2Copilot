@@ -67,13 +67,17 @@ def test_another_element_right_of_the_name_is_left_out():
 
 
 class ButtonOcr:
-    """开战前画面右下角的按钮读成 button，其他区域什么都读不出。"""
+    """开战前画面右下角的按钮读成 button，关卡详情的代号一行读成 code、关卡名读成 name，其他区域什么都读不出。"""
 
-    def __init__(self, button):
-        self.button = button
+    def __init__(self, button, code="", name=""):
+        self.answers = {
+            size(screen.START_BUTTON_REGION): button,
+            size(screen.PRE_BATTLE_CODE_REGION): code,
+            size(screen.PRE_BATTLE_NAME_REGION): name,
+        }
 
     def __call__(self, image):
-        return Text(self.button if image.shape[:2] == size(screen.START_BUTTON_REGION) else "", 0.95)
+        return Text(self.answers.get(image.shape[:2], ""), 0.95)
 
 
 @pytest.mark.parametrize("button", ["开始突袭", "开始行动"])
@@ -82,6 +86,16 @@ def test_pre_battle_screen_reads_its_start_button(button):
     assert (reading.screen, reading.start_button) == (Screen.PRE_BATTLE, button)
 
 
+def test_pre_battle_screen_reads_the_stage_it_shows():
+    reading = ScreenReader(ButtonOcr("开始突袭", "容peration ds—ex-4", " 硬纸箱 "), elite_icons=None).read(FRAME)
+    assert (reading.pre_battle_code, reading.pre_battle_name) == ("容PERATIONDS-EX-4", "硬纸箱")
+
+
+def test_pre_battle_screen_without_readable_stage_has_none():
+    reading = ScreenReader(ButtonOcr("开始突袭"), elite_icons=None).read(FRAME)
+    assert (reading.pre_battle_code, reading.pre_battle_name) == (None, None)
+
+
 def test_other_text_in_the_button_corner_is_not_a_pre_battle_screen():
-    reading = ScreenReader(ButtonOcr("我"), elite_icons=None).read(FRAME)
-    assert (reading.screen, reading.start_button) == (Screen.TRANSITION, None)  # 全黑的帧算转场
+    reading = ScreenReader(ButtonOcr("我", "OPERATIONDS-EX-4", "硬纸箱"), elite_icons=None).read(FRAME)
+    assert (reading.screen, reading.start_button, reading.pre_battle_code) == (Screen.TRANSITION, None, None)
