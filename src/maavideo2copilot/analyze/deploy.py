@@ -47,7 +47,6 @@ _FREE_DISTANCE = 25.0  # 距离在这以内不降低把握
 _UNCONFIRMED = 0.2  # 检测器没有确认的格子，把握乘以这个系数
 _DETECTOR_ONLY = 0.85  # 没找到朝向选择 UI、只靠检测器时的最高把握
 _MIN_CONFIDENCE = 0.01
-_PANEL_EVERY = 3  # 朝向选择 UI 出现的帧里，每隔几帧读一次信息面板
 
 
 @dataclass(frozen=True)
@@ -111,6 +110,23 @@ def tile_candidates(
     factor = 1.0 if nearest <= _FREE_DISTANCE else math.exp(-(((nearest - _FREE_DISTANCE) / _SIGMA) ** 2))
     result = [Candidate(t, round(w / total * factor, 3)) for w, t in weights]
     return [c for c in result if c.confidence >= _MIN_CONFIDENCE]
+
+
+def last_ui_run(ui: Sequence[tuple[int, DirectionUi]]) -> list[tuple[int, DirectionUi]]:
+    """骤降前最后一段连续出现的朝向选择 UI（帧号, UI）；更早的可能是取消掉的另一次拖卡。"""
+    run = list(ui[-1:])
+    for item in reversed(ui[:-1]):
+        if run[0][0] - item[0] > _UI_RUN_GAP:
+            break
+        run.insert(0, item)
+    return run
+
+
+def final_card(panels: Sequence[tuple[int, PanelText]], run_start: int | None) -> list[tuple[int, PanelText]]:
+    """真正拖下去的那张卡的信息面板读数（帧号, 读数）：朝向选择 UI 最后一段出现以后读到的。
+    这之前可能点过别的卡，面板上换过干员。没找到朝向选择 UI 时（run_start 为 None）用全部读数，
+    混了两张卡的干员名会因为把握不足列为待确认项。"""
+    return list(panels) if run_start is None else [p for p in panels if p[0] >= run_start]
 
 
 @dataclass
@@ -200,7 +216,7 @@ class DeployFinder:
                     if ui is not None and self.reader.side_panel(frame):  # 朝向选择 UI 只出现在侧视机位
                         w.ui.append((i, ui))
                         w.ui_frame = frame
-                        panel = panel or len(w.ui) % _PANEL_EVERY == 1
+                        panel = True
                 if panel:
                     w.panels.append((i, self.reader.panel(frame)))
             if sample is None or sample.screen != Screen.BATTLE:
@@ -212,11 +228,11 @@ class DeployFinder:
                 w.after.append((i, occupied_tiles(boxes, self.geo.normal), boxes, frame))
         return w
 
-    def _panel_evidence(self, w: _Window, identity: Identity, number: int) -> Evidence | None:
+    def _panel_evidence(self, panels: list[tuple[int, PanelText]], identity: Identity, number: int) -> Evidence | None:
         """信息面板的证据图。精英化只给朝向判断用，不写进证据说明（证据说明会进草稿）。"""
         if identity.shown is None:
             return None
-        index, text = w.panels[identity.shown]
+        index, text = panels[identity.shown]
         img = self.video.frame(index)
         for region in (PANEL_NAME_REGION, PANEL_LEVEL_REGION, PANEL_SKILL_REGION):
             img = evidence.mark_region(img, region)
@@ -245,19 +261,15 @@ class DeployFinder:
             print(f"  {when:.1f} 秒：骤降前没有拖卡界面，不算部署", file=sys.stderr)
             return None
 
-        identity = self.identifier.identify([text for _, text in w.panels])
+        run = last_ui_run(w.ui)
+        panels = final_card(w.panels, run[0][0] if run else None)
+        identity = self.identifier.identify([text for _, text in panels])
 
         # 当时被占用的格子：之前部署过、拖卡前仍检测得到的格子（没有可用画面时按仍被占用处理）。
         seen_before = set().union(*w.before) if w.before else None
         occupied = {t for t in deployed if seen_before is None or t in seen_before}
         allowed = self.geo.deployable(identity.tile_positions(self.roster)) - occupied
 
-        # 只用骤降前最后一段连续出现的朝向选择 UI；更早的可能是取消掉的另一次拖卡。
-        run = w.ui[-1:]
-        for item in reversed(w.ui[:-1]):
-            if run[0][0] - item[0] > _UI_RUN_GAP:
-                break
-            run.insert(0, item)
         ui_center = None
         if run:
             xs, ys = zip(*(ui.center for _, ui in run), strict=True)
@@ -292,7 +304,7 @@ class DeployFinder:
         top = location[0].value if location else None
         others = [c.value for c in location[1:]]
 
-        panel = self._panel_evidence(w, identity, number)
+        panel = self._panel_evidence(panels, identity, number)
         items = [panel] if panel else []
         if w.ui_frame is not None:
             img = evidence.draw_grid(w.ui_frame, self.geo.side, self.geo.tiles, top, others, ui=w.ui[-1][1])

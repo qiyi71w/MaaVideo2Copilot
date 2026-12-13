@@ -8,7 +8,7 @@
 - 把握程度 = OCR 置信度 × 文字相似度，再在读到的各帧之间取平均。
 
 一帧里读到的文字和任何名字都不像（相似度低于 _MIN_SIMILARITY），按这一帧没读到处理，不计入平均。
-拖卡前可能先点过别的卡，面板换过干员；只用最后一张卡的读数。
+调用方只交来真正拖下去的那张卡的读数（见 deploy.final_card）。
 """
 
 from collections import Counter, defaultdict
@@ -68,7 +68,7 @@ class Identity:
     skill: tuple[Candidate[int], ...]  # 几技能，从 1 开始
     elite: tuple[Candidate[int], ...]
     positions: frozenset[str]  # 把握最高的干员（技能名能区分形态时只算对得上的形态）的 position
-    shown: int | None  # 用作证据的那一帧在 panels 里的下标：最后一张卡上干员名读得最有把握的一帧
+    shown: int | None  # 用作证据的那一帧在 panels 里的下标：干员名读得最有把握的一帧，同样有把握时取靠后的
 
     def flags(self, roster: Sequence[str]) -> frozenset[Flag]:
         """拍到了编队界面、而识别出的干员不在编队名单里时，标记“不在编队名单内”。"""
@@ -130,30 +130,10 @@ class Identifier:
         except ResourceError:
             return ()
 
-    def _best_name(self, text: Text | None) -> str | None:
-        similar = self.match_name(text.text) if text else {}
-        return max(similar.items(), key=lambda item: item[1])[0] if similar else None
-
-    def last_card(self, panels: Sequence[PanelText]) -> int:
-        """最后一张卡的读数从 panels 的哪一帧开始：从后往前，干员名对到的名字变了就停，之前是换掉的另一张卡。
-        读不出干员名的帧跟着前后的帧走。"""
-        last = None
-        start = 0
-        for k in reversed(range(len(panels))):
-            name = self._best_name(panels[k].name)
-            if name is None:
-                continue
-            if last is not None and name != last:
-                break
-            last, start = name, k
-        return start
-
     def identify(self, panels: Sequence[PanelText]) -> Identity:
-        """panels 是拖卡时各帧的信息面板读数，按时间排列。"""
-        start = self.last_card(panels)
-        panels = panels[start:]
+        """panels 是同一张卡在拖卡时各帧的信息面板读数，按时间排列。"""
         name_score = [p.name.score if p.name else 0.0 for p in panels]
-        shown = start + max(reversed(range(len(panels))), key=lambda k: name_score[k]) if panels else None
+        shown = max(reversed(range(len(panels))), key=lambda k: name_score[k]) if panels else None
         operator = _ranked(_average((p.name for p in panels), self.match_name))
         if not operator:
             return Identity((), (), (), frozenset(), shown)
@@ -182,16 +162,20 @@ class Identifier:
         return result
 
     def _forms(self, name: str, skills: Sequence[Text | None]) -> list[Operator]:
-        """这个名字的各形态里，技能名有把握地对上的那些（OCR 置信度 × 相似度在各帧上的平均值，
-        至少达到草稿不再列为待确认项的把握）；没读到技能名或没有哪个形态对得这么有把握时，全部形态。"""
+        """这个名字的各形态里，技能名有把握地对上的那些：每帧的 OCR 置信度 × 相似度取平均（和几技能一样，
+        对不上任何形态技能的帧不计入），至少达到草稿不再列为待确认项的把握。没有哪个形态对得这么有把握时，全部形态。"""
         forms = self._catalog.operators(name)
-        reads = [t for t in skills if t is not None]
-        if not reads:
-            return forms
-        scores = [
-            sum(t.score * max(self._skill_similarity(f, t.text).values(), default=0.0) for t in reads) / len(reads)
-            for f in forms
-        ]
+        totals = [0.0] * len(forms)
+        frames = 0
+        for text in skills:
+            if text is None:
+                continue
+            sims = [max(self._skill_similarity(f, text.text).values(), default=0.0) for f in forms]
+            if not any(sims):
+                continue
+            frames += 1
+            totals = [total + text.score * s for total, s in zip(totals, sims, strict=True)]
+        scores = [total / frames for total in totals] if frames else totals
         best = max(scores, default=0.0)
         if best < DEFAULT_THRESHOLDS.min_confidence:
             return forms

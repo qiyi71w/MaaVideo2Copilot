@@ -1,6 +1,6 @@
 """干员身份、几技能、编队名单和格子类型约束：合成的游戏数据和面板读数。"""
 
-from maavideo2copilot.analyze.deploy import StageGeometry, tile_candidates
+from maavideo2copilot.analyze.deploy import StageGeometry, final_card, tile_candidates
 from maavideo2copilot.analyze.identity import Identifier
 from maavideo2copilot.analyze.ocr import Text
 from maavideo2copilot.analyze.screen import PanelText
@@ -170,14 +170,28 @@ def test_elite_icon_decides_the_stage_when_it_clearly_matches_one_template():
     assert values(identify("冻河", "寒潮", level=60, elite=(0.97, 0.6, 0.5)).elite) == [1, 2]
 
 
-def test_only_the_last_card_on_the_panel_identifies_the_deployment():
-    # 先点了冻河的卡，又换成塔露拉拖下去；最后一帧面板正在淡出，干员名读不出。
-    switched = panels("冻河", "寒潮", frames=6) + panels("塔露拉", "焚烬", frames=2)
-    switched.append(PanelText(None, Text("焚", 0.4), None, ()))
-    identity = Identifier(Catalog()).identify(switched)
+def test_one_truncated_read_does_not_change_the_operator():
+    # 同一张卡，最后一帧把“缄默德克萨斯”读丢了前缀，丢掉后正好是另一名干员。
+    reads = panels("缄默德克萨斯", "暗锋", frames=6) + panels("德克萨斯", "暗锋", frames=1)
+    draft = compile_one(Identifier(Catalog()).identify(reads))
+    name = draft["copilot"]["actions"][0]["name"]
+    pending = [c["value"] for p in pending_at(draft, "/actions/0/name") for c in p["candidates"]]
+    assert name == "缄默德克萨斯" or "缄默德克萨斯" in pending
+
+
+def test_switched_card_only_counts_from_the_direction_ui_of_the_final_drag():
+    # 先点了冻河的卡（帧 10–15），又换成塔露拉拖下去；朝向选择 UI 从帧 30 开始。
+    reads = [(i, panels("冻河", "寒潮", frames=1)[0]) for i in range(10, 16)]
+    reads += [(i, panels("塔露拉", "焚烬", frames=1)[0]) for i in range(30, 33)]
+    final = final_card(reads, 30)
+    assert [i for i, _ in final] == [30, 31, 32]
+    identity = Identifier(Catalog()).identify([t for _, t in final])
     assert identity.operator == (Candidate("塔露拉", 0.99),)
     assert values(identity.skill) == [1]
-    assert identity.shown == 7  # 证据图取塔露拉那几帧里的一帧
+    # 没找到朝向选择 UI 时用全部读数：混了两张卡，干员名列为待确认项。
+    mixed = Identifier(Catalog()).identify([t for _, t in final_card(reads, None)])
+    [item] = pending_at(compile_one(mixed), "/actions/0/name")
+    assert {c["value"] for c in item["candidates"]} >= {"冻河", "塔露拉"}
 
 
 def test_roster_keeps_names_read_in_most_formation_frames():
@@ -219,3 +233,7 @@ def test_skill_name_picks_the_form_of_an_operator_with_several_forms():
     # 技能名只读出一个字、把握很低：不能凭它认定形态。
     weak = [PanelText(Text("阿米娅", 0.99), Text("影", 0.4), 60, ()) for _ in range(3)]
     assert Identifier(Catalog()).identify(weak).tile_positions(()) == {"MELEE", "RANGED"}
+    # 技能名读得清楚，只混进一帧对不上任何技能的乱码：照样认定形态。
+    noisy = [PanelText(Text("阿米娅", 0.99), Text("影霄", 0.99), 60, ()) for _ in range(4)]
+    noisy.append(PanelText(Text("阿米娅", 0.99), Text("乱码", 0.99), 60, ()))
+    assert Identifier(Catalog()).identify(noisy).tile_positions(()) == {"MELEE"}
