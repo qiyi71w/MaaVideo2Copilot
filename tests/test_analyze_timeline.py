@@ -1,7 +1,7 @@
 import pytest
 
 from maavideo2copilot.analyze.deploy import Sample, find_cost_drops
-from maavideo2copilot.analyze.pipeline import Scanned, guess_stage, last_formation, speed_timeline
+from maavideo2copilot.analyze.pipeline import AnalysisError, Scanned, guess_stage, last_formation, speed_timeline
 from maavideo2copilot.analyze.screen import Reading, Screen, SpeedIcon
 from maavideo2copilot.analyze.video import UnsupportedVideo
 from maavideo2copilot.observation import Difficulty
@@ -25,8 +25,14 @@ def test_single_misread_low_or_high_is_not_a_drop():
     assert drop_points(costs(10, 61, 11, 12)) == []
 
 
-def test_unreadable_cost_is_skipped_and_back_to_back_drops_are_kept():
-    assert drop_points(costs(20, None, 10, 3, 4)) == [(20, 10), (10, 3)]
+def test_unreadable_cost_is_skipped_and_drops_with_a_steady_reading_between_are_kept():
+    assert drop_points(costs(20, None, 10, 10, 3, 4)) == [(20, 10), (10, 3)]
+
+
+def test_falling_cost_counter_is_one_drop():
+    # 部署 18 费：费用数字从 20 递减到 2，扫描读到了中间值 11。
+    assert drop_points(costs(20, 20, 11, 2, 2, 3, side=(0, 1))) == [(20, 2)]
+    assert drop_points(costs(20, None, 11, 2, 2)) == [(20, 2)]
 
 
 def speeds(*items) -> list[Scanned]:
@@ -72,12 +78,21 @@ STAGES = {
         StageInfo("act56side_ex04", "level_ex04", "DS-EX-4", "硬纸箱", 11, 9, "ex04.json"),
     ],
     "DS-EX-6": [StageInfo("act56side_ex06", "level_ex06", "DS-EX-6", "另一关", 11, 9, "ex06.json")],
+    # 两个活动都有 DS-2。
+    "DS-2": [
+        StageInfo("act1dp_s02", "level_dp_s02", "DS-2", "傍晚小憩！", 11, 7, "dp_s02.json"),
+        StageInfo("act56side_02", "level_02", "DS-2", "藏宝屋", 9, 6, "02.json"),
+    ],
+    "DS-3": [StageInfo("act56side_03", "level_03", "DS-3", "兔子洞", 11, 7, "03.json")],
 }
 
 
 class FakeStages:
     def find_stages(self, code):
         return STAGES.get(code, [])
+
+    def stages(self):
+        return [info for infos in STAGES.values() for info in infos]
 
 
 def opening(*runs) -> list[Scanned]:
@@ -202,3 +217,31 @@ def test_later_battle_without_formation_footage_does_not_reuse_an_earlier_battle
     )
     assert last_formation(samples, samples[40]) == []
     assert last_formation(samples, samples[10]) == samples[:5]
+
+
+def titled(code: str, name: str | None, n: int = 5) -> list[Scanned]:
+    """开场标题 n 帧（读到的关卡代号和关卡名），接着是战斗画面。"""
+    samples = [Scanned(i * 6, i * 0.2, Reading(Screen.TRANSITION, title=code, stage_name=name)) for i in range(n)]
+    return samples + [Scanned((n + i) * 6, (n + i) * 0.2, Reading(Screen.BATTLE, cost=10)) for i in range(5)]
+
+
+def test_stage_name_picks_among_stages_sharing_a_code():
+    samples = titled("DS-2", "藏宝屋")
+    guess = guess_stage(samples, samples[5], FakeStages())
+    assert [(c.value, c.confidence) for c in guess.stage] == [("act56side_02", 1.0)]
+
+
+def test_code_with_background_clutter_is_found_through_the_stage_name():
+    samples = titled("A-DS-3AX", "一兔子洞")
+    guess = guess_stage(samples, samples[5], FakeStages())
+    assert [c.value for c in guess.stage] == ["act56side_03"]
+
+
+def test_unmatched_stage_name_falls_back_to_the_code():
+    samples = titled("DS-2", "一怕向忆")
+    guess = guess_stage(samples, samples[5], FakeStages())
+    assert {c.value for c in guess.stage} == {"act1dp_s02", "act56side_02"}
+    assert guess.stage[0].confidence == 0.5
+    # 代号对不上、只凭包含在读数里的代号不算找到。
+    with pytest.raises(AnalysisError):
+        guess_stage(titled("A-DS-3AX", None), titled("A-DS-3AX", None)[5], FakeStages())

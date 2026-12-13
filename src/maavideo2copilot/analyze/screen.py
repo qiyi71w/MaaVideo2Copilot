@@ -33,6 +33,7 @@ PANEL_TABS_REGION = (0, 378, 430, 406)  # 侧视机位左侧信息面板的“�
 SPEED_ICON_REGION = (1070, 62, 1135, 78)  # 倍速按钮上的箭头：1 倍速一个，2 倍速两个
 SPEED_BUTTON_REGION = (1060, 18, 1140, 82)  # 整个倍速按钮，用于证据图
 TITLE_REGION = (300, 330, 980, 440)  # 开场转场画面中央的关卡代号
+STAGE_NAME_REGION = (440, 440, 840, 510)  # 关卡代号下方的关卡名
 SETTLEMENT_REGION = (50, 170, 360, 260)  # 结算画面左侧的“行动结束”
 FORMATION_REGION = (1050, 450, 1170, 505)  # 编队界面右下角的“开始行动”
 FIELD_REGION = (160, 120, 1120, 600)  # 战场中央，避开四周的 HUD，用它的亮度判断暂停
@@ -63,6 +64,10 @@ _TEXT_MIN_LEVEL = 100
 _TEXT_GAP = 12  # 文字中间的空列超过这么多像素，就算这段文字结束了
 _TEXT_MIN_WIDTH = 10  # 窄于它的一段亮列是杂点，不是文字
 _TEXT_PAD = 4
+# 只有一个字的干员名（如“芬”）裁出来很窄，文字识别常读成别的字；左右补边（复制边缘像素）后再识别就能读对。
+# 一个字宽约 25 像素，两个字约 45 像素。
+_NARROW_TEXT = 36
+_NARROW_PAD = 8
 
 
 @dataclass(frozen=True)
@@ -81,6 +86,7 @@ class Reading:
     level: float | None = None  # 战场中央的平均灰度，只在常规机位读
     speed: SpeedIcon | None = None  # 只在常规机位读
     title: str | None = None  # 关卡代号，只在要求时读
+    stage_name: str | None = None  # 关卡代号下方的关卡名，读到关卡代号时才读；可能带着背景里读出的杂字
     roster: tuple[Text, ...] = ()  # 编队界面上各干员卡的干员名，只在编队界面读
 
 
@@ -120,6 +126,13 @@ def normalize_stage_code(text: str) -> str | None:
     """把 OCR 读到的文字整理成关卡代号的写法（如 DS-EX-4）；不像关卡代号时返回 None。"""
     code = text.upper().translate(_DASHES).replace(" ", "")
     return code if _STAGE_CODE.fullmatch(code) else None
+
+
+def _widen_narrow(image: np.ndarray | None) -> np.ndarray | None:
+    """只有一个字宽的文字左右补边，其他原样返回。"""
+    if image is None or image.shape[1] >= _NARROW_TEXT:
+        return image
+    return cv2.copyMakeBorder(image, 0, 0, _NARROW_PAD, _NARROW_PAD, cv2.BORDER_REPLICATE)
 
 
 def speed_from_icon(gray: np.ndarray) -> SpeedIcon | None:
@@ -198,6 +211,10 @@ class ScreenReader:
         text = self._text(frame, TITLE_REGION)
         return normalize_stage_code(text) if text else None
 
+    def stage_name(self, frame: np.ndarray) -> str | None:
+        text = self._ocr(_crop(frame, STAGE_NAME_REGION)).text.strip()
+        return text or None
+
     def side_panel(self, frame: np.ndarray) -> bool:
         """左侧有干员信息面板（侧视机位）。"""
         tabs = self._text(frame, PANEL_TABS_REGION) or ""
@@ -214,7 +231,7 @@ class ScreenReader:
         """拖卡时左侧信息面板上的干员名、技能名、等级和精英化图标。"""
         level = self._text(frame, PANEL_LEVEL_REGION)
         return PanelText(
-            name=self._line(leading_text(_crop(frame, PANEL_NAME_REGION))),
+            name=self._line(_widen_narrow(leading_text(_crop(frame, PANEL_NAME_REGION)))),
             skill=self._line(leading_text(_crop(frame, PANEL_SKILL_REGION))),
             level=int(level) if level is not None and level.isdigit() and len(level) <= 2 else None,
             elite=self._elite(frame),
@@ -226,11 +243,12 @@ class ScreenReader:
 
     def read(self, frame: np.ndarray, want_title: bool = False) -> Reading:
         title = self.title(frame) if want_title else None
+        stage_name = self.stage_name(frame) if title else None
         cost = self.cost(frame)
         kills = self.kills(frame) if cost is not None else None
         if cost is not None and kills is not None:
             if self.side_panel(frame):
-                return Reading(Screen.BATTLE_SIDE, cost=cost, kills=kills, title=title)
+                return Reading(Screen.BATTLE_SIDE, cost=cost, kills=kills, title=title, stage_name=stage_name)
             gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
             return Reading(
                 Screen.BATTLE,
@@ -239,11 +257,12 @@ class ScreenReader:
                 level=round(float(_crop(gray, FIELD_REGION).mean()), 1),
                 speed=speed_from_icon(_crop(gray, SPEED_ICON_REGION)),
                 title=title,
+                stage_name=stage_name,
             )
         if "结束" in (self._text(frame, SETTLEMENT_REGION) or ""):
             return Reading(Screen.SETTLEMENT)
         if "开始" in (self._text(frame, FORMATION_REGION) or ""):
             return Reading(Screen.FORMATION, roster=self.roster(frame))
         if title is not None or cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY).mean() < _DARK_LEVEL:
-            return Reading(Screen.TRANSITION, title=title)
+            return Reading(Screen.TRANSITION, title=title, stage_name=stage_name)
         return Reading(Screen.OTHER)

@@ -337,7 +337,7 @@ class _Semantics:
                 continue
             if not candidates:
                 continue
-            fits = [(e, f) for e, f in candidates if f.position in BUILDABLE_POSITIONS[buildable]]
+            fits = [(e, f) for e, f in candidates if f.tile_positions & BUILDABLE_POSITIONS[buildable]]
             if not fits:
                 kinds = "或".join(_POSITION.get(p, p) for p in sorted({f.position for _, f in candidates}))
                 found.append(f"{where}：格子 [{x}, {y}] 是{_TILE_KIND[buildable]}，{name} 是{kinds}干员")

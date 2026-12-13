@@ -86,10 +86,10 @@ class Identity:
         return not self.flags(roster) and not uncertainty(self.operator, DEFAULT_THRESHOLDS)
 
     def tile_positions(self, roster: Sequence[str]) -> frozenset[str]:
-        """约束格子类型用的 position；空集表示不约束（干员拿不准时）。"""
+        """约束格子类型用的 position（含职业特性额外允许的）；空集表示不约束（干员拿不准时）。"""
         if not self.known(roster):
             return frozenset()
-        return frozenset(form.position for form in self.forms if form.position)
+        return frozenset(p for form in self.forms for p in form.tile_positions)
 
     def range_ids(self, roster: Sequence[str]) -> tuple[str, ...]:
         """核对朝向用的攻击范围 id：各形态在可能的精英阶段（精英化没有候选时每个阶段）的 rangeId，不重复。

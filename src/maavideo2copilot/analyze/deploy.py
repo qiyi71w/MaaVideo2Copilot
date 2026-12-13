@@ -1,12 +1,13 @@
 """部署识别：费用骤降、拖卡界面和检测器三个信号互相印证，并给出部署格子的候选。
 
-- 费用骤降：低帧率扫描里费用变少，而且下一次读数仍然低于骤降前；逐帧读取找到骤降的那一帧，作为部署时刻。
+- 费用骤降：低帧率扫描里费用变少，而且下一次读数仍然低于骤降前；逐帧读取找到骤降的那一帧，作为部署时刻。费用数字
+  减少时有一小段递减动画，扫描可能读到中间值，紧接着一路变小的几次读数算同一次骤降。
 - 拖卡界面：骤降之前出现过侧视机位（左侧有干员信息面板），或者找到了朝向选择 UI。
 - 检测器：骤降之后的常规机位画面里，候选格上检测到了干员。
 
 干员和几技能读拖卡时左侧的信息面板（见 identity.py）。
 格子的主要依据是朝向选择 UI 的中心在侧视机位下离哪个投影格心最近；部署后用常规机位的检测框复核。
-候选只取可部署、当时没有被占用、格子类型和干员的 position 对得上的格子。
+候选只取可部署、当时没有被占用、格子类型和干员能放置的位置对得上的格子（见 Operator.tile_positions）。
 朝向看朝向选择 UI 最后一段出现的各帧（见 direction.py）。
 """
 
@@ -49,6 +50,7 @@ _FREE_DISTANCE = 25.0  # 距离在这以内不降低把握
 _UNCONFIRMED = 0.2  # 检测器没有确认的格子，把握乘以这个系数
 _DETECTOR_ONLY = 0.85  # 没找到朝向选择 UI、只靠检测器时的最高把握
 _MIN_CONFIDENCE = 0.01
+_COUNTDOWN_GAP = 0.5  # 费用递减动画中相邻两次读数最长的间隔（秒）；扫描每 0.2 秒一帧，中间读不出一帧也连得上
 NO_DIRECTION_UI_NOTE = "没找到朝向选择 UI：这是部署前最后一张侧视机位画面，朝向需要对照视频确认"
 
 
@@ -85,16 +87,28 @@ class CostDrop:
 
 
 def find_cost_drops(samples: Sequence[Sample]) -> list[CostDrop]:
-    """在战斗画面的费用读数里找骤降。只出现一次的低读数，以及只出现一次的高读数（误读）都不算。"""
+    """在战斗画面的费用读数里找骤降。只出现一次的低读数，以及只出现一次的高读数（误读）都不算。
+    费用数字减少时有一小段递减动画（例如 20 → 11 → 2）：相邻读数间隔不超过 _COUNTDOWN_GAP 秒、一路变小的几次读数
+    算同一次骤降，否则一次部署会被当成两次。两次真正的部署之间要重新拖卡，费用会停在一个值上，连不成一路变小。"""
     readings = [s for s in samples if s.cost is not None]
     drops = []
-    for k in range(1, len(readings)):
-        prev, cur = readings[k - 1], readings[k]
-        if cur.cost >= prev.cost:
+    k = 1
+    while k < len(readings):
+        first, prev = k, readings[k - 1]
+        if readings[k].cost >= prev.cost:
+            k += 1
             continue
-        if k + 1 < len(readings) and readings[k + 1].cost >= prev.cost:
+        while (
+            k + 1 < len(readings)
+            and readings[k + 1].cost < readings[k].cost
+            and readings[k + 1].time - readings[k].time <= _COUNTDOWN_GAP
+        ):
+            k += 1
+        cur = readings[k]
+        k += 1
+        if k < len(readings) and readings[k].cost >= prev.cost:
             continue  # 骤降没有持续，是误读
-        if k >= 2 and readings[k - 2].cost <= cur.cost and readings[k - 2].cost < prev.cost:
+        if first >= 2 and readings[first - 2].cost <= cur.cost and readings[first - 2].cost < prev.cost:
             continue  # 骤降前那次读数偏高，是误读
         drops.append(CostDrop(prev, cur))
     return drops

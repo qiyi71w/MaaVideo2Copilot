@@ -230,6 +230,20 @@ def test_multi_form_operator_passes_when_one_form_fits(tmp_path, draft, index, s
     assert json.loads(out.read_text("utf-8"))["actions"][index - 1]["name"] == "阿米娅"
 
 
+def test_trait_lets_a_melee_operator_stand_on_a_ranged_tile(tmp_path, draft):
+    # 歌蕾蒂娅是近战干员，钩索师的特性允许放置于远程位；[2, 0] 是远程位。
+    action(draft, 3)["name"] = "歌蕾蒂娅"
+    draft["copilot"]["opers"].append({"name": "歌蕾蒂娅", "skill": 2, "skill_usage": 0})
+    proc, out = finalize(tmp_path, draft)
+    assert proc.returncode == 0, proc.stdout
+    assert json.loads(out.read_text("utf-8"))["actions"][2] == {
+        "type": "Deploy",
+        "name": "歌蕾蒂娅",
+        "location": [2, 0],
+        "direction": "Right",
+    }
+
+
 def test_manual_entry_sharing_a_generated_name_is_kept(tmp_path, draft):
     # 德克萨斯的两次部署都删除，但仍要她留在编队里：在末尾补一个手工条目。
     _add_item("p6", "/actions/2", "delete", kind="action")(draft)

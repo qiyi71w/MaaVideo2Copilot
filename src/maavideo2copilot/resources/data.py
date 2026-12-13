@@ -17,6 +17,8 @@ BUILDABLE_POSITIONS: dict[int, frozenset[str]] = {
     2: frozenset({"RANGED"}),
     3: frozenset({"MELEE", "RANGED"}),
 }
+# 职业特性里写明可以额外放置的位置，例如钩索师、推击手是近战干员，特性写着“可以放置于远程位”。
+_TRAIT_POSITIONS = {"可以放置于远程位": "RANGED", "可以放置于近战位": "MELEE"}
 
 
 @dataclass(frozen=True)
@@ -48,6 +50,12 @@ class Operator:
     position: str  # MELEE / RANGED
     profession: str
     range_ids: tuple[str, ...]  # 按精英阶段排列
+    trait_positions: frozenset[str] = frozenset()  # 职业特性额外允许放置的位置
+
+    @property
+    def tile_positions(self) -> frozenset[str]:
+        """能放置的格子对应的 position：自己的 position，加上职业特性额外允许的。和 BUILDABLE_POSITIONS 比对。"""
+        return frozenset({self.position} - {""}) | self.trait_positions
 
 
 @dataclass(frozen=True)
@@ -105,6 +113,10 @@ class Resources:
         """按关卡 id（stageId）或关卡代号查关卡。同一代号通常对应普通和突袭两关。"""
         return [s for s in self._stages if query in (s.stage_id, s.code)]
 
+    def stages(self) -> list[StageInfo]:
+        """关卡总表里的全部关卡。"""
+        return list(self._stages)
+
     def stage_map(self, stage: StageInfo) -> StageMap:
         data = _load_json(self._maa(up.TILE_DIR + stage.filename, validate.stage_map))
         return StageMap(info=stage, width=data["width"], height=data["height"], tiles=data["tiles"], view=data["view"])
@@ -119,7 +131,8 @@ class Resources:
         return list(dict.fromkeys(c["name"] for char_id, c in chars.items() if char_id.startswith("char_")))
 
     def operators(self, name: str) -> list[Operator]:
-        """按名字查干员；同名的不同形态（如阿米娅的几种职业）都会返回。"""
+        """按名字查干员；同名的不同形态（如阿米娅的几种职业）都会返回。职业特性额外允许的位置取自游戏数据的
+        职业描述，游戏数据里没有这名干员时不算。"""
         return [
             Operator(
                 char_id=char_id,
@@ -127,10 +140,17 @@ class Resources:
                 position=c.get("position", ""),
                 profession=c.get("profession", ""),
                 range_ids=tuple(c["rangeId"]),
+                trait_positions=self._trait_positions(char_id),
             )
             for char_id, c in self._battle_data["chars"].items()
             if c["name"] == name and char_id.startswith("char_")
         ]
+
+    def _trait_positions(self, char_id: str) -> frozenset[str]:
+        description = self._characters.get(char_id, {}).get("description")
+        if not isinstance(description, str):
+            return frozenset()
+        return frozenset(p for text, p in _TRAIT_POSITIONS.items() if text in description)
 
     def attack_range(self, range_id: str) -> tuple[tuple[int, int], ...]:
         """攻击范围表中的一项：相对干员所在格的格子偏移，按干员朝右时给出。"""

@@ -24,7 +24,10 @@ OTHER_OPERATORS = [
     ("char_9104_exusiai", "能天使", "RANGED", "SNIPER", 3),
     ("char_9105_amiya_guard", "阿米娅", "MELEE", "WARRIOR", 2),
     ("char_9106_amiya_caster", "阿米娅", "RANGED", "CASTER", 3),
+    ("char_9107_gladiia", "歌蕾蒂娅", "MELEE", "SPECIAL", 3),
 ]
+# 游戏数据里的职业描述：钩索师是近战干员，特性写着可以放置于远程位。
+DESCRIPTIONS = {"char_9107_gladiia": "技能可以使敌人产生<@ba.kw>位移</>\n可以放置于远程位"}
 
 # 工单规定的“最新”：MAA 是 dev-v2 分支，游戏数据是默认分支（GitHub 的 HEAD）。
 # 这里写死，不引用生产代码的常量，改错分支时测试才会失败。
@@ -159,6 +162,8 @@ def gamedata_files(tag: str) -> dict[str, bytes]:
     for char_id, name, _, _, count in OTHER_OPERATORS:
         ids = [f"sk_{char_id}_{n}" for n in range(1, count + 1)]
         chars[char_id] = {"name": name, "skills": [{"skillId": s} for s in ids], "phases": phases}
+        if char_id in DESCRIPTIONS:
+            chars[char_id]["description"] = DESCRIPTIONS[char_id]
         skills.update({s: {"levels": [{"name": s}]} for s in ids})
     skills["skcom_charge_cost[3]"] = {"levels": [{"name": "冲锋号令·γ型"}]}
     skills["skchr_texas_2"] = {"levels": [{"name": f"剑雨 {tag}"}]}

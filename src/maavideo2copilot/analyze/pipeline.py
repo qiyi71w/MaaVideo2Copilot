@@ -147,44 +147,50 @@ class StageGuess:
 
 
 def guess_stage(samples: Sequence[Scanned], start: Scanned, resources: Resources) -> StageGuess:
-    """按开场标题里读到的关卡代号查关卡总表。start 是对局的第一个战斗帧。"""
+    """按开场标题里读到的关卡代号和关卡名查关卡总表。start 是对局的第一个战斗帧。"""
     titled = opening_titles(samples, start)
     if not titled:
         raise UnsupportedVideo(NO_TITLE)
-    found: dict[str, list[StageInfo]] = {}
-    for code in Counter(s.title for s in titled):
-        stages = resources.find_stages(code)
-        if stages:
-            found[code] = stages
-    if not found:
+    matched = [(s, stages) for s in titled if (stages := _title_stages(s.reading, resources))]
+    if not matched:
         codes = "、".join(sorted({s.title for s in titled}))
         raise AnalysisError(
             f"开场标题里读到的关卡代号（{codes}）在关卡总表里都找不到；"
             "如果是新关卡，先运行 mv2c resources update 更新资源"
         )
-    votes = Counter(s.title for s in titled if s.title in found)
-    total = sum(votes.values())
     infos: dict[str, StageInfo] = {}
     weights: Counter[str] = Counter()
     raid: set[str] = set()
-    for code, count in votes.items():
+    for _, stages in matched:
         bases: dict[str, StageInfo] = {}
-        for info in found[code]:
+        for info in stages:
             base = info.stage_id.removesuffix(_RAID_SUFFIX)
             bases.setdefault(base, info)
             if info.stage_id.endswith(_RAID_SUFFIX):
                 raid.add(base)
         for base, info in bases.items():
             infos.setdefault(base, info)
-            weights[base] += count / total / len(bases)
+            weights[base] += 1 / len(matched) / len(bases)
     stage = tuple(Candidate(base, round(w, 3)) for base, w in weights.most_common())
     top = stage[0].value
     if top in raid:
         difficulty = (Candidate(Difficulty.NORMAL, 0.5), Candidate(Difficulty.RAID, 0.5))
     else:
         difficulty = (Candidate(Difficulty.NORMAL, 1.0),)
-    best = next(s for s in titled if s.title in found and top in _bases(found[s.title]))
+    best = next(s for s, stages in matched if top in _bases(stages))
     return StageGuess(infos, stage, difficulty, best)
+
+
+def _title_stages(reading: Reading, resources: Resources) -> list[StageInfo]:
+    """一帧开场标题对应的关卡。读到了关卡名时，只留下关卡名也对得上（包含在读到的文字里）的关卡：同一个代号可能
+    对应不同活动的几关（如 DS-2），读到的代号也可能多出背景里的杂字（如把 DS-3 读成 A-DS-3AX），这时找代号包含在
+    读数里、关卡名也对得上的关卡。关卡名对不上任何一关时，只按代号查。"""
+    exact = resources.find_stages(reading.title)
+    if not reading.stage_name:
+        return exact
+    pool = exact or [s for s in resources.stages() if s.code and s.code in reading.title]
+    named = [s for s in pool if s.name and s.name in reading.stage_name]
+    return named or exact
 
 
 def _bases(stages: list[StageInfo]) -> set[str]:

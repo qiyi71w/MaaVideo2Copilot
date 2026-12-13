@@ -35,7 +35,10 @@ OPERATORS = {
         ("char_e", "RANGED", ["战术咏唱·γ型", "精神爆发", "奇美拉"], (50, 80, 90)),
         ("char_f", "MELEE", ["影霄", "铳影"], (50, 80, 90)),
     ],
+    "歌蕾蒂娅": [("char_g", "MELEE", ["攻防一体", "潮涌", "怒潮凛冬"], (50, 80, 90))],
 }
+# 职业特性额外允许放置的位置：歌蕾蒂娅是钩索师，特性“可以放置于远程位”。
+TRAITS = {"char_g": frozenset({"RANGED"})}
 
 
 class Catalog:
@@ -43,7 +46,8 @@ class Catalog:
         return list(OPERATORS)
 
     def operators(self, name):
-        return [Operator(cid, name, pos, "", ()) for cid, pos, _, _ in OPERATORS.get(name, [])]
+        forms = OPERATORS.get(name, [])
+        return [Operator(cid, name, pos, "", (), TRAITS.get(cid, frozenset())) for cid, pos, _, _ in forms]
 
     def _entry(self, char_id):
         for forms in OPERATORS.values():
@@ -266,6 +270,8 @@ def test_tile_type_follows_operator_position():
     assert melee == {"MELEE"}
     assert geometry.deployable(melee) == {(0, 0), (2, 0)}
     assert geometry.deployable(identify("冻河", "寒潮").tile_positions(())) == {(1, 0), (2, 0)}
+    # 钩索师是近战干员，特性允许放在远程位。
+    assert geometry.deployable(identify("歌蕾蒂娅", "潮涌").tile_positions(())) == {(0, 0), (1, 0), (2, 0)}
     # 朝向选择 UI 的中心落在远程位上，近战干员只能在近战位和两用格里选。
     candidates = tile_candidates((140.0, 100.0), geometry.side, geometry.deployable(melee))
     assert set(values(candidates)) == {(0, 0), (2, 0)}
