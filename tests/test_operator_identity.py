@@ -53,8 +53,8 @@ class Catalog:
         return self._entry(char_id)[1]
 
 
-def panels(name, skill, level=60, frames=5):
-    return [PanelText(Text(name, 0.99), Text(skill, 0.99), level) for _ in range(frames)]
+def panels(name, skill, level=60, frames=5, elite=()):
+    return [PanelText(Text(name, 0.99), Text(skill, 0.99), level, elite) for _ in range(frames)]
 
 
 def identify(*args, **kwargs):
@@ -156,6 +156,25 @@ def test_elite_is_narrowed_by_level_and_left_out_of_the_draft():
     assert "elite" not in str(draft["copilot"]) and not [p for p in draft["pending"] if "elite" in p["pointer"]]
 
 
+def test_elite_icon_decides_the_stage_when_it_clearly_matches_one_template():
+    # 匹配分依次是精英 0、1、2 的模板。
+    assert identify("冻河", "寒潮", level=40, elite=(0.56, 0.68, 0.97)).elite == (Candidate(2, 0.97),)
+    assert identify("冻河", "寒潮", level=None, elite=(0.95, 0.6, 0.5)).elite == (Candidate(0, 0.95),)
+    # 两个模板差不多像，或者最像的阶段和等级矛盾：按等级给候选。
+    assert values(identify("冻河", "寒潮", level=60, elite=(0.5, 0.9, 0.85)).elite) == [1, 2]
+    assert values(identify("冻河", "寒潮", level=60, elite=(0.97, 0.6, 0.5)).elite) == [1, 2]
+
+
+def test_only_the_last_card_on_the_panel_identifies_the_deployment():
+    # 先点了冻河的卡，又换成塔露拉拖下去；最后一帧面板正在淡出，干员名读不出。
+    switched = panels("冻河", "寒潮", frames=6) + panels("塔露拉", "焚烬", frames=2)
+    switched.append(PanelText(None, Text("焚", 0.4), None, ()))
+    identity = Identifier(Catalog()).identify(switched)
+    assert identity.operator == (Candidate("塔露拉", 0.99),)
+    assert values(identity.skill) == [1]
+    assert identity.shown == 7  # 证据图取塔露拉那几帧里的一帧
+
+
 def test_roster_keeps_names_read_in_most_formation_frames():
     clear = [Text("德克萨斯", 1.0), Text("冻河", 1.0), Text("助战干员", 0.99), Text("ISLAND", 0.95)]
     frames = [clear, clear, [*clear, Text("塔露拉", 1.0)], [*clear[:2], Text("③河", 0.99)]]
@@ -170,15 +189,25 @@ def test_tile_type_follows_operator_position():
         side={(0, 0): (100.0, 100.0), (1, 0): (140.0, 100.0), (2, 0): (180.0, 100.0), (3, 0): (220.0, 100.0)},
     )
     assert geometry.deployable() == {(0, 0), (1, 0), (2, 0)}
-    melee = identify("德克萨斯", "剑雨").positions
+    melee = identify("德克萨斯", "剑雨").tile_positions(())
     assert melee == {"MELEE"}
     assert geometry.deployable(melee) == {(0, 0), (2, 0)}
-    assert geometry.deployable(identify("冻河", "寒潮").positions) == {(1, 0), (2, 0)}
+    assert geometry.deployable(identify("冻河", "寒潮").tile_positions(())) == {(1, 0), (2, 0)}
     # 朝向选择 UI 的中心落在远程位上，近战干员只能在近战位和两用格里选。
     candidates = tile_candidates((140.0, 100.0), geometry.side, geometry.deployable(melee))
-    assert (1, 0) not in values(candidates)
-    assert set(values(candidates)) <= {(0, 0), (2, 0)}
+    assert set(values(candidates)) == {(0, 0), (2, 0)}
 
 
-def test_operator_with_melee_and_ranged_forms_does_not_constrain_tile_type():
-    assert identify("阿米娅", "影霄").positions == {"MELEE", "RANGED"}
+def test_uncertain_operator_does_not_constrain_tile_type():
+    # 只读出“塔露”：塔露拉会列为待确认项，不能按近战位排除格子，否则真正部署的远程位会被排除。
+    assert identify("塔露", "焚烬").tile_positions(()) == frozenset()
+    # 不在编队名单内的干员同样会列为待确认项。
+    assert identify("冻河", "寒潮").tile_positions(("塔露拉",)) == frozenset()
+    assert identify("冻河", "寒潮").tile_positions(("冻河",)) == {"RANGED"}
+
+
+def test_skill_name_picks_the_form_of_an_operator_with_several_forms():
+    assert identify("阿米娅", "影霄").tile_positions(()) == {"MELEE"}
+    assert identify("阿米娅", "奇美拉").tile_positions(()) == {"RANGED"}
+    unread = [PanelText(Text("阿米娅", 0.99), None, 60, ()) for _ in range(3)]
+    assert Identifier(Catalog()).identify(unread).tile_positions(()) == {"MELEE", "RANGED"}

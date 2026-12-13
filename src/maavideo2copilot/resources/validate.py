@@ -8,12 +8,16 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+import cv2
+import numpy as np
+
 Validator = Callable[[Path], None]
 
 # 真实上游的各张表都有上千条；少于这个数说明拿到的不是完整的表。
 MIN_TABLE_ENTRIES = 10
 MIN_ONNX_BYTES = 1024
 MIN_OCR_KEYS = 100
+ICON_SIZE = (8, 128)  # 图标模板的边长范围（像素）
 
 
 def _check(condition: bool, reason: str) -> None:
@@ -128,6 +132,16 @@ def ocr_keys(path: Path) -> None:
 
 def text(path: Path) -> None:
     _check(bool(path.read_text("utf-8").strip()), "文件为空")
+
+
+def icon(path: Path) -> None:
+    data = path.read_bytes()
+    _check(data[:8] == b"\x89PNG\r\n\x1a\n" and data[12:16] == b"IHDR", "不是 PNG 图片")
+    # 解码前先按文件头里的宽高检查大小。
+    width, height = int.from_bytes(data[16:20], "big"), int.from_bytes(data[20:24], "big")
+    low, high = ICON_SIZE
+    _check(low <= width <= high and low <= height <= high, f"图标大小 {width}×{height} 不合理")
+    _check(cv2.imdecode(np.frombuffer(data, np.uint8), cv2.IMREAD_GRAYSCALE) is not None, "PNG 图片无法解码")
 
 
 def _protobuf_fields(buf: memoryview) -> set[tuple[int, int]]:

@@ -2,7 +2,7 @@ import json
 
 import pytest
 
-from fake_upstream import gamedata_files, maa_files, onnx_bytes
+from fake_upstream import gamedata_files, icon_png, maa_files, onnx_bytes
 from maavideo2copilot.cli import main
 from maavideo2copilot.resources import GAMEDATA, MAA, ResourceCache, ResourceError, open_resources
 from maavideo2copilot.resources import upstream as up
@@ -25,8 +25,11 @@ def read_everything(res) -> dict:
         "range": res.attack_range(texas.range_ids[0]),
         "skills": [s.name for s in res.skills(texas.char_id)],
         "amiya2_skills": [s.name for s in res.skills("char_1001_amiya2")],
+        "names": res.operator_names(),
+        "amiya2_levels": res.max_levels("char_1001_amiya2"),
         "detector": res.detector_model().read_bytes(),
         "ocr": (ocr.det.read_bytes(), ocr.rec.read_bytes(), ocr.keys.read_text("utf-8")),
+        "elite_icons": [p.read_bytes() for p in res.elite_icons()],
         "protocol": res.copilot_protocol(),
     }
 
@@ -52,6 +55,9 @@ def test_first_use_pins_latest_commits_and_records_them(fake, capsys):
     assert result["range"] == ((0, 0), (1, 0))
     assert result["skills"] == ["冲锋号令·γ型", "剑雨 v1"]
     assert result["amiya2_skills"] == ["影霄"]
+    assert result["names"].count("阿米娅") == 1 and "德克萨斯" in result["names"]
+    assert result["amiya2_levels"] == (50, 70, 80)
+    assert result["elite_icons"] == [icon_png(f"v1 {e}") for e in range(3)]
     assert "v1" in result["protocol"]
 
     # 上游前进后，已固定的版本不变。
@@ -64,7 +70,7 @@ def test_first_use_pins_latest_commits_and_records_them(fake, capsys):
     assert f"游戏数据（Kengxxiao/ArknightsGameData）：{gd_v1}" in out
     assert "更新时下载的文件：6/6 已缓存" in out
     assert "更新时下载的文件：3/3 已缓存" in out
-    assert "用到时下载的文件：已缓存 2 个" in out  # 一张关卡地图和协议文档
+    assert "用到时下载的文件：已缓存 5 个" in out  # 一张关卡地图、协议文档和三张精英化图标
 
 
 def test_missing_file_is_downloaded_again_at_pinned_version(fake, capsys):

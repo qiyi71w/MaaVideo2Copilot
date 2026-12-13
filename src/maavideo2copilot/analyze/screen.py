@@ -1,8 +1,10 @@
 """画面状态与 HUD 读数。坐标都按 1280×720 的内部画面给出。"""
 
 import re
+from collections.abc import Sequence
 from dataclasses import dataclass
 from enum import StrEnum
+from pathlib import Path
 
 import cv2
 import numpy as np
@@ -32,7 +34,8 @@ SETTLEMENT_REGION = (50, 170, 360, 260)  # 结算画面左侧的“行动结束�
 FORMATION_REGION = (1050, 450, 1170, 505)  # 编队界面右下角的“开始行动”
 # 拖卡时左侧的信息面板
 PANEL_NAME_REGION = (10, 180, 250, 212)  # 干员名
-PANEL_LEVEL_REGION = (58, 212, 125, 250)  # 干员名下方“LV”后面的等级；更左边的精英化是图标
+PANEL_LEVEL_REGION = (58, 212, 125, 250)  # 干员名下方“LV”后面的等级
+PANEL_ELITE_REGION = (5, 205, 60, 255)  # 等级左边的精英化图标
 PANEL_SKILL_REGION = (88, 410, 440, 440)  # “技能”页签下的技能名
 # 编队界面每张干员卡底部的干员名：上排 7 张（最后一张是助战），下排 6 张（右边是“开始行动”）。
 _CARD_LEFTS = (108, 262, 417, 572, 727, 881, 1031)
@@ -79,6 +82,7 @@ class PanelText:
     name: Text | None
     skill: Text | None
     level: int | None
+    elite: tuple[float, ...]  # 精英化图标与精英 0、1、2 各模板的匹配分（-1–1）
 
 
 def _crop(frame: np.ndarray, region: tuple[int, int, int, int]) -> np.ndarray:
@@ -131,9 +135,36 @@ def speed_from_icon(gray: np.ndarray) -> SpeedIcon | None:
     return SpeedIcon(len(edges), active=peak >= _ACTIVE_LEVEL)
 
 
+_ICON_SCALES = tuple(0.6 + 0.05 * k for k in range(13))  # 面板上的图标比模板小，按 0.6–1.2 倍缩放后比对
+
+
+class EliteIcons:
+    """拿 MAA 的精英化图标模板比对信息面板上的图标。"""
+
+    def __init__(self, templates: Sequence[Path]):
+        """templates 按精英 0、1、2 排列。"""
+        self._scaled = []
+        for path in templates:
+            gray = cv2.imdecode(np.fromfile(path, np.uint8), cv2.IMREAD_GRAYSCALE)
+            self._scaled.append(
+                [cv2.resize(gray, None, fx=s, fy=s, interpolation=cv2.INTER_AREA) for s in _ICON_SCALES]
+            )
+
+    def __call__(self, frame: np.ndarray) -> tuple[float, ...]:
+        """各模板在面板图标区域里的最高匹配分（归一化相关系数）。"""
+        region = cv2.cvtColor(_crop(frame, PANEL_ELITE_REGION), cv2.COLOR_BGR2GRAY)
+        return tuple(
+            round(
+                max(float(np.nan_to_num(cv2.matchTemplate(region, t, cv2.TM_CCOEFF_NORMED).max())) for t in scaled), 3
+            )
+            for scaled in self._scaled
+        )
+
+
 class ScreenReader:
-    def __init__(self, recognizer: TextRecognizer):
+    def __init__(self, recognizer: TextRecognizer, elite_icons: EliteIcons):
         self._ocr = recognizer
+        self._elite = elite_icons
 
     def _text(self, frame: np.ndarray, region: tuple[int, int, int, int]) -> str | None:
         text = self._ocr(_crop(frame, region))
@@ -160,12 +191,13 @@ class ScreenReader:
         return text if text.text.strip() else None
 
     def panel(self, frame: np.ndarray) -> PanelText:
-        """拖卡时左侧信息面板上的干员名、技能名和等级。"""
+        """拖卡时左侧信息面板上的干员名、技能名、等级和精英化图标。"""
         level = self._text(frame, PANEL_LEVEL_REGION)
         return PanelText(
             name=self._line(leading_text(_crop(frame, PANEL_NAME_REGION))),
             skill=self._line(leading_text(_crop(frame, PANEL_SKILL_REGION))),
             level=int(level) if level is not None and level.isdigit() and len(level) <= 2 else None,
+            elite=self._elite(frame),
         )
 
     def roster(self, frame: np.ndarray) -> tuple[Text, ...]:

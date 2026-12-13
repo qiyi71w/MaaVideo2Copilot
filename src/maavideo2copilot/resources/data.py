@@ -185,6 +185,10 @@ class Resources:
             keys=self._maa(up.OCR_KEYS, validate.ocr_keys),
         )
 
+    def elite_icons(self) -> tuple[Path, ...]:
+        """MAA 的精英化图标模板（PNG），按精英 0、1、2 排列。"""
+        return tuple(self._maa(rel, validate.icon) for rel in up.ELITE_ICONS)
+
     def copilot_protocol(self) -> str:
         """MAA 作业协议文档（Markdown）。"""
         return self._maa(up.COPILOT_PROTOCOL, validate.text).read_text("utf-8")

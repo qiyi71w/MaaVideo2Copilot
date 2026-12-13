@@ -20,8 +20,10 @@ import numpy as np
 from maavideo2copilot.analyze import evidence
 from maavideo2copilot.analyze.detector import Box, OperatorDetector, occupied_tiles
 from maavideo2copilot.analyze.direction_ui import DirectionUi, find_direction_ui
-from maavideo2copilot.analyze.identity import Identifier
+from maavideo2copilot.analyze.identity import Identifier, Identity
+from maavideo2copilot.analyze.ocr import Text
 from maavideo2copilot.analyze.screen import (
+    PANEL_ELITE_REGION,
     PANEL_LEVEL_REGION,
     PANEL_NAME_REGION,
     PANEL_SKILL_REGION,
@@ -121,8 +123,7 @@ class _Window:
     ui_frame: np.ndarray | None = None
     before: list[set[Tile]] = field(default_factory=list)
     after: list[tuple[int, set[Tile], list[Box], np.ndarray]] = field(default_factory=list)
-    panels: list[PanelText] = field(default_factory=list)
-    panel_shown: tuple[int, PanelText, np.ndarray] | None = None  # 证据图用的那一帧：干员名读得最有把握的
+    panels: list[tuple[int, PanelText]] = field(default_factory=list)  # (帧号, 信息面板读数)
 
 
 @dataclass(frozen=True)
@@ -202,7 +203,7 @@ class DeployFinder:
                         w.ui_frame = frame
                         panel = panel or len(w.ui) % _PANEL_EVERY == 1
                 if panel:
-                    self._read_panel(w, i, frame)
+                    w.panels.append((i, self.reader.panel(frame)))
             if sample is None or sample.screen != Screen.BATTLE:
                 continue
             if i < first:
@@ -212,28 +213,24 @@ class DeployFinder:
                 w.after.append((i, occupied_tiles(boxes, self.geo.normal), boxes, frame))
         return w
 
-    def _read_panel(self, w: _Window, index: int, frame: np.ndarray) -> None:
-        text = self.reader.panel(frame)
-        w.panels.append(text)
-        score = text.name.score if text.name else 0.0
-        shown = w.panel_shown
-        if shown is None or score >= (shown[1].name.score if shown[1].name else 0.0):
-            w.panel_shown = (index, text, frame)
-
-    def _panel_evidence(self, w: _Window, number: int) -> Evidence | None:
-        if w.panel_shown is None:
+    def _panel_evidence(self, w: _Window, identity: Identity, number: int) -> Evidence | None:
+        if identity.shown is None:
             return None
-        index, text, frame = w.panel_shown
-        img = frame
-        for region in (PANEL_NAME_REGION, PANEL_LEVEL_REGION, PANEL_SKILL_REGION):
+        index, text = w.panels[identity.shown]
+        img = self.video.frame(index)
+        for region in (PANEL_NAME_REGION, PANEL_ELITE_REGION, PANEL_LEVEL_REGION, PANEL_SKILL_REGION):
             img = evidence.mark_region(img, region)
         path = evidence.save(self.out_dir, f"deploy-{number:02d}-panel.jpg", img)
 
-        def shown(t):
+        def shown(t: Text | None) -> str:
             return f"「{t.text}」" if t else "没读出"
 
         level = text.level if text.level is not None else "没读出"
-        note = f"拖卡时的信息面板：干员名{shown(text.name)}，技能名{shown(text.skill)}，等级 {level}"
+        icon = max(range(len(text.elite)), key=lambda e: text.elite[e])
+        note = (
+            f"拖卡时的信息面板：干员名{shown(text.name)}，技能名{shown(text.skill)}，等级 {level}，"
+            f"精英化图标最像精英 {icon}（匹配分 {text.elite[icon]:.2f}）"
+        )
         return Evidence(path, note, self.video.time(index))
 
     def _examine(
@@ -252,12 +249,12 @@ class DeployFinder:
             print(f"  {when:.1f} 秒：骤降前没有拖卡界面，不算部署", file=sys.stderr)
             return None
 
-        identity = self.identifier.identify(w.panels)
+        identity = self.identifier.identify([text for _, text in w.panels])
 
         # 当时被占用的格子：之前部署过、拖卡前仍检测得到的格子（没有可用画面时按仍被占用处理）。
         seen_before = set().union(*w.before) if w.before else None
         occupied = {t for t in deployed if seen_before is None or t in seen_before}
-        allowed = self.geo.deployable(identity.positions) - occupied
+        allowed = self.geo.deployable(identity.tile_positions(self.roster)) - occupied
 
         # 只用骤降前最后一段连续出现的朝向选择 UI；更早的可能是取消掉的另一次拖卡。
         run = w.ui[-1:]
@@ -299,7 +296,7 @@ class DeployFinder:
         top = location[0].value if location else None
         others = [c.value for c in location[1:]]
 
-        panel = self._panel_evidence(w, number)
+        panel = self._panel_evidence(w, identity, number)
         items = [panel] if panel else []
         if w.ui_frame is not None:
             img = evidence.draw_grid(w.ui_frame, self.geo.side, self.geo.tiles, top, others, ui=w.ui[-1][1])

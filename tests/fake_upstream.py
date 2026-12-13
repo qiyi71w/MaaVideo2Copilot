@@ -6,6 +6,9 @@ import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import unquote
 
+import cv2
+import numpy as np
+
 from maavideo2copilot.resources import GAMEDATA, MAA
 from maavideo2copilot.resources import upstream as up
 
@@ -133,7 +136,14 @@ def maa_files(tag: str) -> dict[str, bytes]:
         up.OCR_REC_MODEL: onnx_bytes(f"ocr-rec {tag}"),
         up.OCR_KEYS: "\n".join(chr(0x4E00 + i) for i in range(120)).encode(),
         up.COPILOT_PROTOCOL: protocol_doc(tag).encode(),
+        **{rel: icon_png(f"{tag} {e}") for e, rel in enumerate(up.ELITE_ICONS)},
     }
+
+
+def icon_png(tag: str) -> bytes:
+    """一张 24×24 的灰度 PNG，像素值由 tag 决定，用来区分版本。"""
+    level = int(hashlib.sha1(tag.encode()).hexdigest(), 16) % 256
+    return cv2.imencode(".png", np.full((24, 24), level, np.uint8))[1].tobytes()
 
 
 def gamedata_files(tag: str) -> dict[str, bytes]:

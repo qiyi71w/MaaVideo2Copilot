@@ -1,11 +1,14 @@
-"""干员身份与几技能：把信息面板和编队界面上读到的文字对到干员数据上。
+"""干员身份与几技能：把信息面板和编队界面上读到的内容对到干员数据上。
 
 - 干员名：在干员数据的全部名字里取最接近的。
-- 技能名：只在这名干员自己的技能列表里取最接近的，换算成几技能。
-- 精英化：面板上的精英化是图标，读不成文字；读它旁边的等级，按这名干员各精英阶段的等级上限排除不可能的阶段。
+- 技能名：只在这名干员自己的技能列表里取最接近的，换算成几技能。同名干员有几种形态（如阿米娅）时，
+  技能名能区分形态就只用对得上的形态。
+- 精英化：面板上的精英化是图标。和 MAA 的精英化图标模板比对，认得出就取那个阶段；
+  认不出时读图标旁边的等级，按各精英阶段的等级上限排除不可能的阶段。
 - 把握程度 = OCR 置信度 × 文字相似度，再在读到的各帧之间取平均。
 
 一帧里读到的文字和任何名字都不像（相似度低于 _MIN_SIMILARITY），按这一帧没读到处理，不计入平均。
+拖卡前可能先点过别的卡，面板换过干员；只用最后一张卡的读数。
 """
 
 from collections import Counter, defaultdict
@@ -15,13 +18,16 @@ from typing import Protocol
 
 from maavideo2copilot.analyze.ocr import Text
 from maavideo2copilot.analyze.screen import PanelText
+from maavideo2copilot.draft import DEFAULT_THRESHOLDS
+from maavideo2copilot.draft.compiler import uncertainty
 from maavideo2copilot.observation import Candidate, Flag
 from maavideo2copilot.resources import Operator, ResourceError, Skill
 
 _MIN_SIMILARITY = 0.5  # 文字与名字的相似度低于它就不算这个名字
 _MAX_CANDIDATES = 5
 _MIN_CONFIDENCE = 0.01
-_POSITION_MARGIN = 0.2  # 把握与最高候选相差不超过它的干员，都参与格子类型约束
+_ELITE_MIN_SCORE = 0.8  # 图标与最像的模板的匹配分至少要有这么高
+_ELITE_MARGIN = 0.15  # 并且比第二像的模板高出这么多，才算认出了精英化
 _ROSTER_CONFIDENCE = 0.8  # 编队界面上一张卡的读数至少要有这个把握才算这名干员
 _ROSTER_SHARE = 0.5  # 在编队界面这么多比例的帧里都读到，才算进编队名单
 
@@ -61,13 +67,21 @@ class Identity:
     operator: tuple[Candidate[str], ...]
     skill: tuple[Candidate[int], ...]  # 几技能，从 1 开始
     elite: tuple[Candidate[int], ...]
-    positions: frozenset[str]  # 用来约束格子类型的 position；空集表示不约束
+    positions: frozenset[str]  # 把握最高的干员（技能名能区分形态时只算对得上的形态）的 position
+    shown: int | None  # 用作证据的那一帧在 panels 里的下标：最后一张卡上干员名读得最有把握的一帧
 
     def flags(self, roster: Sequence[str]) -> frozenset[Flag]:
         """拍到了编队界面、而识别出的干员不在编队名单里时，标记“不在编队名单内”。"""
         if roster and self.operator and self.operator[0].value not in roster:
             return frozenset({Flag.NOT_IN_ROSTER})
         return frozenset()
+
+    def tile_positions(self, roster: Sequence[str]) -> frozenset[str]:
+        """约束格子类型用的 position；空集表示不约束。干员名会列为待确认项（把握不足，或不在编队名单内）时不约束：
+        按一个拿不准的干员排除格子，可能把真正部署的格子排除掉，连这次部署都认不出来。"""
+        if self.flags(roster) or uncertainty(self.operator, DEFAULT_THRESHOLDS):
+            return frozenset()
+        return self.positions
 
 
 def _average(reads: Iterable[Text | None], match: Callable[[str], dict]) -> dict:
@@ -116,41 +130,81 @@ class Identifier:
         except ResourceError:
             return ()
 
+    def _best_name(self, text: Text | None) -> str | None:
+        similar = self.match_name(text.text) if text else {}
+        return max(similar.items(), key=lambda item: item[1])[0] if similar else None
+
+    def last_card(self, panels: Sequence[PanelText]) -> int:
+        """最后一张卡的读数从 panels 的哪一帧开始：从后往前，干员名对到的名字变了就停，之前是换掉的另一张卡。
+        读不出干员名的帧跟着前后的帧走。"""
+        last = None
+        start = 0
+        for k in reversed(range(len(panels))):
+            name = self._best_name(panels[k].name)
+            if name is None:
+                continue
+            if last is not None and name != last:
+                break
+            last, start = name, k
+        return start
+
     def identify(self, panels: Sequence[PanelText]) -> Identity:
-        """panels 是同一次拖卡时各帧的信息面板读数。"""
+        """panels 是拖卡时各帧的信息面板读数，按时间排列。"""
+        start = self.last_card(panels)
+        panels = panels[start:]
         operator = _ranked(_average((p.name for p in panels), self.match_name))
         if not operator:
-            return Identity((), (), (), frozenset())
-        forms = self._catalog.operators(operator[0].value)
+            return Identity((), (), (), frozenset(), None)
+        forms = self._forms(operator[0].value, [p.skill for p in panels])
 
         def match_skill(text: str) -> dict[int, float]:
-            """技能名只和这名干员自己的技能比；同名干员有几种形态时，同一个几技能取最像的那个。"""
+            """技能名只和这名干员自己的技能比；几种形态都对得上时，同一个几技能取最像的那个。"""
             result: dict[int, float] = {}
             for form in forms:
-                for number, skill in enumerate(self._skills(form), 1):
-                    s = similarity(text, skill.name)
-                    if s >= _MIN_SIMILARITY:
-                        result[number] = max(result.get(number, 0.0), s)
+                for number, s in self._skill_similarity(form, text).items():
+                    result[number] = max(result.get(number, 0.0), s)
             return result
 
         skill = _ranked(_average((p.skill for p in panels), match_skill))
-        elite = self._elite([p.level for p in panels if p.level is not None], forms)
-        top = operator[0].confidence
-        positions = frozenset(
-            form.position
-            for c in operator
-            if c.confidence >= top - _POSITION_MARGIN
-            for form in self._catalog.operators(c.value)
-            if form.position
-        )
-        return Identity(operator, skill, elite, positions)
+        elite = self._elite(panels, forms)
+        positions = frozenset(form.position for form in forms if form.position)
+        name_score = [p.name.score if p.name else 0.0 for p in panels]
+        shown = start + max(reversed(range(len(panels))), key=lambda k: name_score[k])
+        return Identity(operator, skill, elite, positions, shown)
 
-    def _elite(self, levels: list[int], forms: list[Operator]) -> tuple[Candidate[int], ...]:
-        """等级不超过某个精英阶段的等级上限，这个阶段就有可能；可能的阶段平分把握。"""
-        if not levels:
+    def _skill_similarity(self, form: Operator, text: str) -> dict[int, float]:
+        """读到的技能名与这个形态各技能的相似度（几技能 -> 相似度），只保留不低于 _MIN_SIMILARITY 的。"""
+        result = {}
+        for number, skill in enumerate(self._skills(form), 1):
+            s = similarity(text, skill.name)
+            if s >= _MIN_SIMILARITY:
+                result[number] = s
+        return result
+
+    def _forms(self, name: str, skills: Sequence[Text | None]) -> list[Operator]:
+        """这个名字的各形态里，技能名对得最好的那些；没读到技能名或哪个形态都对不上时，全部形态。"""
+        forms = self._catalog.operators(name)
+        texts = [t.text for t in skills if t is not None]
+        scores = [sum(max(self._skill_similarity(f, t).values(), default=0.0) for t in texts) for f in forms]
+        best = max(scores, default=0.0)
+        return [f for f, s in zip(forms, scores, strict=True) if s == best] if best > 0 else forms
+
+    def _elite(self, panels: Sequence[PanelText], forms: list[Operator]) -> tuple[Candidate[int], ...]:
+        """先看图标：和某个模板明显最像、而且这个阶段在等级上可能，就取这个阶段，把握是匹配分。
+        认不出图标时按等级：等级不超过某个精英阶段的等级上限，这个阶段就有可能；可能的阶段平分把握。"""
+        limits = [self._max_levels(form) for form in forms]
+        levels = [p.level for p in panels if p.level is not None]
+        level = Counter(levels).most_common(1)[0][0] if levels else None
+        possible = sorted({e for lim in limits for e, top in enumerate(lim) if level is None or level <= top})
+        icons = [p.elite for p in panels if p.elite]
+        if icons:
+            scores = [sum(s) / len(icons) for s in zip(*icons, strict=True)]
+            ranked = sorted(range(len(scores)), key=lambda e: -scores[e])
+            best, second = scores[ranked[0]], (scores[ranked[1]] if len(ranked) > 1 else 0.0)
+            if best >= _ELITE_MIN_SCORE and best - second >= _ELITE_MARGIN and ranked[0] in possible:
+                return (Candidate(ranked[0], round(min(best, 1.0), 3)),)
+        if level is None:
             return ()
-        level = Counter(levels).most_common(1)[0][0]
-        possible = sorted({e for form in forms for e, limit in enumerate(self._max_levels(form)) if level <= limit})
         return tuple(Candidate(e, round(1 / len(possible), 3)) for e in possible)
 
     def roster(self, frames: Sequence[Sequence[Text]]) -> tuple[str, ...]:

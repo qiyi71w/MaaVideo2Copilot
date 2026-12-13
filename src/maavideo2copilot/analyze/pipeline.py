@@ -17,6 +17,7 @@ from maavideo2copilot.analyze.screen import (
     BATTLE_SCREENS,
     SPEED_BUTTON_REGION,
     TITLE_REGION,
+    EliteIcons,
     Reading,
     Screen,
     ScreenReader,
@@ -225,7 +226,7 @@ def last_formation(samples: Sequence[Scanned], start: Scanned) -> list[Scanned]:
 def analyze(video: Video, out_dir: Path, source: Source, resources: Resources) -> dict:
     """分析一个通关视频，把草稿和证据图写进 out_dir，返回草稿。视频不受支持时抛出 UnsupportedVideo。"""
     ocr = resources.ocr_models()
-    reader = ScreenReader(TextRecognizer(ocr.rec, ocr.keys))
+    reader = ScreenReader(TextRecognizer(ocr.rec, ocr.keys), EliteIcons(resources.elite_icons()))
     samples = scan(video, reader)
     start, end = battle_span(samples)
     battle = [s for s in samples if start.index <= s.index < end.index]
