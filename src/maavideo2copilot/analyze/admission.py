@@ -27,7 +27,7 @@ _FLOOR = 1.0  # 正常画面差异水平的下限，免得近乎静止的画面�
 _JUMP_RATIO = 4.0  # 整体差异分数至少是正常水平的这么多倍，才算突变
 _JUMP_MIN = 5.0  # 整体差异分数至少这么大（逐像素灰度差的平均值），才算突变
 _HUD_JUMP = 2  # 突变前后费用或击杀数一次至少涨这么多，才算 HUD 读数断开
-_MISREAD = 1.0  # 击杀数读数之后这么多秒内，击杀数又连续两次读到同一个更小的值，这次读数算误读（秒）
+_MISREAD = 1.0  # 击杀数读数变大以后这么多秒内，又连续两次读到同一个更小的值，变大的这段读数算误读（秒）
 _PAUSE_LEVEL = 0.75  # 常规机位画面的亮度低于本对局中位数的这个比例，算暂停变暗
 _EXPLAINING = (Screen.BATTLE_SIDE, Screen.PAUSE)  # 能解释画面突变的画面状态：机位切换、拖卡界面、暂停
 TITLE_AFTER_START = 3.0  # 对局开始后还在读关卡标题的时长（秒），标题会叠在战斗画面上淡出
@@ -238,26 +238,26 @@ def _hud_break(before: AdmissionFrame, after: AdmissionFrame) -> str | None:
 
 
 def _without_kills_misreads(frames: Sequence[AdmissionFrame], battle: Battle) -> list[AdmissionFrame]:
-    """去掉对局里的击杀数误读：一个读数之后 _MISREAD 秒内，击杀数连续两次读到同一个更小的值，这个读数就不采信。
+    """去掉对局里的击杀数误读。连续读到同一个值的一段读数，从这段第一次读到起 _MISREAD 秒内，击杀数又连续两次读到
+    同一个更小的值，这一段整段不采信。
 
     击杀数在对局里只增不减。顶部击杀数的裁图左边带着一小块战场，伤害数字飘到击杀数左边时会多读出几位（“6/83”读成
-    “56/83”“686/83”），随后又读回原值。误读回落得快：评估视频里，误读之后最晚 1 秒就连续两次读回原值。一次涨几十、之后停在高位
-    的读数（大范围技能同时消灭很多敌人）照常采信。真正的回退之后一直停在低位，回退前 _MISREAD 秒以外读准的击杀数
-    仍在，回退照样能查出来。"""
+    “56/83”“686/83”），随后又读回原值。误读回落得快：评估视频里，误读出现后最晚 1 秒就连续两次读回原值。一次涨几十、
+    之后停在高位的读数（大范围技能同时消灭很多敌人）照常采信。高位保持超过 _MISREAD 秒以后的回退，高位整段保留，
+    回退照样能查出来。"""
     inside = [k for k in range(battle.first, battle.end + 1) if frames[k].kills is not None]
-    settled = [
-        (frames[a].time, frames[a].kills) for a, b in itertools.pairwise(inside) if frames[a].kills == frames[b].kills
-    ]
+    runs = [list(run) for _, run in itertools.groupby(inside, key=lambda k: frames[k].kills)]
+    settled = [(frames[run[0]].time, frames[run[0]].kills) for run in runs if len(run) > 1]
     misread = set()
-    start = 0  # settled 里第一个晚于当前读数的位置
-    for k in inside:
-        f = frames[k]
-        while start < len(settled) and settled[start][0] <= f.time:
+    start = 0  # settled 里第一个晚于当前这段开头的位置
+    for run in runs:
+        first = frames[run[0]]
+        while start < len(settled) and settled[start][0] <= first.time:
             start += 1
         j = start
-        while j < len(settled) and seconds(settled[j][0] - f.time) <= _MISREAD:
-            if settled[j][1] < f.kills:
-                misread.add(k)
+        while j < len(settled) and seconds(settled[j][0] - first.time) <= _MISREAD:
+            if settled[j][1] < first.kills:
+                misread.update(run)
                 break
             j += 1
     return [replace(f, kills=None) if k in misread else f for k, f in enumerate(frames)]

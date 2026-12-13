@@ -197,6 +197,13 @@ def test_kills_going_back_right_after_a_brief_rise_is_still_a_jump_cut():
         admit(seq, no_operators)
 
 
+def test_kills_held_a_little_over_a_second_then_going_back_is_a_jump_cut():
+    # 击杀数从 6 涨到 9，保持 1.2 秒（比误读回落的最长 1 秒久）后回退到 7：9 是读准的，回退成立。
+    seq = frames((T, 10), (B, 10), (B, 20, {"kills": 6}), (B, 6, {"kills": 9}), (B, 20, {"kills": 7}), (S, 5))
+    with pytest.raises(UnsupportedVideo, match="击杀数从 9 回退到 7"):
+        admit(seq, no_operators)
+
+
 # ---- 对局切分 ----
 
 
