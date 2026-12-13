@@ -49,6 +49,7 @@ _FREE_DISTANCE = 25.0  # 距离在这以内不降低把握
 _UNCONFIRMED = 0.2  # 检测器没有确认的格子，把握乘以这个系数
 _DETECTOR_ONLY = 0.85  # 没找到朝向选择 UI、只靠检测器时的最高把握
 _MIN_CONFIDENCE = 0.01
+NO_DIRECTION_UI_NOTE = "没找到朝向选择 UI：这是部署前最后一张侧视机位画面，朝向需要对照视频确认"
 
 
 @dataclass(frozen=True)
@@ -141,6 +142,7 @@ class _Window:
     before: list[set[Tile]] = field(default_factory=list)
     after: list[tuple[int, set[Tile], list[Box], np.ndarray]] = field(default_factory=list)
     panels: list[tuple[int, PanelText]] = field(default_factory=list)  # (帧号, 信息面板读数)
+    side_frame: tuple[int, np.ndarray] | None = None  # 骤降前最后一张侧视机位画面
 
 
 @dataclass(frozen=True)
@@ -221,6 +223,7 @@ class DeployFinder:
                         panel = True
                 if panel:
                     w.panels.append((i, self.reader.panel(frame)))
+                    w.side_frame = (i, frame)
             if sample is None or sample.screen != Screen.BATTLE:
                 continue
             if i < first:
@@ -351,9 +354,13 @@ class DeployFinder:
         number: int,
     ) -> tuple[tuple[Candidate[Direction], ...], Evidence | None]:
         """朝向的候选和证据图。参考帧是朝向选择 UI 最后一段出现的第一帧，之后这一段里的各帧用来找选定的方向。
-        箭头围绕格心统计；还没有格子时围绕菱形中心。"""
+        箭头围绕格心统计；还没有格子时围绕菱形中心。没找到朝向选择 UI 时没有候选，证据图是骤降前最后一张侧视机位画面。"""
         if not run:
-            return (), None
+            if w.side_frame is None:
+                return (), None
+            index, frame = w.side_frame
+            path = evidence.save(self.out_dir, f"deploy-{number:02d}-direction.jpg", frame)
+            return (), Evidence(path, NO_DIRECTION_UI_NOTE, self.video.time(index))
         indices = [i for i, _ in run[1:]]
         center = self.geo.side.get(tile, ui_center)
         ranges = self.identifier.attack_ranges(identity, self.roster) if tile is not None else ()

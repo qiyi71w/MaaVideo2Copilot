@@ -4,10 +4,12 @@ import cv2
 import numpy as np
 import pytest
 
+from maavideo2copilot.analyze.deploy import DeployFinder, Sample, StageGeometry
+from maavideo2copilot.analyze.detector import Box
 from maavideo2copilot.analyze.direction import arrow_scores, judge_direction, range_scores, rotate
 from maavideo2copilot.analyze.identity import Identifier
 from maavideo2copilot.analyze.ocr import Text
-from maavideo2copilot.analyze.screen import PanelText
+from maavideo2copilot.analyze.screen import PanelText, Screen
 from maavideo2copilot.draft import compile_draft
 from maavideo2copilot.observation import (
     Candidate,
@@ -36,20 +38,29 @@ UNIT = {RIGHT: (1, 0), UP: (0, -1), LEFT: (-1, 0), DOWN: (0, 1)}  # 画面坐标
 WHITE, ORANGE = (255, 255, 255), (0, 120, 255)
 
 
-def reference() -> np.ndarray:
-    """菱形刚出现、还没选方向的画面：只有白色菱形的四条边。"""
-    img = np.full((720, 1280, 3), 40, np.uint8)
-    cx, cy = CENTER
+def canvas() -> np.ndarray:
+    return np.full((720, 1280, 3), 40, np.uint8)
+
+
+def with_diamond(img: np.ndarray, tile=TILE) -> np.ndarray:
+    """朝向选择 UI 的白色菱形，画在攻击范围高亮的上面。"""
+    img = img.copy()
+    cx, cy = SIDE[tile]
     diamond = np.array([(cx + 170, cy), (cx, cy - 140), (cx - 170, cy), (cx, cy + 140)], np.int32)
     cv2.polylines(img, [diamond], True, WHITE, 2)
     return img
 
 
-def with_arrow(img: np.ndarray, direction: Direction, scale: float = 1.0) -> np.ndarray:
+def reference(tile=TILE) -> np.ndarray:
+    """菱形刚出现、还没选方向的画面：只有白色菱形的四条边。"""
+    return with_diamond(canvas(), tile)
+
+
+def with_arrow(img: np.ndarray, direction: Direction, scale: float = 1.0, tile=TILE) -> np.ndarray:
     """在菱形 direction 那个角上画发亮的箭头；scale 缩小箭头（例如被鼠标指针盖住一部分）。"""
     img = img.copy()
     ux, uy = UNIT[direction]
-    cx, cy = CENTER
+    cx, cy = SIDE[tile]
     tip = (cx + ux * 190, cy + uy * 190)
     arm = 45 * scale
     pts = [
@@ -61,25 +72,25 @@ def with_arrow(img: np.ndarray, direction: Direction, scale: float = 1.0) -> np.
     return img
 
 
-def with_range(img: np.ndarray, offsets, direction: Direction) -> np.ndarray:
+def with_range(img: np.ndarray, offsets, direction: Direction, tile=TILE) -> np.ndarray:
     """在攻击范围朝 direction 时覆盖的格子上画橙色高亮（不含干员自己的格子）。"""
     img = img.copy()
     for offset in offsets:
         if tuple(offset) == (0, 0):
             continue
         dx, dy = rotate(offset, direction)
-        x, y = SIDE[(TILE[0] + dx, TILE[1] + dy)]
+        x, y = SIDE[(tile[0] + dx, tile[1] + dy)]
         cv2.rectangle(img, (round(x) - 14, round(y) - 14), (round(x) + 14, round(y) + 14), ORANGE, -1)
     return img
 
 
 def chosen_frame(arrow: Direction, highlight: Direction | None = None, offsets=WIDE) -> np.ndarray:
-    img = with_arrow(reference(), arrow)
-    return img if highlight is None else with_range(img, offsets, highlight)
+    img = canvas() if highlight is None else with_range(canvas(), offsets, highlight)
+    return with_arrow(with_diamond(img), arrow)
 
 
-def judge(frames, ranges=(WIDE,)):
-    return judge_direction(reference(), frames, CENTER, TILE, SIDE, ranges)
+def judge(frames, ranges=(WIDE,), tile=TILE):
+    return judge_direction(reference(tile), frames, SIDE[tile], tile, SIDE, ranges)
 
 
 def values(candidates):
@@ -218,3 +229,121 @@ def test_uncertain_operator_skips_range_cross_check():
     identifier = Identifier(Catalog())
     unsure = identifier.identify([PanelText(Text("冻", 0.6), Text("寒潮", 0.99), None, ())] * 3)
     assert identifier.attack_ranges(unsure, ()) == ()
+
+
+def test_range_cut_by_map_edge_still_tells_directions_apart():
+    # 干员在左边第二列，范围是周围八格加正前方第二格。朝 Left 时第二格出了地图，剩下的格子是朝 Right 时的子集；
+    # 画面上范围朝 Right，多出来的那一格要让范围高亮判成 Right。
+    tile = (1, 4)
+    shape = (*((f, s) for f in (-1, 0, 1) for s in (-1, 0, 1)), (2, 0))
+    highlight = with_diamond(with_range(canvas(), shape, RIGHT, tile), tile)
+    scores = range_scores(highlight, reference(tile), tile, SIDE, [shape])
+    assert max(scores, key=scores.get) == RIGHT
+    # 箭头误判成 Left 时两路不一致，朝向列为待确认项，候选里有 Right
+    result = judge([with_arrow(highlight, LEFT, tile=tile)] * 3, ranges=(shape,), tile=tile)
+    assert result.range_direction == RIGHT
+    _, pending = compile_direction(result.candidates)
+    assert pending is not None
+    assert {LEFT.value, RIGHT.value} <= {c["value"] for c in pending["candidates"]}
+
+
+@pytest.mark.parametrize("odd_first", [True, False])
+def test_arrow_follows_the_majority_of_chosen_frames(odd_first):
+    # 两帧 Up 略胜（另一个角上也有亮白干扰），一帧只有 Right：逐帧投票 Up 二比一
+    mixed = with_arrow(with_arrow(reference(), UP), RIGHT, scale=0.9)
+    scores = arrow_scores(mixed, reference(), CENTER)
+    assert scores[UP] > scores[RIGHT] > 0.8 * scores[UP]
+    odd = with_arrow(reference(), RIGHT)
+    frames = [odd, mixed, mixed] if odd_first else [mixed, mixed, odd]
+    direction, pending = compile_direction(judge(frames, ranges=()).candidates)
+    assert direction == UP.value
+    assert pending is not None and RIGHT.value in {c["value"] for c in pending["candidates"]}
+
+
+# 部署识别的合成视频：10 帧/秒。帧 0–39 常规机位，40–59 拖卡（侧视机位，默认朝 Right 的范围预览，还没有菱形），
+# 60–61 菱形刚出现，62–66 方向选定（箭头和范围高亮都朝 Up），67 起干员落地、费用从 20 降到 5。
+# 画面左上角的像素记录 HUD 读数：(0,0) 费用，(0,1) 侧视机位的信息面板，(0,2) 常规机位上干员在 TILE。
+FPS = 10.0
+DRAG, DIAMOND, CHOSEN, LANDED, FRAMES = 40, 60, 62, 67, 120
+
+
+def deploy_frame(i: int, diamond: bool = True) -> np.ndarray:
+    side = DRAG <= i < LANDED
+    if not side:
+        img = canvas()
+    elif i >= CHOSEN and diamond:
+        img = with_arrow(with_diamond(with_range(canvas(), RANGES["r2"], UP)), UP)
+    else:
+        img = with_range(canvas(), WIDE, RIGHT)
+        if i >= DIAMOND and diamond:
+            img = with_diamond(img)
+    img[0, 0] = (20 if i < LANDED else 5, 0, 0)
+    img[0, 1] = (200 if side else 0, 0, 0)
+    img[0, 2] = (1 if i >= LANDED else 0, 0, 0)
+    return img
+
+
+class FakeVideo:
+    fps = FPS
+    frame_count = FRAMES
+
+    def __init__(self, diamond: bool):
+        self.diamond = diamond
+
+    def time(self, index):
+        return round(index / FPS, 3)
+
+    def frames(self, start, stop):
+        for i in range(max(0, start), min(stop, FRAMES)):
+            yield i, deploy_frame(i, self.diamond)
+
+    def frame(self, index):
+        return deploy_frame(index, self.diamond)
+
+
+class FakeReader:
+    def cost(self, frame):
+        return int(frame[0, 0, 0])
+
+    def side_panel(self, frame):
+        return frame[0, 1, 0] == 200
+
+    def panel(self, frame):
+        return PanelText(Text("冻河", 0.99), Text("寒潮", 0.99), 85, ())
+
+
+def detector(frame):
+    if frame[0, 2, 0] != 1:
+        return []
+    x, y = SIDE[TILE]
+    return [Box(round(x) - 30, round(y) + 20, 60, 60, 0.9)]
+
+
+def find_deployment(tmp_path, diamond: bool = True) -> DeployEvent:
+    geometry = StageGeometry([[{"buildableType": 2}] * 11 for _ in range(9)], SIDE, SIDE)
+    finder = DeployFinder(FakeVideo(diamond), FakeReader(), detector, geometry, tmp_path, Identifier(Catalog()), ())
+    samples = [
+        Sample(i, i / FPS, Screen.BATTLE_SIDE if DRAG <= i < LANDED else Screen.BATTLE, 20 if i < LANDED else 5)
+        for i in range(0, FRAMES, 2)
+    ]
+    (event,) = finder.find(samples)
+    return event
+
+
+def test_deploy_window_locates_reference_and_ignores_drag_preview(tmp_path):
+    event = find_deployment(tmp_path)
+    assert event.location[0].value == TILE
+    assert event.direction == (Candidate(UP, 1.0),)
+    shot = next(e for e in event.evidence if e.image == "deploy-01-direction.jpg")
+    assert (tmp_path / shot.image).is_file()
+    assert CHOSEN / FPS <= shot.video_time < LANDED / FPS
+
+
+def test_deploy_without_direction_ui_still_has_a_side_view_screenshot(tmp_path):
+    event = find_deployment(tmp_path, diamond=False)
+    assert event.location[0].value == TILE
+    assert event.direction == ()
+    shot = next((e for e in event.evidence if e.image == "deploy-01-direction.jpg"), None)
+    assert shot is not None and (tmp_path / shot.image).is_file()
+    assert "没找到朝向选择 UI" in shot.note
+    assert DRAG / FPS <= shot.video_time < LANDED / FPS

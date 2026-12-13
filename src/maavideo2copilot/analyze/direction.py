@@ -4,15 +4,15 @@
 
 - 主判据是菱形箭头：方向选定后，菱形在那个方向的角上出现发亮的箭头。以格心为圆心，在环形区域里分出
   上、右、下、左四个扇区，统计各扇区新增的亮白像素。某个扇区新增得足够多，这一帧才算已经选定方向；
-  只用这些帧，各帧的扇区占比取平均（多数表决），占比最高的就是箭头的方向。
+  只用这些帧做多数表决，每帧投给新增最多的扇区（见 _vote）。
 - 交叉验证用攻击范围高亮：干员已知时，把攻击范围按四个方向旋转，投影到侧视机位，统计范围格上新增的
   橙色斜纹。精英化不确定时，可能的各阶段都试，每个方向取得分最高的范围。
 
 拖卡阶段、菱形出现之前，画面上已经有一个默认朝向的范围预览；那时还没有箭头，这些帧不会被当作选定帧。
 
 结论写成朝向的候选，由草稿编译器按把握程度决定是否列为待确认项：
-- 箭头和范围高亮一致，或者没有范围高亮可比：各方向的把握程度就是它的箭头占比，箭头分不开时自然列为待确认项；
-- 两者不一致：每个候选的把握程度最多 conflict_cap，范围高亮的方向至少 conflict_range；
+- 箭头和范围高亮一致，或者没有范围高亮可比：把握程度就是箭头多数表决的结果，箭头分不开时自然列为待确认项；
+- 两者不一致：每个候选的把握程度最多 conflict_cap，范围高亮的方向至少 conflict_range（不超过箭头的方向）；
 - 箭头一直没有检出选定：没有候选。
 """
 
@@ -115,22 +115,29 @@ def range_scores(
     ranges: Sequence[Sequence[Offset]],
     thresholds: DirectionThresholds = DEFAULT_DIRECTION_THRESHOLDS,
 ) -> dict[Direction, float]:
-    """每个方向：攻击范围覆盖的格子（在地图内的）格心附近新增橙色比例的平均值；给了几个范围时取最高的。"""
+    """每个方向的得分：攻击范围朝这个方向时覆盖的格子（在地图内的）格心附近新增橙色比例的平均，减去只有朝别的方向
+    才覆盖的格子上的平均。后一项让范围格被地图边界截成另一个朝向的子集时，多出来的高亮仍能把两个朝向分开。
+    给了几个范围时，每个方向取得分最高的范围。"""
     delta = np.clip(orange_mask(frame) - orange_mask(reference), 0, 1)
     r = thresholds.patch
-    result = {}
-    for d in DIRECTIONS:
-        best = 0.0
-        for offsets in ranges:
-            values = []
-            for t in range_tiles(tile, offsets, d):
-                if t not in side:
-                    continue
-                x, y = (round(v) for v in side[t])
-                values.append(float(delta[max(0, y - r) : y + r, max(0, x - r) : x + r].mean()))
-            if values:
-                best = max(best, float(np.mean(values)))
-        result[d] = best
+    lit: dict[Tile, float] = {}
+
+    def lit_at(t: Tile) -> float:
+        if t not in lit:
+            x, y = (round(v) for v in side[t])
+            lit[t] = float(delta[max(0, y - r) : y + r, max(0, x - r) : x + r].mean())
+        return lit[t]
+
+    result = dict.fromkeys(DIRECTIONS, 0.0)
+    for offsets in ranges:
+        covered = {d: {t for t in range_tiles(tile, offsets, d) if t in side} for d in DIRECTIONS}
+        union = set().union(*covered.values())
+        for d in DIRECTIONS:
+            if not covered[d]:
+                continue
+            others = [lit_at(t) for t in union - covered[d]]
+            score = float(np.mean([lit_at(t) for t in covered[d]])) - (float(np.mean(others)) if others else 0.0)
+            result[d] = max(result[d], score)
     return result
 
 
@@ -175,20 +182,41 @@ def judge_direction(
     if not chosen:
         return DirectionJudgement((), (), {}, None)
 
-    confidence = {d: float(np.mean([s[d] for s in shares])) for d in DIRECTIONS}
+    confidence = _vote(shares)
+    top = next(iter(confidence))
     range_dir = None
     if ranges and tile is not None:
         per_frame = [range_scores(frames[k], reference, tile, side, ranges, thresholds) for k in chosen]
         range_dir = _range_direction({d: float(np.mean([s[d] for s in per_frame])) for d in DIRECTIONS}, thresholds)
 
-    top = max(DIRECTIONS, key=lambda d: confidence[d])
     if range_dir is not None and range_dir != top:
         confidence = {d: min(c, thresholds.conflict_cap) for d, c in confidence.items()}
-        confidence[range_dir] = max(confidence[range_dir], thresholds.conflict_range)
+        confidence[range_dir] = max(confidence[range_dir], min(thresholds.conflict_range, confidence[top]))
     candidates = tuple(
         Candidate(d, round(min(c, 1.0), 3))
-        for d, c in sorted(confidence.items(), key=lambda item: -item[1])
+        for d, c in sorted(confidence.items(), key=lambda item: (-item[1], item[0] != top))
         if c >= _MIN_CONFIDENCE
     )
     average = {d: float(np.mean([s[d] for s in pixels])) for d in DIRECTIONS}
     return DirectionJudgement(candidates, tuple(chosen), average, range_dir)
+
+
+def _vote(shares: Sequence[Mapping[Direction, float]]) -> dict[Direction, float]:
+    """选定帧的多数表决，返回各方向的把握程度，得票最多的方向排在第一个。
+
+    每帧投给占比最高的扇区。得票最多的方向（同票时看平均占比）的把握 = 得票比例 × 它在所投各帧里的平均占比。
+    其他方向的把握取“同样算法”和“它在全部选定帧里的平均占比”中较大的一个，但不超过得票最多的方向：
+    这样每帧都两个扇区分不开时，次要的扇区也会列为候选。"""
+    n = len(shares)
+    winners = [max(DIRECTIONS, key=s.__getitem__) for s in shares]
+    overall = {d: float(np.mean([s[d] for s in shares])) for d in DIRECTIONS}
+    voted = {}
+    for d in DIRECTIONS:
+        won = [s[d] for s, w in zip(shares, winners, strict=True) if w == d]
+        voted[d] = len(won) / n * float(np.mean(won)) if won else 0.0
+    top = max(DIRECTIONS, key=lambda d: (winners.count(d), overall[d]))
+    result = {top: voted[top]}
+    for d in DIRECTIONS:
+        if d != top:
+            result[d] = min(voted[top], max(voted[d], overall[d]))
+    return result
