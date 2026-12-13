@@ -261,8 +261,17 @@ def _deploys_operator(action: dict[str, Any], units: set[str]) -> bool:
     return "role" in action or not (isinstance(name, str) and name in units)
 
 
+def copilot_units(res: Resources, protocol: CopilotProtocol, copilot: Any) -> set[str]:
+    """作业里可以部署的召唤物和关卡装置的名字：干员表和群组里各干员的召唤物，加上本关 tokenCards 里的装置。
+    评估按它判断人写作业里每次部署的类别，规则与定稿相同。"""
+    if not isinstance(copilot, dict):
+        return set()
+    return _Semantics(res, protocol, copilot).units(_entries(copilot))
+
+
 def _apply_categories(copilot: dict[str, Any], pending: list[dict[str, Any]], semantics: "_Semantics") -> list[str]:
-    """按类别型待确认项的选定值改写部署动作：选干员时写上这名干员的职业 role，选召唤物或关卡装置时去掉 role。
+    """按类别型待确认项的选定值改写部署动作：选干员时写上这名干员的职业 role，选召唤物或关卡装置时去掉 role，
+    并记下这个动作：之后一律按召唤物或装置处理，不再按名字退回去当干员。
     干员表里工具生成的同名条目，在清理干员表时按动作有没有 role 保留或删除。"""
     issues = []
     for item in pending:
@@ -271,6 +280,7 @@ def _apply_categories(copilot: dict[str, Any], pending: list[dict[str, Any]], se
         action = copilot["actions"][int(item["pointer"].rsplit("/", 1)[1])]
         if item["chosen"] != UnitKind.OPERATOR:
             action.pop("role", None)
+            semantics.chosen_units.add(id(action))
             continue
         if role_profession(action.get("role")) is not None:
             continue
@@ -294,6 +304,7 @@ class _Semantics:
         self.res = res
         self.protocol = protocol
         self.issues: list[str] = []
+        self.chosen_units: set[int] = set()  # 类别型待确认项选了召唤物或关卡装置的部署动作（id）
         self._operators: dict[str, list[Operator]] = {}
         self._skill_counts: dict[str, int] = {}
         self._summons: dict[str, set[str]] = {}
@@ -366,8 +377,14 @@ class _Semantics:
             name = action.get("name")
             if not isinstance(name, str):
                 name = None
-            operator = _deploys_operator(action, units)
-            if name is not None and name.strip() and name not in entries:
+            chosen_unit = id(action) in self.chosen_units
+            operator = not chosen_unit and _deploys_operator(action, units)
+            if chosen_unit and name is not None and name not in units:
+                self.issues.append(
+                    f"{where}：这次部署的类别选了召唤物或关卡装置，但 {name} 不是干员表里干员的召唤物，"
+                    "也不是本关的关卡装置；请在干员表里补上它的主人，或者改选干员"
+                )
+            elif name is not None and name.strip() and name not in entries:
                 if name not in units:
                     self.issues.append(
                         f"{where}：部署的 {name} 不在干员表里，也不是干员表里干员的召唤物或本关的关卡装置；"
@@ -494,6 +511,7 @@ def finalize_draft(text: str, open_res: Callable[..., Resources] = open_resource
         and action_type(a, protocol) == "Deploy"
         and isinstance(a.get("name"), str)
         and _deploys_operator(a, units)
+        and id(a) not in semantics.chosen_units
     }
     oper_ids: list[int] = []
     if "opers" in copilot:

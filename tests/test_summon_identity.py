@@ -16,6 +16,7 @@ from maavideo2copilot.observation import (
     Direction,
     Estimate,
     Evidence,
+    Flag,
     Source,
     SpeedState,
     TimeSpan,
@@ -304,3 +305,28 @@ def test_hint_when_the_same_named_operator_card_is_still_waiting(deploys, roster
         assert "MAA 可能拖错卡（MAA 协议的限制）" in hint["message"]
     # 提示不是待确认项
     assert not [p for p in draft["pending"] if p["pointer"] in {h["pointer"] for h in draft["hints"]}]
+
+
+def test_hint_for_an_unresolved_category_when_the_operator_card_is_waiting():
+    def draft_with(waiting):
+        unsure = identify("Mon3tr", signals=DeploySignals(cost_drop=12))
+        signals = DeploySignals(cost_drop=12, operator_card_waiting=waiting)
+        return compile_(
+            observe(event(20.0, "凯尔希", direction=UP), event(30.0, unsure, direction=UP, signals=signals))
+        )
+
+    draft = draft_with(True)
+    assert pending_at(draft, "/actions/1", CATEGORY)
+    (hint,) = draft["hints"]
+    assert hint["pointer"] == "/actions/1"
+    assert "选召唤物或关卡装置时这一步 MAA 可能拖错卡" in hint["message"]
+    assert draft_with(False)["hints"] == []
+
+
+def test_screen_readings_outweigh_a_roster_without_the_operator():
+    # 编队名单可能漏读：画面读数说是干员时，不因为编队名单里没有就唯一判成召唤物；干员名因此列为待确认项
+    operator = identify("Mon3tr", signals=DeploySignals(cost_drop=17, summon_panel=False), roster=("凯尔希",))
+    assert kinds(operator) == [OPERATOR]
+    assert Flag.NOT_IN_ROSTER in operator.flags(("凯尔希",))
+    summon = identify("Mon3tr", signals=DeploySignals(cost_drop=10, summon_panel=True), roster=("凯尔希",))
+    assert kinds(summon) == [SUMMON]

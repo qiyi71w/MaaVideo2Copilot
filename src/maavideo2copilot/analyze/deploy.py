@@ -214,14 +214,15 @@ class DeployFinder:
     def find(self, samples: Sequence[Sample]) -> list[DeployEvent]:
         """samples 是对局内的扫描结果，按时间排列。
 
-        召唤物的候选取编队名单里各干员的召唤物；没拍到编队界面时，取这一局在这次部署之前识别出的干员的召唤物
-        （召唤物的卡在主人部署以后才出现在待部署区）。
+        召唤物的候选取编队名单里各干员的召唤物；没拍到编队界面时，识别每次部署时取这一局在这次部署之前识别出的
+        干员的召唤物（召唤物的卡在主人部署以后才出现在待部署区），全部部署识别完以后 units 再补上这一局识别出的
+        全部干员的召唤物，草稿按这个完整的集合判断同名冲突。
         预填的干员名和这一局里更早部署的干员相同时，干员离场后又部署了一次：这次部署加上“再部署”标记。
-        召唤物和关卡装置可以反复部署，不加这个标记。
+        召唤物和关卡装置可以反复部署，不加这个标记；类别还没定下来的部署也不算已部署的干员。
         """
         by_index = {s.index: s for s in samples}
         deployed: list[Tile] = []
-        names: dict[str, None] = {}  # 这一局已部署的干员，按部署顺序
+        names: dict[str, None] = {}  # 这一局已部署、确定是干员的名字，按部署顺序
         events = []
         drops = find_cost_drops([s for s in samples if s.screen in (Screen.BATTLE, Screen.BATTLE_SIDE)])
         for n, drop in enumerate(drops, 1):
@@ -231,7 +232,7 @@ class DeployFinder:
             if result is None:
                 continue
             event = result.event
-            if event.name and event.kind[0].value == UnitKind.OPERATOR:
+            if event.name and [c.value for c in event.kind] == [UnitKind.OPERATOR]:
                 name = event.name[0].value
                 if name in names:
                     event = replace(event, flags=event.flags | {Flag.REDEPLOY})
@@ -239,6 +240,7 @@ class DeployFinder:
             events.append(event)
             if result.tile is not None:
                 deployed.append(result.tile)
+        self._units(self.roster or list(names))
         return events
 
     def _drag_start(self, drop: CostDrop, samples: Sequence[Sample]) -> Sample | None:

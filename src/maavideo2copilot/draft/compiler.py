@@ -200,7 +200,9 @@ def compile_draft(
     actions: list[dict[str, Any]] = []
     evidence: list[list[EvidenceJSON]] = []
     unit_kinds: list[str | None] = []
-    first_deploy: dict[str, DeployEvent] = {}  # 干员名 -> 首次部署
+    first_deploy: dict[str, DeployEvent] = {}  # 干员名 -> 首次部署；有确定是干员的部署时取它，不取类别未定的部署
+    certain: set[str] = set()  # 有确定是干员的部署的名字
+    unsure_at: set[int] = set()  # 类别未定的部署动作的下标
     deployed: set[str] = set()
     unit_names = {u.name for u in obs.units}
     for index, (_, _, action, items, event) in enumerate(timeline):
@@ -225,6 +227,7 @@ def compile_draft(
         unit_kinds[index] = kind.value
         unsure = bool(event.kind) and bool(uncertainty(event.kind, thresholds))
         if unsure:
+            unsure_at.add(index)
             b.category(where, name, event)
         if kind == UnitKind.OPERATOR and name in unit_names:
             # 同名冲突：干员一边写职业 role，MAA 选卡时按职业排除同名的召唤物和装置。
@@ -246,6 +249,9 @@ def compile_draft(
             b.operation(where, REDEPLOY_REASON, event.evidence)
         maybe_operator = kind == UnitKind.OPERATOR or unsure and any(c.value == UnitKind.OPERATOR for c in event.kind)
         if name is not None and maybe_operator:
+            if not unsure and name not in certain:
+                certain.add(name)
+                first_deploy[name] = event  # 保留首次出现的位置，几技能的证据换成这次确定是干员的部署
             first_deploy.setdefault(name, event)
             deployed.add(name)
 
@@ -282,7 +288,7 @@ def compile_draft(
         "generated_opers": list(first_deploy),
         "evidence": evidence,
         "unit_kinds": unit_kinds,
-        "hints": _hints(timeline, actions, unit_kinds, obs.roster),
+        "hints": _hints(timeline, actions, unit_kinds, unsure_at, obs.roster),
     }
 
 
@@ -290,20 +296,27 @@ def _hints(
     timeline: list[tuple[float, int, dict[str, Any], tuple[Evidence, ...], DeployEvent | None]],
     actions: list[dict[str, Any]],
     unit_kinds: list[str | None],
+    unsure_at: set[int],
     roster: tuple[str, ...],
 ) -> list[HintJSON]:
     """同名冲突的提示：部署召唤物或关卡装置的那一刻，同名干员的卡还在待部署区时，MAA 按名字选卡可能拖错卡。
+    类别未定的部署（unsure_at）也要看：选召唤物或关卡装置时同样可能拖错卡。
 
     卡在不在待部署区以画面读数（DeploySignals.operator_card_waiting）为准；没读到时按编队名单和部署顺序推断：
-    同名干员在编队名单里、或者这一局部署过，而在这一步之前还没有部署，卡就还在待部署区。"""
-    operators = set(roster) | {a.get("name") for a, k in zip(actions, unit_kinds) if k == UnitKind.OPERATOR}
+    同名干员在编队名单里、或者这一局确定部署过，而在这一步之前还没有部署，卡就还在待部署区。"""
+    operators = set(roster) | {
+        a.get("name")
+        for i, (a, k) in enumerate(zip(actions, unit_kinds))
+        if k == UnitKind.OPERATOR and i not in unsure_at
+    }
     hints: list[HintJSON] = []
     deployed: set[str] = set()
     for index, (_, _, action, _, event) in enumerate(timeline):
         name = action.get("name")
         if event is None or name is None:
             continue
-        if unit_kinds[index] == UnitKind.OPERATOR:
+        unsure = index in unsure_at
+        if unit_kinds[index] == UnitKind.OPERATOR and not unsure:
             deployed.add(name)
             continue
         waiting = event.signals.operator_card_waiting
@@ -312,16 +325,20 @@ def _hints(
             seen = f"按编队名单和部署顺序，同名干员 {name} 这时还没有部署，卡在待部署区"
         else:
             seen = f"画面上同名干员 {name} 的卡这时还在待部署区"
-        if waiting:
-            unit = KIND_NAMES[UnitKind(unit_kinds[index])]
-            hints.append(
-                {
-                    "id": f"h{len(hints) + 1}",
-                    "pointer": f"/actions/{index}",
-                    "message": (
-                        f"这一步 MAA 可能拖错卡（MAA 协议的限制）：部署的是{unit} {name}，{seen}。"
-                        "MAA 按名字找卡，召唤物和关卡装置的部署不能写职业 role，同名的卡里先找到哪张就拖哪张。"
-                    ),
-                }
-            )
+        if not waiting:
+            continue
+        if unsure:
+            what = f"这一步部署的类别还没定（{name}），选召唤物或关卡装置时这一步 MAA 可能拖错卡（MAA 协议的限制）"
+        else:
+            what = f"这一步 MAA 可能拖错卡（MAA 协议的限制）：部署的是{KIND_NAMES[UnitKind(unit_kinds[index])]} {name}"
+        hints.append(
+            {
+                "id": f"h{len(hints) + 1}",
+                "pointer": f"/actions/{index}",
+                "message": (
+                    f"{what}，{seen}。"
+                    "MAA 按名字找卡，召唤物和关卡装置的部署不能写职业 role，同名的卡里先找到哪张就拖哪张。"
+                ),
+            }
+        )
     return hints

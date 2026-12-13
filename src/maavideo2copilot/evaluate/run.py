@@ -87,7 +87,7 @@ def evaluate(
             progress(f"  analyze 失败，退出码 {code}")
         else:
             draft = json.loads((out / rel / DRAFT_FILE).read_text("utf-8"))
-            result = compare(draft, case.reference, protocol)
+            result = compare(draft, case.reference, protocol, case.units)
             for field, counts in result["fields"].items():
                 for category, count in counts.items():
                     totals[field][category] += count

@@ -230,11 +230,13 @@ class Identifier:
         self, name: str, units: Sequence[Unit], signals: DeploySignals, roster: Sequence[str]
     ) -> tuple[Candidate[UnitKind], ...]:
         """名字对应的单位类别。名字只对应一种类别时就是它；跨类别同名时依次排除不可能的类别，每一步都至少留下一种
-        （画面读数和所有类别都对不上时不用这个读数）：
-        1. 拍到了编队界面、干员不在编队名单里：不是干员；
-        2. 召唤物面板：是召唤物；面板上明确没有召唤物图标：不是召唤物；
-        3. 剩余可放置角色不变：不是干员（干员都占位）；减 1：不是关卡装置（装置都不占位）；
-        4. 费用降幅只和一部分类别的数据费用对得上：只留这些类别。
+        （读数和剩下的类别都对不上时不用这个读数）：
+        1. 召唤物面板：是召唤物；面板上明确没有召唤物图标：不是召唤物；
+        2. 剩余可放置角色不变：不是干员（干员都占位）；减 1：不是关卡装置（装置都不占位）；
+        3. 费用降幅只和一部分类别的数据费用对得上：只留这些类别；
+        4. 拍到了编队界面、干员不在编队名单里：不是干员。
+        编队名单放在最后：画面读数以部署这一刻的画面为准，编队名单可能漏读；画面读数已经定下是干员时，
+        不因为编队名单里没有就改判成召唤物或装置（干员名会因为不在编队名单里列为待确认项）。
         仍剩几种时平分把握，类别列为待确认项。"""
         options: dict[UnitKind, set[int]] = {}
         forms = self._catalog.operators(name)
@@ -251,8 +253,6 @@ class Identifier:
                 if kept:
                     options = kept
 
-            if roster and name not in roster:
-                narrow(lambda k: k != UnitKind.OPERATOR)
             if signals.summon_panel is not None:
                 narrow(lambda k: (k == UnitKind.SUMMON) == signals.summon_panel)
             if signals.remaining_change == 0:
@@ -264,6 +264,8 @@ class Identifier:
                 if UnitKind.OPERATOR in options:
                     options[UnitKind.OPERATOR] = {c for f in forms for c in self._costs(f)}
                 narrow(lambda k: any(c - _COST_BELOW <= drop <= c + _COST_ABOVE for c in options[k]))
+            if roster and name not in roster:
+                narrow(lambda k: k != UnitKind.OPERATOR)
         return tuple(Candidate(k, round(1 / len(options), 3)) for k in options) or (Candidate(UnitKind.OPERATOR, 1.0),)
 
     def _costs(self, operator: Operator) -> tuple[int, ...]:

@@ -10,7 +10,7 @@ import numpy as np
 import pytest
 from fake_upstream import LEVEL_FILE, gamedata_files
 from test_deploy_direction import SIDE, canvas, with_arrow, with_diamond
-from test_summon_identity import event
+from test_summon_identity import UP, event
 
 from maavideo2copilot.analyze.deploy import DeployFinder, Sample, StageGeometry
 from maavideo2copilot.analyze.detector import Box
@@ -19,6 +19,7 @@ from maavideo2copilot.analyze.ocr import Text
 from maavideo2copilot.analyze.pipeline import stage_devices, summons_of
 from maavideo2copilot.analyze.screen import PanelText, Screen
 from maavideo2copilot.draft import DraftRejected, compile_draft, finalize_draft, load_protocol
+from maavideo2copilot.draft.finalize import copilot_units
 from maavideo2copilot.draft.format import ACTION, CATEGORY, FIELD
 from maavideo2copilot.evaluate.compare import NOT_COMPARED, compare, reference_deploys
 from maavideo2copilot.observation import (
@@ -28,6 +29,7 @@ from maavideo2copilot.observation import (
     Direction,
     Estimate,
     Evidence,
+    Flag,
     Source,
     SpeedState,
     TimeSpan,
@@ -400,3 +402,73 @@ def test_category_choice_must_be_a_unit_kind(res, tmp_path):
     events, finder = find(res, [KALTSIT, MON3TR_UNSURE], tmp_path)
     draft = choose(draft_of(res, events, finder.units), "干员")
     assert any("chosen 只能是" in m for m in rejected(draft))
+
+
+# ---- 评审修复的回归 ----
+
+MON3TR_OPERATOR = Segment("Mon3tr", None, (20, 4), (2, 1))  # 降 16：干员 Mon3tr，远程位
+
+
+@pytest.mark.parametrize("tail", [[], [CRATE]], ids=["凯尔希是最后一次骤降", "之后还有一次骤降"])
+def test_without_roster_summons_of_owners_identified_later_still_decide_the_role(res, tmp_path, tail):
+    # 没拍到编队：干员 Mon3tr 先部署、凯尔希后部署，召唤物候选取这一局识别出的全部干员的召唤物
+    events, finder = find(res, [MON3TR_OPERATOR, KALTSIT, *tail], tmp_path)
+    assert "Mon3tr" in {u.name for u in finder.units}
+    draft = draft_of(res, events, finder.units)
+    assert draft["copilot"]["actions"][0]["role"] == "medic"
+    copilot = finalize(choose(draft))
+    assert [o["name"] for o in copilot["opers"]] == ["Mon3tr", "凯尔希"]
+    moved = choose(draft)
+    moved["copilot"]["actions"][0]["location"] = [1, 1]  # 按干员检查格子类型
+    assert any("[1, 1] 是近战位，Mon3tr 是远程干员" in m for m in rejected(moved))
+
+
+def test_choosing_summon_is_never_turned_back_into_the_operator(res):
+    # 编队有凯尔希和干员 Mon3tr，草稿里没有凯尔希的部署：选了召唤物，定稿不能把这次部署当干员
+    tie = (Candidate(UnitKind.OPERATOR, 0.5), Candidate(UnitKind.SUMMON, 0.5))
+    unsure = event(20.0, "Mon3tr", location=(2, 1), direction=UP, kind=tie, role=(Candidate("medic", 1.0),))
+    draft = draft_of(res, [unsure], roster=("凯尔希", "Mon3tr"))
+    issues = rejected(choose(draft, "summon"))
+    assert any(m.startswith("作业 /actions/0：这次部署的类别选了召唤物或关卡装置") for m in issues), issues
+    # 干员表里有主人时，选召唤物照常通过，不写 role，也不留同名干员的条目
+    with_owner = choose(draft, "summon")
+    with_owner["copilot"]["opers"].append({"name": "凯尔希", "skill": 1, "skill_usage": 0})
+    copilot = finalize(with_owner)
+    assert "role" not in copilot["actions"][0]
+    assert [o["name"] for o in copilot["opers"]] == ["凯尔希"]
+
+
+def test_reference_same_named_operator_and_summon_are_told_apart_by_role(res):
+    reference = {
+        "stage_name": "act56side_ex04",
+        "difficulty": 2,
+        "opers": [{"name": "凯尔希", "skill": 1, "skill_usage": 0}, {"name": "Mon3tr", "skill": 1, "skill_usage": 0}],
+        "actions": [
+            {"type": "Deploy", "name": "凯尔希", "location": [2, 0], "direction": "Up"},
+            {"type": "Deploy", "name": "Mon3tr", "role": "medic", "location": [2, 1], "direction": "Up"},
+            {"type": "Deploy", "name": "Mon3tr", "location": [1, 0], "direction": "Up"},
+        ],
+    }
+    events = [
+        deploy_event("凯尔希", (2, 0)),
+        deploy_event("Mon3tr", (2, 1), t=30.0, role=(Candidate("medic", 1.0),)),
+        deploy_event("Mon3tr", (1, 0), UnitKind.SUMMON, t=40.0),
+    ]
+    protocol = load_protocol(res)
+    result = compare(draft_of(res, events), reference, protocol, copilot_units(res, protocol, reference))
+    _, operator, summon = result["positions"]
+    assert operator["operator"]["result"] == summon["operator"]["result"] == "correct"
+    assert operator["skill"]["result"] == "correct"
+    assert summon["skill"]["result"] == NOT_COMPARED
+
+
+def test_unresolved_category_does_not_make_the_next_operator_a_redeploy(res, tmp_path):
+    unsure = Segment("Mon3tr", None, (20, 8), (1, 1))  # 降 12：干员和召唤物分不开
+    operator = Segment("Mon3tr", "sk_char_9109_monstr_2", (20, 4), (2, 1))  # 降 16：确定是干员
+    events, finder = find(res, [KALTSIT, unsure, operator], tmp_path)
+    assert len(events[1].kind) == 2 and kind_of(events[2]) == [UnitKind.OPERATOR]
+    assert Flag.REDEPLOY not in events[2].flags
+    draft = draft_of(res, events, finder.units)
+    assert not [p for p in draft["pending"] if p["kind"] == ACTION]
+    (entry,) = [o for o in draft["copilot"]["opers"] if o["name"] == "Mon3tr"]
+    assert entry["skill"] == 2  # 几技能来自确定是干员的那次部署

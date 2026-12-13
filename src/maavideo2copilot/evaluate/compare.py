@@ -2,10 +2,11 @@
 
 只看两边的部署动作，按部署顺序一一对应；比较的字段本身不用来决定对应关系，只在部署数量对不上、
 需要从带删除候选的部署里挑出多出来的那几个时，用干员和格子判断剩下的部署是否与人写作业一致。
-部署的可以是干员，也可以是召唤物或关卡装置：人写作业里不在干员表里的部署名按召唤物或关卡装置处理。
+部署的可以是干员，也可以是召唤物或关卡装置，判断规则与定稿相同（见 reference_deploys）。
 """
 
 from collections import Counter
+from collections.abc import Collection
 from dataclasses import dataclass
 from typing import Any
 
@@ -46,8 +47,11 @@ class _RefDeploy:
         return self.skill is not None
 
 
-def reference_deploys(copilot: Any, protocol: CopilotProtocol) -> list[_RefDeploy]:
-    """人写作业里的部署动作，几技能取自干员表。部署名不在干员表里、也没写职业 role 的，是召唤物或关卡装置。"""
+def reference_deploys(copilot: Any, protocol: CopilotProtocol, units: Collection[str] = ()) -> list[_RefDeploy]:
+    """人写作业里的部署动作，几技能取自干员表。units 是这份作业里可以部署的召唤物和关卡装置的名字
+    （draft.finalize.copilot_units）。部署的类别和定稿的规则相同：写了职业 role 的是干员；没写 role 时，
+    名字是召唤物或关卡装置的按召唤物或装置，否则名字在干员表里的是干员，不在的也按召唤物或装置。
+    召唤物和关卡装置可以不写朝向或写 null（当作“无”）；干员必须写朝向。"""
     if not isinstance(copilot, dict) or not isinstance(copilot.get("actions"), list):
         raise InvalidReference("不是作业：没有动作列表 actions")
     opers: dict[str, dict[str, Any]] = {}
@@ -72,19 +76,22 @@ def reference_deploys(copilot: Any, protocol: CopilotProtocol) -> list[_RefDeplo
         if not isinstance(name, str) or not name.strip():
             raise InvalidReference(f"{where} 没有写部署的名字 name：{name!r}")
         oper = opers.get(name)
+        is_operator = "role" in action or (name not in units and oper is not None)
         skill = None
-        if oper is not None:
+        if is_operator:
+            if oper is None:
+                raise InvalidReference(f"{where} 写了职业 role，部署的是干员，但干员 {name!r} 不在干员表 opers 里")
             skill = oper.get("skill")
             if not (is_int(skill) and 1 <= skill <= 3):
                 raise InvalidReference(f"干员表里 {name} 的几技能 skill 不是 1–3：{skill!r}")
-        elif "role" in action:
-            raise InvalidReference(f"{where} 写了职业 role，部署的是干员，但干员 {name!r} 不在干员表 opers 里")
         location = action.get("location")
         if not is_location(location):
             raise InvalidReference(f"{where} 的格子 location 不是两个整数：{location!r}")
         direction = action.get("direction")
-        if direction is None:  # 召唤物和关卡装置的部署常常不写朝向，按“无”比较
-            direction = NO_DIRECTION
+        if direction is None:
+            if is_operator:
+                raise InvalidReference(f"{where} 部署的是干员 {name}，没有写朝向 direction")
+            direction = NO_DIRECTION  # 召唤物和关卡装置的部署常常不写朝向，按“无”比较
         elif not isinstance(direction, str) or direction not in protocol.directions:
             raise InvalidReference(f"{where} 的朝向 direction 不认识：{direction!r}")
         deploys.append(_RefDeploy(i, name, skill, location, protocol.directions.get(direction, direction)))
@@ -240,10 +247,12 @@ def _order(tool: list[_ToolDeploy], ref: list[_RefDeploy]) -> tuple[list[str], s
     return [SILENT_ERROR], note, tool if n == m else None
 
 
-def compare(draft: dict[str, Any], reference: dict[str, Any], protocol: CopilotProtocol) -> dict[str, Any]:
-    """返回 JSON 结构的比较结果：各字段四类计数，以及逐位的对照。"""
+def compare(
+    draft: dict[str, Any], reference: dict[str, Any], protocol: CopilotProtocol, units: Collection[str] = ()
+) -> dict[str, Any]:
+    """返回 JSON 结构的比较结果：各字段四类计数，以及逐位的对照。units 见 reference_deploys。"""
     tool = _tool_deploys(draft, protocol)
-    ref = reference_deploys(reference, protocol)
+    ref = reference_deploys(reference, protocol, units)
     counts = {f: dict.fromkeys(CATEGORIES, 0) for f in FIELDS}
     order, note, aligned = _order(tool, ref)
     for category in order:
