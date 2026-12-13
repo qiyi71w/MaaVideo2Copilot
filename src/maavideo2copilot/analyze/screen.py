@@ -49,7 +49,8 @@ ROSTER_REGIONS = tuple((x + 5, 325, x + 125, 352) for x in _CARD_LEFTS) + tuple(
 
 _MIN_SCORE = 0.8
 _KILLS = re.compile(r"(\d{1,3})/\d{1,3}")
-# 击杀数裁图四周补边（复制边缘像素）的宽度。不补边时，文字识别常把“0/7”这类读数里的斜杠读成 1（“017”）。
+# 击杀数第一次没读成“数字/数字”时，裁图四周补边（复制边缘像素）的宽度，补边后再识别一次。不补边时，文字识别常把
+# “0/7”这类读数里的斜杠读成 1（“017”）；补边后这类读数大多能读对，但补边也会让少数原本读对的帧读不出，所以只用来补读。
 _KILLS_PAD = 8
 _STAGE_CODE = re.compile(r"[0-9A-Z]+(?:-[0-9A-Z]+)+")
 _DASHES = str.maketrans({"—": "-", "–": "-", "－": "-", "_": "-", "一": "-"})
@@ -185,6 +186,14 @@ class ScreenReader:
         text = self._text(frame, COST_REGION)
         return int(text) if text is not None and text.isdigit() and len(text) <= 2 else None
 
+    def kills(self, frame: np.ndarray) -> int | None:
+        """顶部的击杀数。先按原样识别，读不成“数字/数字”时补边再识别一次。"""
+        for pad in (0, _KILLS_PAD):
+            text = self._text(frame, KILLS_REGION, pad)
+            if text is not None and (killed := _KILLS.fullmatch(text)):
+                return int(killed[1])
+        return None
+
     def title(self, frame: np.ndarray) -> str | None:
         text = self._text(frame, TITLE_REGION)
         return normalize_stage_code(text) if text else None
@@ -218,15 +227,15 @@ class ScreenReader:
     def read(self, frame: np.ndarray, want_title: bool = False) -> Reading:
         title = self.title(frame) if want_title else None
         cost = self.cost(frame)
-        kills = self._text(frame, KILLS_REGION, pad=_KILLS_PAD)
-        if cost is not None and kills is not None and (killed := _KILLS.fullmatch(kills)):
+        kills = self.kills(frame) if cost is not None else None
+        if cost is not None and kills is not None:
             if self.side_panel(frame):
-                return Reading(Screen.BATTLE_SIDE, cost=cost, kills=int(killed[1]), title=title)
+                return Reading(Screen.BATTLE_SIDE, cost=cost, kills=kills, title=title)
             gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
             return Reading(
                 Screen.BATTLE,
                 cost=cost,
-                kills=int(killed[1]),
+                kills=kills,
                 level=round(float(_crop(gray, FIELD_REGION).mean()), 1),
                 speed=speed_from_icon(_crop(gray, SPEED_ICON_REGION)),
                 title=title,
