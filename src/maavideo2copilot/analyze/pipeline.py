@@ -1,5 +1,5 @@
-"""analyze 的流水线：视频输入 → 画面状态与 HUD → 视频准入（对局切分、开局、跳剪）→ 关卡 → 倍速 → 编队名单 → 部署
-→ 部署观测 → 草稿。"""
+"""analyze 的流水线：视频输入 → 画面状态与 HUD → 视频准入（对局切分、开局、跳剪）→ 关卡 → 难度 → 倍速 → 编队名单
+→ 部署 → 部署观测 → 草稿。"""
 
 import json
 import sys
@@ -25,7 +25,9 @@ from maavideo2copilot.analyze.projection import tile_centers
 from maavideo2copilot.analyze.report import write_report
 from maavideo2copilot.analyze.screen import (
     BATTLE_SCREENS,
+    RAID_BUTTON,
     SPEED_BUTTON_REGION,
+    START_BUTTON_REGION,
     TITLE_REGION,
     EliteIcons,
     Reading,
@@ -38,6 +40,8 @@ from maavideo2copilot.observation import (
     Candidate,
     DeploymentObservation,
     Difficulty,
+    DifficultyBasis,
+    DifficultyDecision,
     Estimate,
     Evidence,
     Source,
@@ -142,7 +146,6 @@ def speed_timeline(samples: Sequence[Scanned]) -> SpeedTimeline | None:
 class StageGuess:
     infos: dict[str, StageInfo]  # 关卡 id（不含突袭后缀）-> 关卡信息
     stage: tuple[Candidate[str], ...]
-    difficulty: tuple[Candidate[Difficulty], ...]
     title: Scanned  # 用作证据的标题帧
 
 
@@ -160,25 +163,17 @@ def guess_stage(samples: Sequence[Scanned], start: Scanned, resources: Resources
         )
     infos: dict[str, StageInfo] = {}
     weights: Counter[str] = Counter()
-    raid: set[str] = set()
     for _, stages in matched:
         bases: dict[str, StageInfo] = {}
         for info in stages:
-            base = info.stage_id.removesuffix(_RAID_SUFFIX)
-            bases.setdefault(base, info)
-            if info.stage_id.endswith(_RAID_SUFFIX):
-                raid.add(base)
+            bases.setdefault(info.stage_id.removesuffix(_RAID_SUFFIX), info)
         for base, info in bases.items():
             infos.setdefault(base, info)
             weights[base] += 1 / len(matched) / len(bases)
     stage = tuple(Candidate(base, round(w, 3)) for base, w in weights.most_common())
     top = stage[0].value
-    if top in raid:
-        difficulty = (Candidate(Difficulty.NORMAL, 0.5), Candidate(Difficulty.RAID, 0.5))
-    else:
-        difficulty = (Candidate(Difficulty.NORMAL, 1.0),)
     best = next(s for s, stages in matched if top in _bases(stages))
-    return StageGuess(infos, stage, difficulty, best)
+    return StageGuess(infos, stage, best)
 
 
 def _title_stages(reading: Reading, resources: Resources) -> list[StageInfo]:
@@ -227,8 +222,41 @@ def last_formation(samples: Sequence[Scanned], start: Scanned) -> list[Scanned]:
     return run
 
 
-def analyze(video: Video, out_dir: Path, source: Source, resources: Resources, battle: int | None = None) -> dict:
-    """分析一个通关视频，把草稿、报告和证据图写进 out_dir，返回草稿。battle 是 --battle 指定的对局编号（从 1 开始）。
+def judge_difficulty(
+    samples: Sequence[Scanned], start: Scanned, chosen: Difficulty | None = None
+) -> tuple[Difficulty, DifficultyBasis, Scanned | None]:
+    """作业的难度、依据和用作证据的开战前画面帧。chosen 是 --difficulty 指定的难度，优先于画面。
+
+    看对局开始前最后一帧开战前画面（中间隔着战斗画面的属于前一个对局）：按钮是“开始突袭”时是突袭，否则是普通。
+    没拍到开战前画面时按普通。视频里只看得到打的那一种难度，所以不会判成兼容。
+    """
+    if chosen is not None:
+        return chosen, DifficultyBasis.ARGUMENT, None
+    last = None
+    for s in samples:
+        if s.index >= start.index:
+            break
+        if s.reading.screen in BATTLE_SCREENS:
+            last = None
+        elif s.reading.screen == Screen.PRE_BATTLE:
+            last = s
+    if last is None:
+        return Difficulty.NORMAL, DifficultyBasis.NO_PRE_BATTLE, None
+    if last.reading.start_button == RAID_BUTTON:
+        return Difficulty.RAID, DifficultyBasis.RAID_BUTTON, last
+    return Difficulty.NORMAL, DifficultyBasis.NORMAL_PRE_BATTLE, last
+
+
+def analyze(
+    video: Video,
+    out_dir: Path,
+    source: Source,
+    resources: Resources,
+    battle: int | None = None,
+    difficulty: Difficulty | None = None,
+) -> dict:
+    """分析一个通关视频，把草稿、报告和证据图写进 out_dir，返回草稿。battle 是 --battle 指定的对局编号（从 1 开始），
+    difficulty 是 --difficulty 指定的难度（不指定时按开战前画面判断）。
 
     视频或选中的对局不受支持时抛出 UnsupportedVideo；有多个对局又没有指定、或指定的编号不存在时抛出 BattleChoiceNeeded。
     """
@@ -245,6 +273,12 @@ def analyze(video: Video, out_dir: Path, source: Source, resources: Resources, b
     title_evidence = (
         Evidence(evidence.save(out_dir, "stage-title.jpg", title_image), "开场标题：关卡代号", guess.title.time),
     )
+    level, basis, pre_battle = judge_difficulty(samples, start, difficulty)
+    difficulty_evidence: tuple[Evidence, ...] = ()
+    if pre_battle is not None:
+        image = _save_frame(video, out_dir, "pre-battle.jpg", pre_battle, START_BUTTON_REGION)
+        note = f"开战前画面：按钮是“{pre_battle.reading.start_button}”"
+        difficulty_evidence = (Evidence(image, note, pre_battle.time),)
 
     speeds = speed_timeline(battle_samples)
     if speeds is None:
@@ -287,7 +321,7 @@ def analyze(video: Video, out_dir: Path, source: Source, resources: Resources, b
         source=source,
         battle=TimeSpan(start.time, end.time),
         stage=Estimate(guess.stage, title_evidence),
-        difficulty=Estimate(guess.difficulty, title_evidence),
+        difficulty=DifficultyDecision(level, basis, difficulty_evidence),
         roster=roster,
         initial_speed=initial_speed,
         speed_toggles=toggles,

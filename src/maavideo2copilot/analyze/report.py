@@ -11,14 +11,22 @@ from typing import Any
 from urllib.parse import quote
 
 from maavideo2copilot.analyze.admission import clock
-from maavideo2copilot.draft.format import ACTION, DELETE, KEEP, DraftJSON, EvidenceJSON, PendingJSON
+from maavideo2copilot.draft.format import (
+    ACTION,
+    DELETE,
+    KEEP,
+    DifficultyBasisJSON,
+    DraftJSON,
+    EvidenceJSON,
+    PendingJSON,
+)
 
 REPORT_FILE = "report.html"
 
 _ACTION_TYPES = {"Deploy": "部署", "SpeedUp": "切换倍速", "SkillDaemon": "摆完挂机（SkillDaemon）"}
 _FIELDS = {"name": "干员", "location": "格子", "direction": "朝向", "skill": "几技能", "skill_usage": "技能用法"}
 _DIRECTIONS = {"Up": "上", "Right": "右", "Down": "下", "Left": "左"}
-_DIFFICULTIES = {1: "普通", 2: "突袭"}
+_DIFFICULTIES = {1: "普通", 2: "突袭", 3: "兼容"}
 _SKILL_USAGES = {0: "不自动使用", 1: "好了就用", 2: "使用 X 次", 3: "自动判断使用时机"}
 _OPERATIONS = {KEEP: "保留这个动作", DELETE: "删除这个动作"}
 
@@ -107,8 +115,6 @@ def _target(copilot: dict[str, Any], tokens: list[str]) -> str:
     """待确认项指向哪里，用户能看懂的说法。"""
     if tokens == ["stage_name"]:
         return "关卡"
-    if tokens == ["difficulty"]:
-        return "难度"
     field = _FIELDS.get(tokens[2], tokens[2]) if len(tokens) == 3 else None
     i = _index(tokens, "actions")
     if i is not None and len(tokens) in (2, 3):
@@ -232,14 +238,19 @@ def _optional(value: Any) -> str:
     return _e(value) if value not in (None, "") else '<span class="quiet">未提供</span>'
 
 
+def _difficulty(value: Any, basis: DifficultyBasisJSON) -> str:
+    """难度、它的依据和开战前画面的证据图。"""
+    shown = f'{_value("difficulty", value)}<p class="basis">依据：{_e(basis["note"])}</p>'
+    return shown + (_evidence(basis["evidence"]) if basis["evidence"] else "")
+
+
 def _battle_info(draft: DraftJSON) -> str:
     copilot, source, resources = draft["copilot"], draft["source"], draft["resources"]
     battle = source.get("battle", {})
     span = f"{clock(battle['start'])}–{clock(battle['end'])}" if {"start", "end"} <= battle.keys() else "未知"
-    difficulty = copilot.get("difficulty")
     rows = [
         ("关卡", f"<code>{_e(copilot.get('stage_name'))}</code>"),
-        ("难度", _value("difficulty", difficulty) if difficulty is not None else '<span class="quiet">未定</span>'),
+        ("难度", _difficulty(copilot.get("difficulty"), draft["difficulty_basis"])),
         ("作业标题", _e(copilot.get("doc", {}).get("title", ""))),
         ("视频文件", _e(source.get("video", ""))),
         ("对局的视频时间段", f'<span class="time">{_e(span)}</span>'),
@@ -370,7 +381,8 @@ th, td { text-align: left; padding: 6px 24px 6px 0; border-bottom: 1px solid var
 th { font-weight: 600; font-size: 0.9em; color: var(--muted); }
 th.num, td.num { text-align: right; padding-right: 0; }
 .evidence { display: grid; grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); gap: 16px; margin-top: 16px; }
-.item .evidence { grid-template-columns: repeat(auto-fill, minmax(min(100%, 380px), 1fr)); }
+.item .evidence, .info .evidence { grid-template-columns: repeat(auto-fill, minmax(min(100%, 380px), 1fr)); }
+.info .evidence { margin-top: 8px; }
 figure { margin: 0; }
 figure a { display: block; border-radius: 6px; }
 figure img { display: block; width: 100%; aspect-ratio: 16 / 9; object-fit: contain; background: #1c2128;
@@ -383,9 +395,11 @@ figcaption .time { color: var(--ink); font-weight: 600; margin-right: 4px; }
   border-top: 1px solid var(--line); scroll-margin-top: 48px; }
 .action .n { font-weight: 600; line-height: 1.45; }
 .fields { display: flex; flex-wrap: wrap; gap: 4px 32px; margin: 8px 0 0; }
-.fields div, .info div { display: flex; gap: 8px; }
+.fields > div, .info > div { display: flex; gap: 8px; }
 dt { color: var(--muted); }
 dd { margin: 0; }
+.info dd { flex: 1; min-width: 0; }
+.basis { margin: 2px 0 0; color: var(--muted); }
 .flags { margin: 8px 0 0; color: var(--attention); font-weight: 600; }
 .flags a { font-weight: 600; }
 .info { display: grid; gap: 8px; margin: 0; }

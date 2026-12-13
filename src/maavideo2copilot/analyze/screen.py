@@ -18,6 +18,7 @@ class Screen(StrEnum):
     BATTLE = "战斗·常规机位"
     BATTLE_SIDE = "战斗·侧视机位"
     SETTLEMENT = "结算"
+    PRE_BATTLE = "开战前"  # 关卡详情右下角有“开始行动”“开始突袭”等按钮的画面
     # 暂停时整个画面变暗。单看一帧分不出暂停还是本来就暗的关卡，所以画面读数不会给出暂停，
     # 视频准入在同一个对局里比较常规机位画面的亮度后才标出（见 admission.py）。
     PAUSE = "暂停"
@@ -36,6 +37,7 @@ TITLE_REGION = (300, 330, 980, 440)  # 开场转场画面中央的关卡代号
 STAGE_NAME_REGION = (440, 440, 840, 510)  # 关卡代号下方的关卡名
 SETTLEMENT_REGION = (50, 170, 360, 260)  # 结算画面左侧的“行动结束”
 FORMATION_REGION = (1050, 450, 1170, 505)  # 编队界面右下角的“开始行动”
+START_BUTTON_REGION = (1090, 632, 1270, 676)  # 开战前画面右下角按钮上的字，如“开始行动”“开始突袭”
 FIELD_REGION = (160, 120, 1120, 600)  # 战场中央，避开四周的 HUD，用它的亮度判断暂停
 # 拖卡时左侧的信息面板
 PANEL_NAME_REGION = (10, 180, 250, 212)  # 干员名
@@ -49,6 +51,9 @@ ROSTER_REGIONS = tuple((x + 5, 325, x + 125, 352) for x in _CARD_LEFTS) + tuple(
 )
 
 _MIN_SCORE = 0.8
+# 开战前画面按钮上的字，同 MAA 开战前任务（BattleStartPre）识别的文字。
+START_BUTTONS = ("开始行动", "开始作战", "开始推演", "开始突袭", "开始试炼", "开始测试")
+RAID_BUTTON = "开始突袭"
 _KILLS = re.compile(r"(\d{1,3})/\d{1,3}")
 # 击杀数第一次没读成“数字/数字”时，裁图四周补边（复制边缘像素）的宽度，补边后再识别一次。不补边时，文字识别常把
 # “0/7”这类读数里的斜杠读成 1（“017”）；补边后这类读数大多能读对，但补边也会让少数原本读对的帧读不出，所以只用来补读。
@@ -91,6 +96,7 @@ class Reading:
     title: str | None = None  # 关卡代号，只在要求时读
     stage_name: str | None = None  # 关卡代号下方的关卡名，读到关卡代号时才读；可能带着背景里读出的杂字
     roster: tuple[Text, ...] = ()  # 编队界面上各干员卡的干员名，只在编队界面读
+    start_button: str | None = None  # 开战前画面按钮上的字（START_BUTTONS 之一），只在开战前画面读
 
 
 @dataclass(frozen=True)
@@ -244,6 +250,11 @@ class ScreenReader:
         """编队界面上各干员卡的干员名；空位和读不出的卡不返回。"""
         return tuple(t for region in ROSTER_REGIONS if (t := self._line(_crop(frame, region))) is not None)
 
+    def start_button(self, frame: np.ndarray) -> str | None:
+        """开战前画面右下角按钮上的字；不是这类按钮时返回 None。"""
+        text = self._text(frame, START_BUTTON_REGION) or ""
+        return next((b for b in START_BUTTONS if b in text), None)
+
     def read(self, frame: np.ndarray, want_title: bool = False) -> Reading:
         title = self.title(frame) if want_title else None
         stage_name = self.stage_name(frame) if title else None
@@ -266,6 +277,8 @@ class ScreenReader:
             return Reading(Screen.SETTLEMENT)
         if "开始" in (self._text(frame, FORMATION_REGION) or ""):
             return Reading(Screen.FORMATION, roster=self.roster(frame))
+        if (button := self.start_button(frame)) is not None:
+            return Reading(Screen.PRE_BATTLE, title=title, stage_name=stage_name, start_button=button)
         if title is not None or cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY).mean() < _DARK_LEVEL:
             return Reading(Screen.TRANSITION, title=title, stage_name=stage_name)
         return Reading(Screen.OTHER)

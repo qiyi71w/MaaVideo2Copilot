@@ -167,7 +167,6 @@ def compile_draft(
     minimum_required 取自该 MAA 提交的作业协议（见 protocol.load_protocol）。"""
     b = _Builder(thresholds)
     stage_name = b.field("/stage_name", obs.stage.candidates, obs.stage.evidence)
-    difficulty = b.field("/difficulty", obs.difficulty.candidates, obs.difficulty.evidence)
 
     # 动作序列：(视频时间, 先后次序, 动作, 证据, 部署事件)。同一时刻部署在倍速切换之前。
     timeline: list[tuple[float, int, dict[str, Any], tuple[Evidence, ...], DeployEvent | None]] = []
@@ -224,7 +223,7 @@ def compile_draft(
         "copilot": {
             "minimum_required": minimum_required,
             "stage_name": stage_name,
-            "difficulty": difficulty,
+            "difficulty": int(obs.difficulty.value),
             "doc": {"title": title, "details": _details(obs.source)},
             "opers": opers,
             "actions": actions,
@@ -237,6 +236,7 @@ def compile_draft(
             "part": obs.source.part,
             "up": obs.source.up,
         },
+        "difficulty_basis": {"note": obs.difficulty.basis.value, "evidence": _evidence(obs.difficulty.evidence)},
         "resources": {"maa": resources["maa"], "gamedata": resources["gamedata"]},
         "generated_opers": list(first_deploy),
         "evidence": evidence,

@@ -15,6 +15,8 @@ from maavideo2copilot.observation import (
     DeployEvent,
     DeploymentObservation,
     Difficulty,
+    DifficultyBasis,
+    DifficultyDecision,
     Estimate,
     Evidence,
     Flag,
@@ -91,7 +93,7 @@ def compile_one(identity, roster=()):
         source=Source("sample.mp4"),
         battle=TimeSpan(12.0, 104.0),
         stage=Estimate((Candidate("act56side_ex04", 1.0),), evidence),
-        difficulty=Estimate((Candidate(Difficulty.RAID, 1.0),), evidence),
+        difficulty=DifficultyDecision(Difficulty.RAID, DifficultyBasis.RAID_BUTTON),
         roster=tuple(roster),
         initial_speed=SpeedState(1, evidence),
         speed_toggles=(),
@@ -176,7 +178,7 @@ def test_game_data_download_failure_while_identifying_fails_analyze_without_a_dr
     (ResourceCache().file_path(GAMEDATA, open_resources().gamedata_sha, table)).unlink()
     fake.stop()  # 缺的表补下载不了
 
-    def identifying(video, staging, source, resources, battle=None):
+    def identifying(video, staging, source, resources, battle=None, difficulty=None):
         Identifier(resources).identify(panels("德克萨斯", "剑雨"))
         (staging / "draft.json").write_text("{}", "utf-8")
         return {"copilot": {"actions": [], "stage_name": "act56side_ex04"}, "pending": []}

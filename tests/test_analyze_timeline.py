@@ -1,10 +1,17 @@
 import pytest
 
 from maavideo2copilot.analyze.deploy import Sample, find_cost_drops
-from maavideo2copilot.analyze.pipeline import AnalysisError, Scanned, guess_stage, last_formation, speed_timeline
+from maavideo2copilot.analyze.pipeline import (
+    AnalysisError,
+    Scanned,
+    guess_stage,
+    judge_difficulty,
+    last_formation,
+    speed_timeline,
+)
 from maavideo2copilot.analyze.screen import Reading, Screen, SpeedIcon
 from maavideo2copilot.analyze.video import UnsupportedVideo
-from maavideo2copilot.observation import Difficulty
+from maavideo2copilot.observation import Difficulty, DifficultyBasis
 from maavideo2copilot.resources import StageInfo
 
 
@@ -130,7 +137,61 @@ def test_stage_comes_from_opening_title_not_earlier_screens():
     assert [c.value for c in guess.stage] == ["act56side_ex04"]
     assert guess.stage[0].confidence == 1.0
     assert guess.title.reading.title == "DS-EX-4"
-    assert {c.value for c in guess.difficulty} == {Difficulty.NORMAL, Difficulty.RAID}
+
+
+def screens(*runs) -> list[Scanned]:
+    """runs：(画面状态, 开战前画面按钮上的字, 帧数)。"""
+    samples = []
+    for screen, button, n in runs:
+        for _ in range(n):
+            i = len(samples)
+            cost = 10 if screen == Screen.BATTLE else None
+            samples.append(Scanned(i * 6, i * 0.2, Reading(screen, cost=cost, start_button=button)))
+    return samples
+
+
+def test_raid_button_before_the_battle_means_raid():
+    samples = screens(
+        (Screen.PRE_BATTLE, "开始行动", 3),
+        (Screen.PRE_BATTLE, "开始突袭", 2),  # 切到了突袭
+        (Screen.FORMATION, None, 5),
+        (Screen.TRANSITION, None, 3),
+        (Screen.BATTLE, None, 10),
+    )
+    assert judge_difficulty(samples, samples[13]) == (Difficulty.RAID, DifficultyBasis.RAID_BUTTON, samples[4])
+
+
+def test_normal_pre_battle_screen_means_normal():
+    samples = screens(
+        (Screen.PRE_BATTLE, "开始突袭", 2),
+        (Screen.PRE_BATTLE, "开始行动", 2),  # 又切回了普通
+        (Screen.TRANSITION, None, 3),
+        (Screen.BATTLE, None, 10),
+    )
+    assert judge_difficulty(samples, samples[7]) == (Difficulty.NORMAL, DifficultyBasis.NORMAL_PRE_BATTLE, samples[3])
+
+
+def test_without_pre_battle_screen_difficulty_is_normal():
+    samples = screens((Screen.FORMATION, None, 5), (Screen.TRANSITION, None, 3), (Screen.BATTLE, None, 10))
+    assert judge_difficulty(samples, samples[8]) == (Difficulty.NORMAL, DifficultyBasis.NO_PRE_BATTLE, None)
+
+
+def test_raid_button_before_an_earlier_battle_does_not_count():
+    samples = screens(
+        (Screen.PRE_BATTLE, "开始突袭", 2),
+        (Screen.BATTLE, None, 10),
+        (Screen.SETTLEMENT, None, 3),
+        (Screen.TRANSITION, None, 3),
+        (Screen.BATTLE, None, 10),
+    )
+    assert judge_difficulty(samples, samples[18]) == (Difficulty.NORMAL, DifficultyBasis.NO_PRE_BATTLE, None)
+    assert judge_difficulty(samples, samples[2])[0] == Difficulty.RAID
+
+
+@pytest.mark.parametrize("chosen", list(Difficulty))
+def test_chosen_difficulty_overrides_the_screen(chosen):
+    samples = screens((Screen.PRE_BATTLE, "开始突袭", 2), (Screen.BATTLE, None, 10))
+    assert judge_difficulty(samples, samples[2], chosen) == (chosen, DifficultyBasis.ARGUMENT, None)
 
 
 def test_stage_evidence_frame_shows_the_winning_code():

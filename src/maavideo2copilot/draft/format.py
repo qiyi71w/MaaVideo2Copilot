@@ -49,6 +49,11 @@ class SourceJSON(TypedDict):
     up: str | None
 
 
+class DifficultyBasisJSON(TypedDict):
+    note: str  # 难度的依据，例如“拍到了“开始突袭”的画面”
+    evidence: list[EvidenceJSON]  # 开战前画面；没拍到或由参数指定时为空
+
+
 class ResourcesJSON(TypedDict):
     maa: str  # 完整提交 SHA
     gamedata: str
@@ -59,6 +64,7 @@ class DraftJSON(TypedDict):
     copilot: dict[str, Any]  # MAA 作业协议的结构；生成的干员表条目另带 GENERATED 标记
     pending: list[PendingJSON]
     source: SourceJSON
+    difficulty_basis: DifficultyBasisJSON  # copilot.difficulty 的依据，供报告使用
     resources: ResourcesJSON
     generated_opers: list[str]  # 生成的干员表条目的干员名，依次对应 copilot.opers 最前面的条目
     evidence: list[list[EvidenceJSON]]  # 下标与 copilot.actions 的原始下标一致

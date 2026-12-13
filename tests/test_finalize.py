@@ -378,9 +378,11 @@ def test_help_still_exits_0():
     assert "finalize" in proc.stdout
 
 
-@pytest.mark.parametrize(("difficulty", "code"), [(1, 0), (2, 5), (0, 5)], ids=["normal", "raid", "both"])
+@pytest.mark.parametrize(
+    ("difficulty", "code"), [(1, 0), (2, 5), (3, 5), (0, 5)], ids=["normal", "raid", "compatible", "unset"]
+)
 def test_difficulty_selects_the_map(tmp_path, draft, difficulty, code):
-    # [0, 0] 在普通关是近战位，在突袭关不可部署；难度 0 时两张地图都要符合。
+    # [0, 0] 在普通关是近战位，在突袭关不可部署；难度 3（兼容）和 0 时两张地图都要符合。
     draft["copilot"]["difficulty"] = difficulty
     action(draft, 1)["location"] = [0, 0]
     proc, out = finalize(tmp_path, draft)

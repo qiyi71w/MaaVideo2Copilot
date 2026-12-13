@@ -1,6 +1,7 @@
-"""画面状态与 HUD 读数：用按裁图尺寸作答的假文字识别，测试击杀数读不成“数字/数字”时的补读。"""
+"""画面状态与 HUD 读数：用按裁图尺寸作答的假文字识别，测试击杀数读不成“数字/数字”时的补读和开战前画面的按钮。"""
 
 import numpy as np
+import pytest
 
 from maavideo2copilot.analyze import screen
 from maavideo2copilot.analyze.ocr import Text
@@ -63,3 +64,24 @@ def test_another_element_right_of_the_name_is_left_out():
     """名字右边没有点、相差 24 列的另一块亮色（评估视频里“煌”右边的亮色就隔这么远）不算名字。"""
     text = screen.leading_text(name_strip((7, 30), (54, 140)))
     assert text.shape[1] == (30 + 1 + screen._TEXT_PAD) - (7 - screen._TEXT_PAD)
+
+
+class ButtonOcr:
+    """开战前画面右下角的按钮读成 button，其他区域什么都读不出。"""
+
+    def __init__(self, button):
+        self.button = button
+
+    def __call__(self, image):
+        return Text(self.button if image.shape[:2] == size(screen.START_BUTTON_REGION) else "", 0.95)
+
+
+@pytest.mark.parametrize("button", ["开始突袭", "开始行动"])
+def test_pre_battle_screen_reads_its_start_button(button):
+    reading = ScreenReader(ButtonOcr(button), elite_icons=None).read(FRAME)
+    assert (reading.screen, reading.start_button) == (Screen.PRE_BATTLE, button)
+
+
+def test_other_text_in_the_button_corner_is_not_a_pre_battle_screen():
+    reading = ScreenReader(ButtonOcr("我"), elite_icons=None).read(FRAME)
+    assert (reading.screen, reading.start_button) == (Screen.TRANSITION, None)  # 全黑的帧算转场

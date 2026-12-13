@@ -12,6 +12,7 @@
 | `copilot` | 作业，结构遵循 MAA 作业协议 |
 | `pending` | 待确认项列表 |
 | `source` | 来源：视频文件名 `video`、对局所在的视频时间段 `battle`（`start`、`end`，单位秒），以及 `bv`、`part`、`up`（没有提供时为 `null`） |
+| `difficulty_basis` | 作业难度（`copilot.difficulty`）的依据：说明 `note`，以及证据 `evidence`（拍到开战前画面时是那张画面，否则为空），见[识别内容](analyze.md#识别内容) |
 | `resources` | 生成草稿时实际使用的资源版本：MAA 仓库 `maa` 和游戏数据仓库 `gamedata` 的完整提交 SHA |
 | `generated_opers` | 工具生成的干员表条目的干员名，依次对应 `copilot.opers` 最前面的那几项 |
 | `evidence` | 每个动作的证据，第 *n* 项对应 `copilot.actions` 的第 *n* 个动作；每条证据有图片路径 `image`（相对草稿所在的输出目录）、说明 `note` 和视频时间 `video_time` |
@@ -24,6 +25,7 @@
 - 所有动作都是即时动作，不写 `kills`、`costs`、`cost_changes`、`cooling`、`elapsed_time`、`pre_delay` 等时机条件。
 - **干员表**每名部署过的干员一条，写几技能（`skill`）；技能用法（`skill_usage`）一律留给人工选择。工具生成的条目带 `"generated": true`，定稿写出作业时会去掉这个字段。
 - **作业说明**（`doc`）的标题包含关卡和干员；正文写来源（B 站视频地址和分 P、UP 主，提供了哪些写哪些）和“由工具生成”。
+- **难度**（`difficulty`）拍到“开始突袭”按钮时写 `2`（突袭），否则写 `1`（普通）；用 `--difficulty` 指定时按指定的写，`兼容` 写 `3`。难度不列为待确认项，要改就直接改这个字段。
 - `minimum_required` 取自草稿记录的 MAA 提交里作业协议文档给出的版本号。
 
 ## 待确认项
@@ -44,7 +46,7 @@
 
 ### 字段型
 
-指向作业里的一个字段，例如干员名、格子、朝向、几技能、技能用法、关卡（`/stage_name`）或难度（`/difficulty`）。作业里这个字段先填了把握最高的候选，没有候选时是 `null`。
+指向作业里的一个字段，例如干员名、格子、朝向、几技能、技能用法或关卡（`/stage_name`）。作业里这个字段先填了把握最高的候选，没有候选时是 `null`。
 
 处理方法：把正确的值写进 `chosen`。可以选候选里的值，也可以写候选以外的值，格式和作业里这个字段一样，例如格子写 `[5, 3]`，朝向写 `"Right"`，技能用法写 `0`–`3`（0 不自动使用、1 好了就用、2 使用 X 次、3 自动判断使用时机）。
 
@@ -88,8 +90,8 @@ mv2c finalize 草稿.json --out 作业.json
 
 ### 定稿的步骤
 
-1. 检查草稿结构：是合法的 JSON，格式版本是 `1`，并且有定稿要用的顶层字段 `copilot`、`pending`、`resources`、`generated_opers`（`source` 和 `evidence` 供报告使用，定稿不检查）。
-2. 检查待确认项：每一项都填了 `chosen`，指向的位置在作业里存在，操作型的选定值是 `"keep"` 或 `"delete"`；字段型待确认项指向作业里的一个字段（例如 `/stage_name`、`/difficulty`，或某个动作、干员条目里的字段），不能指向整个动作列表、干员表或单个动作、单个条目。同时检查干员表：最前面的条目仍然依次是 `generated_opers` 里的干员、带 `generated` 标记，后面的条目都不带这个标记。
+1. 检查草稿结构：是合法的 JSON，格式版本是 `1`，并且有定稿要用的顶层字段 `copilot`、`pending`、`resources`、`generated_opers`（`source`、`difficulty_basis` 和 `evidence` 供报告使用，定稿不检查）。
+2. 检查待确认项：每一项都填了 `chosen`，指向的位置在作业里存在，操作型的选定值是 `"keep"` 或 `"delete"`；字段型待确认项指向作业里的一个字段（例如 `/stage_name`，或某个动作、干员条目里的字段），不能指向整个动作列表、干员表或单个动作、单个条目。同时检查干员表：最前面的条目仍然依次是 `generated_opers` 里的干员、带 `generated` 标记，后面的条目都不带这个标记。
 3. 把字段型的选定值写回作业，然后从后往前删除选了 `"delete"` 的动作。
 4. 整理干员表：工具生成的条目已经没有部署动作用到时，删除这个条目；你手工加的条目一律保留。留下的条目去掉 `generated` 字段。
 5. 检查作业。

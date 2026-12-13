@@ -22,10 +22,20 @@ class Direction(StrEnum):
 
 
 class Difficulty(IntEnum):
-    """作业的难度字段：1 普通，2 突袭。"""
+    """作业的难度字段：1 普通，2 突袭，3 兼容（普通和突袭都可用）。"""
 
     NORMAL = 1
     RAID = 2
+    BOTH = 3
+
+
+class DifficultyBasis(StrEnum):
+    """难度的依据，原样写进草稿和报告。"""
+
+    RAID_BUTTON = "拍到了“开始突袭”的画面"
+    NORMAL_PRE_BATTLE = "拍到了普通的开战前画面"
+    NO_PRE_BATTLE = "没有拍到开战前画面，按普通"
+    ARGUMENT = "由参数 --difficulty 指定"
 
 
 class Flag(StrEnum):
@@ -56,10 +66,19 @@ class Candidate(Generic[T]):
 
 @dataclass(frozen=True)
 class Estimate(Generic[T]):
-    """一个对局级字段的候选和证据，用于关卡和难度。"""
+    """一个对局级字段的候选和证据，用于关卡。"""
 
     candidates: tuple[Candidate[T], ...]
     evidence: tuple[Evidence, ...]
+
+
+@dataclass(frozen=True)
+class DifficultyDecision:
+    """作业的难度和它的依据。难度有安全的默认值（普通），不列为待确认项。"""
+
+    value: Difficulty
+    basis: DifficultyBasis
+    evidence: tuple[Evidence, ...] = ()  # 开战前画面；没拍到或由参数指定时为空
 
 
 @dataclass(frozen=True)
@@ -123,7 +142,7 @@ class DeploymentObservation:
     source: Source
     battle: TimeSpan  # 对局的视频时间段
     stage: Estimate[str]  # 候选值直接写进作业的 stage_name
-    difficulty: Estimate[Difficulty]
+    difficulty: DifficultyDecision
     roster: tuple[str, ...]  # 编队名单，没拍到编队界面时为空
     initial_speed: SpeedState
     speed_toggles: tuple[SpeedToggle, ...]

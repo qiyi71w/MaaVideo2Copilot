@@ -87,7 +87,7 @@ def draft():
 @pytest.fixture
 def page(tmp_path, draft):
     """像 analyze 的输出目录一样：证据图和报告放在同一层。"""
-    for items in draft["evidence"]:
+    for items in [*draft["evidence"], draft["difficulty_basis"]["evidence"]]:
         for item in items:
             (tmp_path / item["image"]).write_bytes(b"jpeg")
     assert write_report(tmp_path, draft) == REPORT_FILE
@@ -167,6 +167,18 @@ def test_battle_information_and_resource_versions(page, draft):
         assert value in info
     assert "0:11.4–1:47.8" in info
     assert "突袭" in info
+    assert "依据：拍到了“开始突袭”的画面" in info
+    assert page.images["battle"] == ["pre-battle.jpg"]
+
+
+def test_difficulty_without_pre_battle_screen_shows_its_basis_and_no_image(tmp_path, draft):
+    draft["copilot"]["difficulty"] = 1
+    draft["difficulty_basis"] = {"note": "没有拍到开战前画面，按普通", "evidence": []}
+    write_report(tmp_path, draft)
+    page = Page((tmp_path / REPORT_FILE).read_text("utf-8"))
+    assert "普通" in page.text["battle"]
+    assert "依据：没有拍到开战前画面，按普通" in page.text["battle"]
+    assert page.images["battle"] == []
 
 
 @pytest.mark.parametrize("pending", [True, False], ids=["with-pending", "without-pending"])

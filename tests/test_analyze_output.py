@@ -23,7 +23,7 @@ class FakeVideo:
         pass
 
 
-def fake_analyze(video, staging, source, resources, battle=None):
+def fake_analyze(video, staging, source, resources, battle=None, difficulty=None):
     (staging / IMAGE).write_bytes(NEW_IMAGE)
     (staging / "draft.json").write_text('{"format": 1}', "utf-8")
     return {"copilot": {"actions": [{"type": "Deploy"}], "stage_name": "act56side_ex04"}, "pending": []}
@@ -139,7 +139,7 @@ def test_unreadable_output_dir_is_reported_on_stdout(tmp_path, run):
 
 
 def test_temporary_write_failure_is_reported_on_stdout(tmp_path, run, monkeypatch):
-    def failing(video, staging, source, resources, battle=None):
+    def failing(video, staging, source, resources, battle=None, difficulty=None):
         raise OSError(28, "No space left on device")
 
     monkeypatch.setattr(cli, "analyze", failing)
@@ -204,7 +204,7 @@ def test_without_hard_links_a_failed_write_names_the_partial_file_for_the_user_t
 
 
 def test_multiple_battles_without_choice_list_them_with_exit_4_and_write_nothing(tmp_path, run, monkeypatch):
-    def several(video, staging, source, resources, battle=None):
+    def several(video, staging, source, resources, battle=None, difficulty=None):
         (staging / IMAGE).write_bytes(NEW_IMAGE)  # 判定之前已经写出的证据图也不能发布
         summaries = [BattleSummary(1, 12.4, 108.0, None), BattleSummary(2, 130.2, 226.0, "有跳剪：……")]
         raise BattleChoiceNeeded(summaries, battle)
@@ -225,4 +225,26 @@ def test_battle_number_must_be_positive(tmp_path, run, capsys, number):
         run(tmp_path / "out", "--battle", number)
     assert e.value.code == 2
     assert "对局编号" in capsys.readouterr().out
+    assert not (tmp_path / "out").exists()
+
+
+@pytest.mark.parametrize(("name", "value"), [(None, None), ("普通", 1), ("突袭", 2), ("兼容", 3)])
+def test_difficulty_option_overrides_the_screen(tmp_path, run, monkeypatch, name, value):
+    chosen = []
+
+    def analyze(video, staging, source, resources, battle=None, difficulty=None):
+        chosen.append(difficulty)
+        return fake_analyze(video, staging, source, resources)
+
+    monkeypatch.setattr(cli, "analyze", analyze)
+    code, _ = run(tmp_path / "out", *(("--difficulty", name) if name else ()))
+    assert (code, chosen) == (0, [value])
+
+
+@pytest.mark.parametrize("name", ["困难", "2", "raid", ""])
+def test_unknown_difficulty_is_a_usage_error(tmp_path, run, capsys, name):
+    with pytest.raises(SystemExit) as e:
+        run(tmp_path / "out", "--difficulty", name)
+    assert e.value.code == 2
+    assert "难度只能是 普通、突袭、兼容 之一" in capsys.readouterr().out
     assert not (tmp_path / "out").exists()

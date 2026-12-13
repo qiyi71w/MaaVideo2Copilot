@@ -34,7 +34,7 @@ from maavideo2copilot.evaluate import (
     run_analyze,
     summary_lines,
 )
-from maavideo2copilot.observation import Source
+from maavideo2copilot.observation import Difficulty, Source
 from maavideo2copilot.resources import UPSTREAMS, ResourceCache, ResourceError, open_resources
 
 EXIT_OK = 0
@@ -232,7 +232,7 @@ def _analyze(args: argparse.Namespace) -> int:
     try:
         with tempfile.TemporaryDirectory(prefix="mv2c-analyze-") as staging:
             try:
-                draft = analyze(video, Path(staging), source, open_resources(), args.battle)
+                draft = analyze(video, Path(staging), source, open_resources(), args.battle, args.difficulty)
             except UnsupportedVideo as e:
                 print(f"视频不受支持：{e}")
                 print("没有写出草稿。")
@@ -321,6 +321,15 @@ def _battle_number(text: str) -> int:
     return number
 
 
+_DIFFICULTIES = {"普通": Difficulty.NORMAL, "突袭": Difficulty.RAID, "兼容": Difficulty.BOTH}
+
+
+def _difficulty(text: str) -> Difficulty:
+    if text not in _DIFFICULTIES:
+        raise argparse.ArgumentTypeError(f"难度只能是 {'、'.join(_DIFFICULTIES)} 之一：{text}")
+    return _DIFFICULTIES[text]
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = _Parser(prog="mv2c", description="把明日方舟通关视频转换为 MAA 作业（非 MAA 官方项目）")
     commands = parser.add_subparsers(dest="command", required=True, metavar="命令")
@@ -348,6 +357,12 @@ def build_parser() -> argparse.ArgumentParser:
         type=_battle_number,
         metavar="编号",
         help="文件里有多个对局时，只处理第几个（从 1 开始）；不指定时会列出各个对局",
+    )
+    analyze_cmd.add_argument(
+        "--difficulty",
+        type=_difficulty,
+        metavar="普通|突袭|兼容",
+        help="作业的难度，覆盖按开战前画面的判断；兼容表示普通和突袭都能用",
     )
     analyze_cmd.set_defaults(handler=_analyze)
 

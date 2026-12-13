@@ -8,6 +8,8 @@ from maavideo2copilot.observation import (
     DeployEvent,
     DeploymentObservation,
     Difficulty,
+    DifficultyBasis,
+    DifficultyDecision,
     Direction,
     Estimate,
     Evidence,
@@ -28,6 +30,9 @@ def evidence(t: float, note: str = "部署") -> tuple[Evidence, ...]:
     return (Evidence(image=f"evidence/{t:06.1f}.png", note=note, video_time=t),)
 
 
+PRE_BATTLE = evidence(5.0, "开战前画面")
+
+
 def cands(*pairs) -> tuple[Candidate, ...]:
     return tuple(Candidate(value, confidence) for value, confidence in pairs)
 
@@ -45,12 +50,14 @@ def deploy(t: float, name: str, *, operator=None, direction=None, flags=(), loca
     )
 
 
-def observe(deployments, *, toggles=(), initial=1, roster=(), source=FULL_SOURCE) -> DeploymentObservation:
+def observe(
+    deployments, *, toggles=(), initial=1, roster=(), source=FULL_SOURCE, difficulty=None
+) -> DeploymentObservation:
     return DeploymentObservation(
         source=source,
         battle=TimeSpan(12.0, 104.0),
         stage=Estimate(cands(("act56side_ex04", 0.97)), evidence(10.0, "转场标题")),
-        difficulty=Estimate(cands((Difficulty.RAID, 0.95)), evidence(10.0, "转场标题")),
+        difficulty=difficulty or DifficultyDecision(Difficulty.RAID, DifficultyBasis.RAID_BUTTON, PRE_BATTLE),
         roster=tuple(roster),
         initial_speed=SpeedState(initial, evidence(12.0, "倍速指示")),
         speed_toggles=tuple(SpeedToggle(t, evidence(t, "倍速切换")) for t in toggles),
@@ -204,6 +211,29 @@ def test_doc_names_stage_operators_source_and_tool():
     bare = compile_(observe([deploy(18.0, "塔露拉")], source=Source(video="sample.mp4")))["copilot"]["doc"]
     assert "由工具生成" in bare["details"]
     assert "来源" not in bare["details"] and "sample.mp4" not in bare["details"]
+
+
+@pytest.mark.parametrize(
+    ("decision", "value", "note", "images"),
+    [
+        (DifficultyDecision(Difficulty.RAID, DifficultyBasis.RAID_BUTTON, PRE_BATTLE), 2, "拍到了“开始突袭”的画面", 1),
+        (
+            DifficultyDecision(Difficulty.NORMAL, DifficultyBasis.NORMAL_PRE_BATTLE, PRE_BATTLE),
+            1,
+            "拍到了普通的开战前画面",
+            1,
+        ),
+        (DifficultyDecision(Difficulty.NORMAL, DifficultyBasis.NO_PRE_BATTLE), 1, "没有拍到开战前画面，按普通", 0),
+        (DifficultyDecision(Difficulty.BOTH, DifficultyBasis.ARGUMENT), 3, "由参数 --difficulty 指定", 0),
+    ],
+    ids=["raid-button", "normal-screen", "no-screen", "argument-both"],
+)
+def test_difficulty_is_written_with_its_basis_and_never_pending(decision, value, note, images):
+    draft = compile_(observe([deploy(18.0, "塔露拉")], difficulty=decision))
+    assert draft["copilot"]["difficulty"] == value
+    assert draft["difficulty_basis"]["note"] == note
+    assert len(draft["difficulty_basis"]["evidence"]) == images
+    assert not items_at(draft, "/difficulty")
 
 
 def test_every_action_has_evidence():
