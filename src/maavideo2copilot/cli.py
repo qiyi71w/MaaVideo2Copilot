@@ -4,7 +4,6 @@
 """
 
 import argparse
-import ctypes
 import errno
 import functools
 import json
@@ -91,10 +90,11 @@ def _resources_update(args: argparse.Namespace) -> int:
 
 
 def _write_new(path: Path, data: bytes, force: bool) -> None:
-    """先写同目录的临时文件，写完整后再放到 path，任何情况下都不删除 path。
+    """不覆盖地写出 path，任何情况下都不删除别人的文件。
 
-    不加 force 时用硬链接发布，path 已存在就失败。文件系统不支持硬链接（如 FAT/exFAT）时改用不覆盖的改名：
-    Windows 上用 rename，其他系统上见 _rename_noreplace。
+    先写同目录的临时文件，写完整后再放到 path：加 force 时用 rename 替换；不加时用硬链接发布，path 已存在就失败。
+    文件系统不支持硬链接（如 FAT/exFAT）时，Windows 上改用不覆盖的 rename，其他系统上改为独占创建 path 直接写，
+    见 _create_new。
     """
     fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
     try:
@@ -111,31 +111,46 @@ def _write_new(path: Path, data: bytes, force: bool) -> None:
             if os.name == "nt":
                 os.rename(tmp, path)  # Windows 的 rename 在目标已存在时失败
             else:
-                _rename_noreplace(tmp, path)
+                _create_new(path, data)
     finally:
         Path(tmp).unlink(missing_ok=True)
 
 
-_AT_FDCWD = -100  # Linux：相对当前目录解析路径
-_RENAME_NOREPLACE = 1  # Linux renameat2：目标已存在时失败
-_RENAME_EXCL = 0x4  # macOS renamex_np：目标已存在时失败
-
-
-def _rename_noreplace(src: str, dst: Path) -> None:
-    """把 src 改名为 dst，dst 已存在时抛出 FileExistsError，不覆盖。Linux 用 renameat2(RENAME_NOREPLACE)，
-    内核的 FAT/exFAT 驱动都支持；macOS 用 renamex_np(RENAME_EXCL)。系统或文件系统不支持时抛出 OSError。"""
-    libc = ctypes.CDLL(None, use_errno=True)
-    old, new = os.fsencode(src), os.fsencode(dst)
+def _create_new(path: Path, data: bytes) -> None:
+    """独占创建 path 并直接写入 data，path 已存在时抛出 FileExistsError。写到一半出错时用 _discard 清理。"""
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666)
+    created = os.fstat(fd)
     try:
-        if sys.platform == "darwin":
-            result = libc.renamex_np(old, new, _RENAME_EXCL)
-        else:
-            result = libc.renameat2(_AT_FDCWD, old, _AT_FDCWD, new, _RENAME_NOREPLACE)
-    except AttributeError:
-        raise OSError(errno.ENOSYS, "这个系统不支持不覆盖的改名", str(dst)) from None
-    if result != 0:
-        code = ctypes.get_errno()
-        raise OSError(code, os.strerror(code), str(dst))
+        with open(fd, "wb") as f:
+            f.write(data)
+    except BaseException as error:
+        problem = _discard(path, created)
+        if problem is not None and isinstance(error, OSError):
+            raise OSError(error.errno or errno.EIO, f"{error.strerror or error}；{problem}", str(path)) from error
+        raise
+
+
+def _discard(path: Path, created: os.stat_result) -> str | None:
+    """删掉 path 上这次创建、写了一半的文件。path 可能已经被别的程序换掉，不能按路径直接删：先把 path 上的文件
+    原子地改名到一个只有自己知道的名字，是这次创建的才删掉，不是的话不删。处理干净时返回 None，否则返回给用户看的说明。"""
+    left = f"写了一半的文件 {path} 没能删除，请手动删掉"
+    try:
+        fd, aside = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".failed")
+        os.close(fd)
+    except OSError:
+        return left
+    try:
+        os.replace(path, aside)
+    except OSError as e:
+        Path(aside).unlink(missing_ok=True)
+        return None if isinstance(e, FileNotFoundError) else left
+    if not os.path.samestat(os.lstat(aside), created):
+        return f"写入时 {path} 被别的程序换成了另一个文件，没有删除它，已移到 {aside}"
+    try:
+        os.unlink(aside)
+    except OSError:
+        return f"写了一半的文件已移到 {aside}，没能删除，请手动删掉"
+    return None
 
 
 def _serialize(copilot: dict) -> bytes:
