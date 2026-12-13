@@ -94,10 +94,13 @@ def find_cost_drops(samples: Sequence[Sample]) -> list[CostDrop]:
     drops = []
     k = 1
     while k < len(readings):
-        first, prev = k, readings[k - 1]
+        prev = readings[k - 1]
         if readings[k].cost >= prev.cost:
             k += 1
             continue
+        if k >= 2 and readings[k - 2].cost <= readings[k].cost and readings[k - 2].cost < prev.cost:
+            k += 1
+            continue  # 骤降前那次读数偏高，是误读；先排除它，免得和紧接着的真骤降连成一次
         while (
             k + 1 < len(readings)
             and readings[k + 1].cost < readings[k].cost
@@ -108,8 +111,6 @@ def find_cost_drops(samples: Sequence[Sample]) -> list[CostDrop]:
         k += 1
         if k < len(readings) and readings[k].cost >= prev.cost:
             continue  # 骤降没有持续，是误读
-        if first >= 2 and readings[first - 2].cost <= cur.cost and readings[first - 2].cost < prev.cost:
-            continue  # 骤降前那次读数偏高，是误读
         drops.append(CostDrop(prev, cur))
     return drops
 

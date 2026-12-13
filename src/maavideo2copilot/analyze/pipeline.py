@@ -182,15 +182,20 @@ def guess_stage(samples: Sequence[Scanned], start: Scanned, resources: Resources
 
 
 def _title_stages(reading: Reading, resources: Resources) -> list[StageInfo]:
-    """一帧开场标题对应的关卡。读到了关卡名时，只留下关卡名也对得上（包含在读到的文字里）的关卡：同一个代号可能
-    对应不同活动的几关（如 DS-2），读到的代号也可能多出背景里的杂字（如把 DS-3 读成 A-DS-3AX），这时找代号包含在
-    读数里、关卡名也对得上的关卡。关卡名对不上任何一关时，只按代号查。"""
+    """一帧开场标题对应的关卡。读到了关卡名时，找代号包含在读到的代号里、关卡名也包含在读到的关卡名里的关卡：同一个
+    代号可能对应不同活动的几关（如 DS-2），读到的代号也可能多出背景里的杂字（如把 DS-3 读成 A-DS-3AX，甚至多出的
+    字恰好凑成另一关的代号，如把 1-1 读成 1-11）。几关的名字都对得上时（如“饥渴”和“饥渴祭坛”）取名字最长的。
+    关卡名对不上任何一关时，只按代号查。"""
     exact = resources.find_stages(reading.title)
     if not reading.stage_name:
         return exact
-    pool = exact or [s for s in resources.stages() if s.code and s.code in reading.title]
-    named = [s for s in pool if s.name and s.name in reading.stage_name]
-    return named or exact
+    named = [
+        s for s in resources.stages() if s.code and s.code in reading.title and s.name and s.name in reading.stage_name
+    ]
+    if not named:
+        return exact
+    longest = max(len(s.name) for s in named)
+    return [s for s in named if len(s.name) == longest]
 
 
 def _bases(stages: list[StageInfo]) -> set[str]:

@@ -35,6 +35,10 @@ def test_falling_cost_counter_is_one_drop():
     assert drop_points(costs(20, None, 11, 2, 2)) == [(20, 2)]
 
 
+def test_high_misread_just_before_a_drop_does_not_move_the_drop():
+    assert drop_points(costs(20, 61, 20, 5, 5)) == [(20, 5)]
+
+
 def speeds(*items) -> list[Scanned]:
     """items：(倍速, 按钮是否可点)；None 表示没读到。"""
     return [
@@ -84,6 +88,13 @@ STAGES = {
         StageInfo("act56side_02", "level_02", "DS-2", "藏宝屋", 9, 6, "02.json"),
     ],
     "DS-3": [StageInfo("act56side_03", "level_03", "DS-3", "兔子洞", 11, 7, "03.json")],
+    "1-1": [StageInfo("main_01-01", "level_01-01", "1-1", "孤岛", 9, 7, "01-01.json")],
+    "1-11": [StageInfo("main_01-11", "level_01-11", "1-11", "遗忘", 11, 7, "01-11.json")],
+    # 同一代号下，一关的名字包含另一关的名字。
+    "ISW-NO": [
+        StageInfo("act1_isw_a", "level_a", "ISW-NO", "饥渴", 8, 8, "a.json"),
+        StageInfo("act1_isw_b", "level_b", "ISW-NO", "饥渴祭坛", 11, 7, "b.json"),
+    ],
 }
 
 
@@ -245,3 +256,17 @@ def test_unmatched_stage_name_falls_back_to_the_code():
     # 代号对不上、只凭包含在读数里的代号不算找到。
     with pytest.raises(AnalysisError):
         guess_stage(titled("A-DS-3AX", None), titled("A-DS-3AX", None)[5], FakeStages())
+
+
+def test_extra_character_forming_another_code_loses_to_the_stage_name():
+    samples = titled("1-11", "孤岛")  # 1-1 孤岛，代号多读出一个 1
+    assert [c.value for c in guess_stage(samples, samples[5], FakeStages()).stage] == ["main_01-01"]
+    samples = titled("1-11", "遗忘")
+    assert [c.value for c in guess_stage(samples, samples[5], FakeStages()).stage] == ["main_01-11"]
+
+
+def test_full_stage_name_beats_a_name_contained_in_it():
+    samples = titled("ISW-NO", "饥渴祭坛")
+    assert [c.value for c in guess_stage(samples, samples[5], FakeStages()).stage] == ["act1_isw_b"]
+    samples = titled("ISW-NO", "饥渴")
+    assert [c.value for c in guess_stage(samples, samples[5], FakeStages()).stage] == ["act1_isw_a"]

@@ -271,7 +271,9 @@ def test_tile_type_follows_operator_position():
     assert geometry.deployable(melee) == {(0, 0), (2, 0)}
     assert geometry.deployable(identify("冻河", "寒潮").tile_positions(())) == {(1, 0), (2, 0)}
     # 钩索师是近战干员，特性允许放在远程位。
-    assert geometry.deployable(identify("歌蕾蒂娅", "潮涌").tile_positions(())) == {(0, 0), (1, 0), (2, 0)}
+    gladiia = identify("歌蕾蒂娅", "潮涌").tile_positions(())
+    assert gladiia == {"MELEE", "RANGED"}
+    assert geometry.deployable(gladiia) == {(0, 0), (1, 0), (2, 0)}
     # 朝向选择 UI 的中心落在远程位上，近战干员只能在近战位和两用格里选。
     candidates = tile_candidates((140.0, 100.0), geometry.side, geometry.deployable(melee))
     assert set(values(candidates)) == {(0, 0), (2, 0)}
