@@ -9,7 +9,14 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from maavideo2copilot.analyze import evidence
-from maavideo2copilot.analyze.admission import AdmissionFrame, admit
+from maavideo2copilot.analyze.admission import (
+    NO_TITLE,
+    TITLE_AFTER_START,
+    AdmissionFrame,
+    admit,
+    opening_titles,
+    seconds,
+)
 from maavideo2copilot.analyze.deploy import DeployFinder, Sample, StageGeometry
 from maavideo2copilot.analyze.detector import OperatorDetector
 from maavideo2copilot.analyze.identity import Identifier
@@ -40,10 +47,6 @@ from maavideo2copilot.observation import (
 from maavideo2copilot.resources import Resources, StageInfo
 
 SCAN_FPS = 5  # 平时的扫描帧率
-_TITLE_AFTER_START = 3.0  # 对局开始后还在读关卡标题的时长（秒），标题会叠在战斗画面上淡出
-# 同一段开场标题相邻两次读数之间最长的空档（秒）。开场标题每个扫描帧都能读出（误读也算读数），
-# 选关画面和开场之间隔着编队界面和黑场，空档远大于这个值。
-_TITLE_GAP = 1.0
 _FORMATION_GAP = 1.0  # 同一段编队界面相邻两个扫描帧之间最长的空档（秒）
 _RAID_SUFFIX = "#f#"
 DRAFT_FILE = "draft.json"
@@ -60,6 +63,10 @@ class Scanned:
     reading: Reading
     change: float = 0.0  # 整体差异分数（见 Video.scan）
 
+    @property
+    def title(self) -> str | None:
+        return self.reading.title
+
 
 def _progress(message: str) -> None:
     print(message, file=sys.stderr, flush=True)
@@ -73,7 +80,7 @@ def scan(video: Video, reader: ScreenReader) -> list[Scanned]:
     total = video.frame_count // step
     for n, (index, frame, change) in enumerate(video.scan(step)):
         t = video.time(index)
-        want_title = battle_start is None or t - battle_start <= _TITLE_AFTER_START
+        want_title = battle_start is None or t - battle_start <= TITLE_AFTER_START
         reading = reader.read(frame, want_title=want_title)
         if reading.screen not in BATTLE_SCREENS:
             battle_start = None
@@ -88,7 +95,14 @@ def scan(video: Video, reader: ScreenReader) -> list[Scanned]:
 def admission_frames(samples: Sequence[Scanned]) -> list[AdmissionFrame]:
     return [
         AdmissionFrame(
-            s.index, s.time, s.reading.screen, s.reading.kills, s.reading.cost, s.change, level=s.reading.level
+            s.index,
+            s.time,
+            s.reading.screen,
+            s.reading.kills,
+            s.reading.cost,
+            s.change,
+            level=s.reading.level,
+            title=s.title,
         )
         for s in samples
     ]
@@ -130,51 +144,23 @@ class StageGuess:
     title: Scanned  # 用作证据的标题帧
 
 
-def opening_titles(samples: Sequence[Scanned], start: Scanned) -> list[Scanned]:
-    """开场标题的读数。到战斗开始后 _TITLE_AFTER_START 秒为止（标题会叠在战斗画面上淡出），读到标题的帧
-    按时间分段，相邻两次读数相隔超过 _TITLE_GAP 秒就断开；只取离第一个战斗帧最近、且相距不超过
-    _TITLE_GAP 秒的那一段，同样近时取靠后的一段。选关画面上读到的代号和开场之间隔着编队界面和黑场，
-    连不进这一段。"""
-    segments: list[list[Scanned]] = []
-    for s in samples:
-        if s.reading.title is None or s.time - start.time > _TITLE_AFTER_START:
-            continue
-        if segments and _seconds(s.time - segments[-1][-1].time) <= _TITLE_GAP:
-            segments[-1].append(s)
-        else:
-            segments.append([s])
-
-    def distance(segment: list[Scanned]) -> float:
-        return _seconds(max(segment[0].time - start.time, start.time - segment[-1].time, 0.0))
-
-    nearest = min(reversed(segments), key=distance, default=None)
-    if nearest is None or distance(nearest) > _TITLE_GAP:
-        return []
-    return nearest
-
-
-def _seconds(span: float) -> float:
-    """两个视频时间之差。视频时间取到毫秒（Video.time），差值也取到毫秒，免得浮点误差越过阈值。"""
-    return round(span, 3)
-
-
 def guess_stage(samples: Sequence[Scanned], start: Scanned, resources: Resources) -> StageGuess:
     """按开场标题里读到的关卡代号查关卡总表。start 是对局的第一个战斗帧。"""
     titled = opening_titles(samples, start)
     if not titled:
-        raise UnsupportedVideo("没有在开场转场画面里读到关卡代号，无法确定关卡")
+        raise UnsupportedVideo(NO_TITLE)
     found: dict[str, list[StageInfo]] = {}
-    for code in Counter(s.reading.title for s in titled):
+    for code in Counter(s.title for s in titled):
         stages = resources.find_stages(code)
         if stages:
             found[code] = stages
     if not found:
-        codes = "、".join(sorted({s.reading.title for s in titled}))
+        codes = "、".join(sorted({s.title for s in titled}))
         raise AnalysisError(
             f"开场标题里读到的关卡代号（{codes}）在关卡总表里都找不到；"
             "如果是新关卡，先运行 mv2c resources update 更新资源"
         )
-    votes = Counter(s.reading.title for s in titled if s.reading.title in found)
+    votes = Counter(s.title for s in titled if s.title in found)
     total = sum(votes.values())
     infos: dict[str, StageInfo] = {}
     weights: Counter[str] = Counter()
@@ -195,7 +181,7 @@ def guess_stage(samples: Sequence[Scanned], start: Scanned, resources: Resources
         difficulty = (Candidate(Difficulty.NORMAL, 0.5), Candidate(Difficulty.RAID, 0.5))
     else:
         difficulty = (Candidate(Difficulty.NORMAL, 1.0),)
-    best = next(s for s in titled if s.reading.title in found and top in _bases(found[s.reading.title]))
+    best = next(s for s in titled if s.title in found and top in _bases(found[s.title]))
     return StageGuess(infos, stage, difficulty, best)
 
 
@@ -213,13 +199,16 @@ def stage_geometry(resources: Resources, info: StageInfo) -> StageGeometry:
 
 
 def last_formation(samples: Sequence[Scanned], start: Scanned) -> list[Scanned]:
-    """对局开始前最后一段编队界面的扫描帧；相邻两帧相隔超过 _FORMATION_GAP 秒就算另一段。没拍到编队界面时为空。"""
+    """对局开始前最后一段编队界面的扫描帧；相邻两帧相隔超过 _FORMATION_GAP 秒就算另一段，中间隔着战斗画面的
+    属于前一个对局。没拍到编队界面时为空。"""
     run: list[Scanned] = []
     for s in samples:
         if s.index >= start.index:
             break
-        if s.reading.screen == Screen.FORMATION:
-            if run and _seconds(s.time - run[-1].time) > _FORMATION_GAP:
+        if s.reading.screen in BATTLE_SCREENS:
+            run = []
+        elif s.reading.screen == Screen.FORMATION:
+            if run and seconds(s.time - run[-1].time) > _FORMATION_GAP:
                 run = []
             run.append(s)
     return run

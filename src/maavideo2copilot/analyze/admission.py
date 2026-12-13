@@ -4,27 +4,74 @@
 
 - 对局切分：候选对局从转场后（或视频开头、结算之后）的第一个战斗帧开始，到结算为止；没有结算画面时到最后一个
   战斗帧。战斗画面之间隔着转场、而且中断超过 _BREAK 秒，才算另一个对局，读数偶尔失败的一两帧不会把对局切开。
-- 开局检查：候选对局的第一个战斗帧上击杀数必须是 0、场上必须没有干员。
-- 跳剪：常规机位下，一帧的整体差异分数远高于前后正常画面的水平，而且前后 _MARGIN 秒内没有机位切换、暂停、
-  拖卡界面这类画面状态变化可以解释；或者击杀数回退。费用跳涨不算依据，技能也会立即回费。
+- 开局检查：候选对局的第一个战斗帧上击杀数必须是 0、场上必须没有干员，开场标题里要读到关卡代号。
+- 跳剪：常规机位下，一帧的整体差异分数远高于前后正常画面的水平，而且不能用画面状态变化解释：前后 _MARGIN 秒内
+  没有侧视机位（机位切换、拖卡界面）或暂停，也不在对局开头的淡入里；或者击杀数回退。费用跳涨不算依据，
+  技能也会立即回费。
 """
 
 import statistics
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
+from typing import Protocol, TypeVar
 
 from maavideo2copilot.analyze.screen import BATTLE_SCREENS, Screen
 from maavideo2copilot.analyze.video import UnsupportedVideo
 
-_BREAK = 1.0  # 两个对局之间的中断（含转场）至少这么长（秒）
+_BREAK = 1.0  # 两个对局之间的中断（含转场）要超过这么长（秒）
 _MARGIN = 0.5  # 画面状态变化前后这么多秒内的突变，算状态变化造成的
 _LOCAL = 10  # 估计正常画面的差异水平时，前后各取多少个扫描帧
 _FLOOR = 1.0  # 正常画面差异水平的下限，免得近乎静止的画面把小变化放大成突变
 _JUMP_RATIO = 4.0  # 整体差异分数至少是正常水平的这么多倍，才算突变
 _JUMP_MIN = 5.0  # 整体差异分数至少这么大（逐像素灰度差的平均值），才算突变
-_PAUSE_LEVEL = 0.75  # 常规机位画面的亮度低于本局中位数的这个比例，算暂停变暗
+_PAUSE_LEVEL = 0.75  # 常规机位画面的亮度低于本对局中位数的这个比例，算暂停变暗
+_EXPLAINING = (Screen.BATTLE_SIDE, Screen.PAUSE)  # 能解释画面突变的画面状态：机位切换、拖卡界面、暂停
+TITLE_AFTER_START = 3.0  # 对局开始后还在读关卡标题的时长（秒），标题会叠在战斗画面上淡出
+# 同一段开场标题相邻两次读数之间最长的空档（秒）。开场标题每个扫描帧都能读出（误读也算读数），
+# 选关画面和开场之间隔着编队界面和黑场，空档远大于这个值。
+_TITLE_GAP = 1.0
 
 NO_BATTLE = "视频里没有识别到对局：没有找到带费用和击杀数的战斗画面"
+NO_TITLE = "没有在开场转场画面里读到关卡代号，无法确定关卡"
+
+
+def seconds(span: float) -> float:
+    """两个视频时间之差。视频时间取到毫秒（Video.time），差值也取到毫秒，免得浮点误差越过阈值。"""
+    return round(span, 3)
+
+
+class Titled(Protocol):
+    @property
+    def time(self) -> float: ...
+
+    @property
+    def title(self) -> str | None: ...
+
+
+T = TypeVar("T", bound=Titled)
+
+
+def opening_titles(samples: Sequence[T], start: Titled) -> list[T]:
+    """开场标题的读数。到战斗开始后 TITLE_AFTER_START 秒为止（标题会叠在战斗画面上淡出），读到标题的帧
+    按时间分段，相邻两次读数相隔超过 _TITLE_GAP 秒就断开；只取离第一个战斗帧最近、且相距不超过
+    _TITLE_GAP 秒的那一段，同样近时取靠后的一段。选关画面上读到的代号和开场之间隔着编队界面和黑场，
+    连不进这一段。"""
+    segments: list[list[T]] = []
+    for s in samples:
+        if s.title is None or s.time - start.time > TITLE_AFTER_START:
+            continue
+        if segments and seconds(s.time - segments[-1][-1].time) <= _TITLE_GAP:
+            segments[-1].append(s)
+        else:
+            segments.append([s])
+
+    def distance(segment: list[T]) -> float:
+        return seconds(max(segment[0].time - start.time, start.time - segment[-1].time, 0.0))
+
+    nearest = min(reversed(segments), key=distance, default=None)
+    if nearest is None or distance(nearest) > _TITLE_GAP:
+        return []
+    return nearest
 
 
 @dataclass(frozen=True)
@@ -39,6 +86,7 @@ class AdmissionFrame:
     change: float = 0.0  # 整体差异分数：与上一个扫描帧之间，相邻两帧逐像素灰度差平均值的最大值
     operators: int | None = None  # 场上检测到的干员数量；只在候选对局的第一个战斗帧上检测
     level: float | None = None  # 常规机位画面战场中央的平均灰度，用来标出暂停
+    title: str | None = None  # 读到的关卡代号，只在开场前后读
 
 
 @dataclass(frozen=True)
@@ -79,7 +127,7 @@ def split_battles(frames: Sequence[AdmissionFrame]) -> list[Battle]:
     transition = False  # 当前对局最后一个战斗帧之后出现过转场
     for k, f in enumerate(frames):
         if f.screen in BATTLE_SCREENS:
-            if first is not None and transition and f.time - frames[last].time > _BREAK:
+            if first is not None and transition and seconds(f.time - frames[last].time) > _BREAK:
                 battles.append(Battle(first, last))
                 first = None
             if first is None:
@@ -97,7 +145,7 @@ def split_battles(frames: Sequence[AdmissionFrame]) -> list[Battle]:
 
 
 def mark_pauses(frames: Sequence[AdmissionFrame], battle: Battle) -> list[AdmissionFrame]:
-    """把对局里明显比本局常规机位画面暗的常规机位帧标为暂停。"""
+    """把对局里明显比本对局常规机位画面暗的常规机位帧标为暂停。"""
     inside = range(battle.first, battle.end + 1)
     levels = [frames[k].level for k in inside if frames[k].screen == Screen.BATTLE and frames[k].level is not None]
     if not levels:
@@ -112,29 +160,34 @@ def mark_pauses(frames: Sequence[AdmissionFrame], battle: Battle) -> list[Admiss
 
 
 def opening_problem(frames: Sequence[AdmissionFrame], battle: Battle) -> str | None:
-    """第一个战斗帧上击杀数不是 0、或场上有干员时，返回“没拍到开局”的原因。"""
+    """没拍到开局时返回原因：第一个战斗帧上击杀数不是 0、或场上有干员，或者开场标题里没读到关卡代号。"""
     f = frames[battle.first]
     if f.operators is None:
         raise ValueError(f"{f.time} 秒的第一个战斗帧没有检测场上的干员")
-    if f.kills == 0 and f.operators == 0:
-        return None
-    return (
-        f"没拍到对局开局：对局的第一个战斗帧（{clock(f.time)}）上击杀数是 {f.kills}，"
-        f"场上检测到 {f.operators} 名干员；开局时两者都应该是 0"
-    )
+    if f.kills != 0 or f.operators != 0:
+        return (
+            f"没拍到对局开局：对局的第一个战斗帧（{clock(f.time)}）上击杀数是 {f.kills}，"
+            f"场上检测到 {f.operators} 名干员；开局时两者都应该是 0"
+        )
+    if not opening_titles(frames, f):
+        return NO_TITLE
+    return None
 
 
-def _explained(frames: Sequence[AdmissionFrame], k: int) -> bool:
-    """第 k-1、k 帧之间的突变前后 _MARGIN 秒内有常规机位战斗之外的画面状态（机位切换、暂停、拖卡界面、转场等）。"""
+def _explained(frames: Sequence[AdmissionFrame], battle: Battle, k: int) -> bool:
+    """第 k-1、k 帧之间的突变能用画面状态变化解释：落在对局开头的淡入里，或者前后 _MARGIN 秒内有侧视机位
+    （机位切换、拖卡界面）或暂停。读不出 HUD 的帧不算解释。"""
     lo, hi = frames[k - 1].time - _MARGIN, frames[k].time + _MARGIN
+    if lo <= frames[battle.first].time:
+        return True
     j = k - 1
-    while j >= 0 and frames[j].time >= lo:
-        if frames[j].screen != Screen.BATTLE:
+    while j >= battle.first and frames[j].time >= lo:
+        if frames[j].screen in _EXPLAINING:
             return True
         j -= 1
     j = k
-    while j < len(frames) and frames[j].time <= hi:
-        if frames[j].screen != Screen.BATTLE:
+    while j <= battle.end and frames[j].time <= hi:
+        if frames[j].screen in _EXPLAINING:
             return True
         j += 1
     return False
@@ -157,7 +210,7 @@ def jump_cut_problem(frames: Sequence[AdmissionFrame], battle: Battle) -> str | 
         if f.screen != Screen.BATTLE or frames[k - 1].screen != Screen.BATTLE or f.change < _JUMP_MIN:
             continue
         ratio = f.change / _normal_change(frames, battle, k)
-        if ratio >= _JUMP_RATIO and not _explained(frames, k):
+        if ratio >= _JUMP_RATIO and not _explained(frames, battle, k):
             return (
                 f"有跳剪：{clock(frames[k - 1].time)}–{clock(f.time)} 之间画面突变，"
                 f"变化是前后正常画面的 {ratio:.1f} 倍，不是机位切换、暂停或拖卡造成的"

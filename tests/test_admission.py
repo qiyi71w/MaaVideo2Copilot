@@ -20,7 +20,8 @@ NORMAL_CHANGE = (1.5, 2.5, 3.0, 2.0, 1.0)  # 正常战斗画面每 0.2 秒的整
 
 
 def frames(*runs) -> list[AdmissionFrame]:
-    """runs：(画面状态, 帧数, 各帧共同的字段)。每 0.2 秒一帧；战斗画面默认击杀数 0、正常的差异分数、亮度 100。"""
+    """runs：(画面状态, 帧数, 各帧共同的字段)。每 0.2 秒一帧；战斗画面默认击杀数 0、正常的差异分数、亮度 100；
+    转场默认读到开场标题。"""
     result = []
     for screen, n, *fields in runs:
         extra = fields[0] if fields else {}
@@ -31,6 +32,8 @@ def frames(*runs) -> list[AdmissionFrame]:
                 values = {"kills": 0, "cost": 10, "change": NORMAL_CHANGE[i % len(NORMAL_CHANGE)]}
                 if screen == B:
                     values["level"] = 100.0
+            elif screen == T:
+                values = {"title": "DS-EX-4"}
             values.update(extra)
             result.append(AdmissionFrame(i * 6, round(i * 0.2, 3), screen, **values))
     return result
@@ -196,3 +199,46 @@ def test_choosing_a_battle_that_does_not_exist_lists_the_battles():
 def test_video_without_battle_screens_is_unsupported():
     with pytest.raises(UnsupportedVideo, match="没有识别到对局"):
         admit(frames((T, 10), (O, 10)), no_operators)
+
+
+# ---- 评审修复 ----
+
+
+def test_sudden_change_near_an_unreadable_frame_is_still_a_jump_cut():
+    # 读不出 HUD 的一帧不是机位切换、暂停或拖卡，不能拿来解释旁边的突变。
+    seq = at(frames((T, 10), (B, 30), (O, 1), (B, 30), (S, 5)), 42, change=12.0)
+    with pytest.raises(UnsupportedVideo, match="有跳剪"):
+        admit(seq, no_operators)
+
+
+def test_opening_fade_in_right_after_the_first_battle_frame_is_not_a_jump_cut():
+    seq = frames((T, 10), (B, 60), (S, 5))
+    seq = at(seq, 11, change=19.0)
+    seq = at(seq, 12, change=14.0)
+    assert admit(seq, no_operators) == Battle(10, 70)
+
+
+def test_interruption_of_exactly_the_break_does_not_split_a_battle():
+    def at30(index, screen, **fields):  # 30 fps 视频的帧号和时间（视频时间取到毫秒）
+        if screen == B:
+            fields = {"kills": 0, "change": 2.0, "level": 100.0, **fields}
+        return AdmissionFrame(index, round(index / 30, 3), screen, **fields)
+
+    seq = [at30(90, T, title="DS-EX-4"), at30(96, T, title="DS-EX-4")]
+    seq += [at30(102, B)]  # 3.4 秒
+    seq += [at30(i, T, title="DS-EX-4") for i in range(108, 132, 6)]  # HUD 一时读不出，标题还在
+    seq += [at30(i, B) for i in range(132, 300, 6)]  # 4.4 秒起，与上一个战斗帧恰好相隔 1 秒
+    seq += [at30(300, S)]
+    assert split_battles(seq) == [Battle(2, len(seq) - 1)]
+
+
+def test_battle_without_readable_opening_title_is_listed_and_rejected_as_unsupported():
+    seq = two_battles()
+    seq = [replace(f, title=None) if k >= 60 else f for k, f in enumerate(seq)]  # 第二个对局的开场标题没读出来
+    with pytest.raises(BattleChoiceNeeded) as e:
+        admit(seq, no_operators)
+    assert e.value.battles[0].problem is None
+    assert "关卡代号" in e.value.battles[1].problem
+    with pytest.raises(UnsupportedVideo, match="关卡代号"):
+        admit(seq, no_operators, choice=2)
+    assert admit(seq, no_operators, choice=1) == Battle(10, 50)

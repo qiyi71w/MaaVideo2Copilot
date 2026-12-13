@@ -1,7 +1,7 @@
 import pytest
 
 from maavideo2copilot.analyze.deploy import Sample, find_cost_drops
-from maavideo2copilot.analyze.pipeline import Scanned, guess_stage, speed_timeline
+from maavideo2copilot.analyze.pipeline import Scanned, guess_stage, last_formation, speed_timeline
 from maavideo2copilot.analyze.screen import Reading, Screen, SpeedIcon
 from maavideo2copilot.analyze.video import UnsupportedVideo
 from maavideo2copilot.observation import Difficulty
@@ -189,3 +189,16 @@ def test_title_gap_of_exactly_the_limit_stays_in_one_run():
     guess = guess_stage(samples, samples[6], FakeStages())  # 4.4 秒的误读与 3.4 秒恰好相隔 1 秒
     assert guess.stage[0].value == "act56side_ex04"
     assert guess.title.reading.title == "DS-EX-4"
+
+
+def test_later_battle_without_formation_footage_does_not_reuse_an_earlier_battles_formation():
+    samples = opening(
+        (Screen.FORMATION, None, 5),  # 第一个对局的编队界面
+        (Screen.TRANSITION, "DS-EX-4", 5),
+        (Screen.BATTLE, None, 20),
+        (Screen.SETTLEMENT, None, 5),
+        (Screen.TRANSITION, "DS-EX-4", 5),  # 第二个对局没拍到编队界面
+        (Screen.BATTLE, None, 20),
+    )
+    assert last_formation(samples, samples[40]) == []
+    assert last_formation(samples, samples[10]) == samples[:5]
