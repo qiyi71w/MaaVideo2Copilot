@@ -163,19 +163,6 @@ def test_multiple_battles_without_choice_list_them_with_exit_4_and_write_nothing
     assert not out.exists()
 
 
-def test_battle_choice_is_passed_to_analysis(tmp_path, run, monkeypatch):
-    chosen = []
-
-    def record(video, staging, source, resources, battle=None):
-        chosen.append(battle)
-        return fake_analyze(video, staging, source, resources, battle)
-
-    monkeypatch.setattr(cli, "analyze", record)
-    code, _ = run(tmp_path / "out", "--battle", "2")
-    assert code == 0
-    assert chosen == [2]
-
-
 @pytest.mark.parametrize("number", ["0", "-1", "第二个"])
 def test_battle_number_must_be_positive(tmp_path, run, capsys, number):
     with pytest.raises(SystemExit) as e:

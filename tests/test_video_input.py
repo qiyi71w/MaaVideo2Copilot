@@ -96,11 +96,12 @@ def test_analyze_refuses_non_empty_output_dir(tmp_path, capsys):
     assert (out / "keep.txt").read_text() == "用户的文件"
 
 
-def test_scan_reports_a_cut_that_falls_between_two_scanned_frames(tmp_path):
-    # 每 3 帧取一帧（0、3、6、9），画面在第 4、5 帧之间突变：突变要算在第 6 帧上，不能因为没取第 4、5 帧而漏掉。
+def test_scan_reports_a_change_that_falls_between_two_scanned_frames(tmp_path):
+    # 每 3 帧取一帧（0、3、6、9）。只有第 4 帧不一样，取到的第 3、6 帧一模一样：只比较取到的帧会看不出变化，
+    # 逐帧比较才能把它算在第 6 帧上。
     a, b = np.full((180, 320, 3), 60, np.uint8), np.full((180, 320, 3), 180, np.uint8)
-    path = tmp_path / "cut.mp4"
-    write_video(path, [a] * 5 + [b] * 7)
+    path = tmp_path / "flash.mp4"
+    write_video(path, [a] * 4 + [b] + [a] * 7)
     video = Video(path)
     try:
         changes = [change for _, _, change in video.scan(3)]
