@@ -14,44 +14,69 @@ _VOID = {"img", "meta", "br", "hr", "input", "link"}
 
 
 class Page(HTMLParser):
-    """按元素 id 收集其中的文字和图片，另外收集整页的图片、链接和 id。"""
+    """按元素 id 收集其中的文字、图片、页内链接、表格行和各 class 的文字，另外收集整页的图片和链接。"""
 
     def __init__(self, text: str):
         super().__init__()
-        self.depth = 0
-        self.open: list[tuple[str, int]] = []
+        self.stack: list[tuple[str | None, list[str]]] = []  # 每层元素的 (id, class 列表)
         self.text: dict[str, str] = {}
         self.images: dict[str, list[str]] = {}
+        self.anchors: dict[str, list[str]] = {}
+        self.rows: dict[str, list[list[str]]] = {}
+        self.classes: dict[tuple[str, str], str] = {}  # (id, class) -> 这个 id 里带该 class 的元素的文字
         self.all_images: list[str] = []
         self.links: list[str] = []
+        self.row: list[str] | None = None
+        self.cell: str | None = None
         self.feed(text)
+
+    def _ids(self) -> list[str]:
+        return [element for element, _ in self.stack if element]
 
     def handle_starttag(self, tag, attrs):
         a = dict(attrs)
         if tag == "img":
             self.all_images.append(a["src"])
-            for element, _ in self.open:
+            for element in self._ids():
                 self.images[element].append(a["src"])
         if tag == "a":
             self.links.append(a["href"])
+            if a["href"].startswith("#"):
+                for element in self._ids():
+                    self.anchors[element].append(a["href"][1:])
+        if tag == "tr":
+            self.row = []
+        if tag == "td":
+            self.cell = ""
         if tag in _VOID:
             return
-        self.depth += 1
         if "id" in a:
-            self.open.append((a["id"], self.depth))
+            for store in (self.images, self.anchors, self.rows):
+                store[a["id"]] = []
             self.text[a["id"]] = ""
-            self.images[a["id"]] = []
+        self.stack.append((a.get("id"), (a.get("class") or "").split()))
 
     def handle_endtag(self, tag):
         if tag in _VOID:
             return
-        if self.open and self.open[-1][1] == self.depth:
-            self.open.pop()
-        self.depth -= 1
+        if tag == "td" and self.row is not None and self.cell is not None:
+            self.row.append(self.cell.strip())
+            self.cell = None
+        if tag == "tr" and self.row is not None:
+            for element in self._ids():
+                self.rows[element].append(self.row)
+            self.row = None
+        self.stack.pop()
 
     def handle_data(self, data):
-        for element, _ in self.open:
+        ids = self._ids()
+        for element in ids:
             self.text[element] += data
+            for _, classes in self.stack:
+                for c in classes:
+                    self.classes[element, c] = self.classes.get((element, c), "") + data
+        if self.cell is not None:
+            self.cell += data
 
 
 @pytest.fixture
@@ -71,17 +96,25 @@ def page(tmp_path, draft):
 
 def test_every_pending_item_shows_its_candidates_and_evidence(page, draft):
     for item in draft["pending"]:
-        text = page.text[item["id"]]
-        assert item["reason"] in text
-        if item["candidates"]:
-            for c in item["candidates"]:
-                assert json.dumps(c["value"], ensure_ascii=False) in text
-                assert (f"{c['confidence']:.2f}" if c["confidence"] is not None else "未给出") in text
-        else:
-            assert "没有候选" in text
-        assert [unquote(src) for src in page.images[item["id"]]] == [e["image"] for e in item["evidence"]]
+        pid = item["id"]
+        assert page.classes.get((pid, "pid")) == pid  # 页面上看得到 id，不只是锚点
+        assert item["reason"] in page.text[pid]
+        rows = page.rows[pid][1:] if item["candidates"] else page.rows[pid]  # 去掉表头
+        expected = [
+            (
+                json.dumps(c["value"], ensure_ascii=False),
+                f"{c['confidence']:.2f}" if c["confidence"] is not None else "未给出",
+            )
+            for c in item["candidates"]
+        ]
+        assert len(rows) == len(expected)
+        for (shown, confidence), (literal, wanted) in zip(rows, expected, strict=True):
+            assert shown.startswith(literal)
+            assert confidence == wanted
+        assert ("没有候选" in page.classes.get((pid, "none"), "")) == (not item["candidates"])
+        assert [unquote(src) for src in page.images[pid]] == [e["image"] for e in item["evidence"]]
         for e in item["evidence"]:
-            assert e["note"] in text
+            assert e["note"] in page.text[pid]
 
 
 def test_pending_items_name_the_field_they_point_to(page):
@@ -101,8 +134,15 @@ def test_timeline_lists_every_action_with_its_evidence_and_pending_links(page, d
     for i, items in enumerate(draft["evidence"]):
         assert [unquote(src) for src in page.images[f"a{i + 1}"]] == [e["image"] for e in items]
     assert "[5, 5]" in page.text["a3"]
-    assert "p2" in page.text["a3"]
-    assert {"#p1", "#p2", "#p3", "#p5"} <= set(page.links)
+    linked = {
+        f"a{int(item['pointer'].split('/')[2]) + 1}": item["id"]
+        for item in draft["pending"]
+        if item["pointer"].startswith("/actions/")
+    }
+    assert linked == {"a1": "p1", "a3": "p2", "a4": "p3", "a5": "p5"}
+    for i in range(len(draft["copilot"]["actions"])):
+        action = f"a{i + 1}"
+        assert [p for p in page.anchors[action] if p.startswith("p")] == ([linked[action]] if action in linked else [])
 
 
 def test_referenced_images_exist_and_links_resolve(tmp_path, page):
