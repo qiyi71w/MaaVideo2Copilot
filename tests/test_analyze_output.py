@@ -187,28 +187,20 @@ def test_without_hard_links_a_file_appearing_after_the_checks_is_not_overwritten
 
 
 @posix_only
-@pytest.mark.parametrize("replaced", [False, True], ids=["own-file", "replaced-by-someone-else"])
-def test_without_hard_links_a_failed_write_removes_only_the_file_it_created(tmp_path, run, monkeypatch, replaced):
+def test_without_hard_links_a_failed_write_names_the_partial_file_for_the_user_to_delete(tmp_path, run, monkeypatch):
     no_hard_links(monkeypatch)
     out = tmp_path / "out"
 
     class Failing(io.FileIO):
         def write(self, data):
-            if replaced:  # 写到一半时，别人在同一位置换上了自己的文件
-                (out / IMAGE).unlink()
-                (out / IMAGE).write_bytes(b"user")
             raise OSError(errno.ENOSPC, "No space left on device")
 
     monkeypatch.setattr(cli, "open", lambda fd, mode: Failing(fd, "w"), raising=False)
     code, stdout = run(out)
     assert code == 1
     assert "No space left on device" in stdout
-    left = {p.name: p.read_bytes() for p in out.iterdir()}  # 临时文件都清理掉了
-    if replaced:
-        [(name, content)] = left.items()  # 别人的文件没有删除，挪到了报错里写明的位置
-        assert content == b"user" and name in stdout
-    else:
-        assert left == {}
+    assert f"{out / IMAGE} 只写了一部分，请删掉它" in stdout
+    assert [p.name for p in out.iterdir()] == [IMAGE]  # 临时文件都清理掉了，写了一半的文件留给用户处理
 
 
 def test_multiple_battles_without_choice_list_them_with_exit_4_and_write_nothing(tmp_path, run, monkeypatch):

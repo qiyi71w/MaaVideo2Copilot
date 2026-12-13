@@ -117,40 +117,17 @@ def _write_new(path: Path, data: bytes, force: bool) -> None:
 
 
 def _create_new(path: Path, data: bytes) -> None:
-    """独占创建 path 并直接写入 data，path 已存在时抛出 FileExistsError。写到一半出错时用 _discard 清理。"""
+    """独占创建 path 并直接写入 data，path 已存在时抛出 FileExistsError。
+
+    写到一半出错时不删 path：这时 path 上的文件可能已经被别的程序换掉，而 FAT 上文件的编号在写入数据后会变，
+    认不准它是不是这次创建的。报错里写明 path，由用户删掉后重新运行。
+    """
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666)
-    created = os.fstat(fd)
     try:
         with open(fd, "wb") as f:
             f.write(data)
-    except BaseException as error:
-        problem = _discard(path, created)
-        if problem is not None and isinstance(error, OSError):
-            raise OSError(error.errno or errno.EIO, f"{error.strerror or error}；{problem}", str(path)) from error
-        raise
-
-
-def _discard(path: Path, created: os.stat_result) -> str | None:
-    """删掉 path 上这次创建、写了一半的文件。path 可能已经被别的程序换掉，不能按路径直接删：先把 path 上的文件
-    原子地改名到一个只有自己知道的名字，是这次创建的才删掉，不是的话不删。处理干净时返回 None，否则返回给用户看的说明。"""
-    left = f"写了一半的文件 {path} 没能删除，请手动删掉"
-    try:
-        fd, aside = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".failed")
-        os.close(fd)
-    except OSError:
-        return left
-    try:
-        os.replace(path, aside)
     except OSError as e:
-        Path(aside).unlink(missing_ok=True)
-        return None if isinstance(e, FileNotFoundError) else left
-    if not os.path.samestat(os.lstat(aside), created):
-        return f"写入时 {path} 被别的程序换成了另一个文件，没有删除它，已移到 {aside}"
-    try:
-        os.unlink(aside)
-    except OSError:
-        return f"写了一半的文件已移到 {aside}，没能删除，请手动删掉"
-    return None
+        raise OSError(e.errno or errno.EIO, f"{e.strerror or e}；{path} 只写了一部分，请删掉它再重新运行") from e
 
 
 def _serialize(copilot: dict) -> bytes:
