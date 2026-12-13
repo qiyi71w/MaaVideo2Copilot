@@ -88,6 +88,17 @@ def _is_rect(v: Any) -> bool:
     return isinstance(v, list) and len(v) == 4 and all(is_int(c) for c in v) and v[2] != 0 and v[3] != 0
 
 
+# 干员条目 requirements（练度要求）里各项的取值范围；-1 表示不作要求。module_level、potential 协议标明暂不支持，只要求是整数。
+_REQUIREMENTS = {
+    "elite": range(-1, 3),
+    "level": None,
+    "skill_level": range(-1, 11),
+    "module": range(-1, 6),
+    "module_level": None,
+    "potential": None,
+}
+
+
 def _check_oper(where: str, oper: Any) -> list[str]:
     if not isinstance(oper, dict):
         return [f"{where}：干员条目必须是对象"]
@@ -100,6 +111,17 @@ def _check_oper(where: str, oper: Any) -> list[str]:
     usage = oper.get("skill_usage")
     if not (is_int(usage) and 0 <= usage <= 3):
         issues.append(f"{where}：技能用法（skill_usage）必须是 0–3 的整数，现在是 {usage!r}")
+    if "skill_times" in oper and not (is_int(oper["skill_times"]) and oper["skill_times"] >= 1):
+        issues.append(f"{where}：技能使用次数（skill_times）必须是正整数，现在是 {oper['skill_times']!r}")
+    requirements = oper.get("requirements", {})
+    if not isinstance(requirements, dict):
+        issues.append(f"{where}：练度要求（requirements）必须是对象，现在是 {requirements!r}")
+        requirements = {}
+    for key, allowed in _REQUIREMENTS.items():
+        value = requirements.get(key)
+        if key in requirements and not (is_int(value) and (allowed is None or value in allowed)):
+            span = f" {allowed.start}–{allowed.stop - 1} 的" if allowed is not None else "一个"
+            issues.append(f"{where}：练度要求 requirements.{key} 必须是{span}整数，现在是 {value!r}")
     return issues
 
 

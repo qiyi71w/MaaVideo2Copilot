@@ -230,6 +230,31 @@ def test_multi_form_operator_passes_when_one_form_fits(tmp_path, draft, index, s
     assert json.loads(out.read_text("utf-8"))["actions"][index - 1]["name"] == "阿米娅"
 
 
+@pytest.mark.parametrize(
+    "field, value",
+    [
+        ("skill_times", "3"),
+        ("skill_times", 0),
+        ("requirements", "精二"),
+        ("requirements", {"elite": "2"}),
+    ],
+)
+def test_optional_oper_fields_must_follow_the_protocol(tmp_path, draft, field, value):
+    draft["copilot"]["opers"][0][field] = value
+    proc, out = finalize(tmp_path, draft)
+    assert proc.returncode == 5, proc.stdout
+    assert "/opers/0" in proc.stdout and field in proc.stdout
+    assert not out.exists()
+
+
+def test_valid_optional_oper_fields_are_kept(tmp_path, draft):
+    draft["copilot"]["opers"][0].update(skill_times=3, requirements={"elite": 2, "level": 90, "module": -1})
+    proc, out = finalize(tmp_path, draft)
+    assert proc.returncode == 0, proc.stdout
+    oper = json.loads(out.read_text("utf-8"))["opers"][0]
+    assert oper["skill_times"] == 3 and oper["requirements"] == {"elite": 2, "level": 90, "module": -1}
+
+
 def test_trait_lets_a_melee_operator_stand_on_a_ranged_tile(tmp_path, draft):
     # 歌蕾蒂娅是近战干员，钩索师的特性允许放置于远程位；[2, 0] 是远程位。
     action(draft, 3)["name"] = "歌蕾蒂娅"

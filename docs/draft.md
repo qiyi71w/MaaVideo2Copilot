@@ -105,7 +105,7 @@ mv2c finalize 草稿.json --out 作业.json
 - 必填字段：`stage_name`、`minimum_required`（MAA 版本号，例如 `v6.7.0`）；部署动作的 `name`、`location`、`direction`；其他动作类型的必填字段；
 - 动作类型和朝向必须是协议里的值（中英文写法都可以）；
 - `location` 必须是两个整数 `[列, 行]`；`rect`、`begin`、`end` 必须是四个整数 `[x, y, 宽, 高]`，宽和高不能为 0；`distance` 必须是两个数；
-- 干员表和群组里的每名干员都要写几技能（`skill`，1–3）和技能用法（`skill_usage`，0–3）；难度（`difficulty`）必须是 0–3；群组里至少要有一名干员；
+- 干员表和群组里的每名干员都要写几技能（`skill`，1–3）和技能用法（`skill_usage`，0–3）；写了技能使用次数（`skill_times`）的必须是正整数，写了练度要求（`requirements`）的必须是对象、其中各项是整数（`elite` −1–2、`skill_level` −1–10、`module` −1–5）；难度（`difficulty`）必须是 0–3；群组里至少要有一名干员；
 - 动作里不能有时机条件（`kills`、`costs`、`cost_changes`、`cooling`、`elapsed_time`、`pre_delay`）。
 
 按关卡地图和干员数据：
