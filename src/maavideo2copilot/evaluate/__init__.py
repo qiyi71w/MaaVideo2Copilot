@@ -2,7 +2,7 @@
 
 from maavideo2copilot.evaluate.compare import CATEGORIES, FIELDS, compare
 from maavideo2copilot.evaluate.manifest import Case, ManifestError, Sample, prepare
-from maavideo2copilot.evaluate.run import RESULT_FILE, evaluate, run_analyze, summary_lines
+from maavideo2copilot.evaluate.run import RESULT_FILE, OutputConflict, evaluate, run_analyze, summary_lines
 
 __all__ = [
     "CATEGORIES",
@@ -10,6 +10,7 @@ __all__ = [
     "RESULT_FILE",
     "Case",
     "ManifestError",
+    "OutputConflict",
     "Sample",
     "compare",
     "evaluate",

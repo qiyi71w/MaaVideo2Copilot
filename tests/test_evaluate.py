@@ -1,5 +1,7 @@
 """mv2c evaluate 的比较和汇总：合成的草稿和人写作业，analyze 用写出合成草稿的替身。"""
 
+import http.client
+import io
 import json
 from pathlib import Path
 from typing import Any
@@ -9,6 +11,8 @@ import pytest
 from fake_upstream import protocol_doc
 from maavideo2copilot.draft import parse_protocol
 from maavideo2copilot.evaluate import Case, ManifestError, Sample, compare, evaluate, prepare
+from maavideo2copilot.evaluate import manifest as manifest_module
+from maavideo2copilot.evaluate.run import OutputConflict
 
 PROTOCOL = parse_protocol(protocol_doc("v1"))
 RESOURCES = {"maa": "1" * 40, "gamedata": "2" * 40}
@@ -137,11 +141,30 @@ def test_several_possible_deletions_is_a_silent_order_error():
     assert result["compared"] is False
 
 
-def test_no_possible_deletion_is_a_silent_order_error():
+def test_no_possible_deletion_is_a_silent_order_error_and_skips_other_fields():
     # 多出来的是不能删的德克萨斯，带删除候选的塔露拉删掉后也对不上。
     draft = Draft(A, B, C).deletable(0)
     result = compare(draft.data, reference(A, C), PROTOCOL)
     assert counts(result, "order") == {"silent_error": 1}
+    assert result["compared"] is False
+    assert result["positions"] == []
+    for field in ("operator", "skill", "location", "direction"):
+        assert counts(result, field) == {}
+
+
+def test_swap_is_a_silent_order_error_even_with_a_deletion_candidate():
+    # 数量相同，最高候选把前两次部署对调了；待确认候选能让原位置一致，第 3 次带删除候选。
+    draft = (
+        Draft(B, A, C)
+        .field("/actions/1/name", B[0], A[0])
+        .field("/actions/1/location", B[1], A[1])
+        .field("/actions/2/name", A[0], B[0])
+        .field("/actions/2/location", A[1], B[1])
+        .deletable(2)
+    )
+    result = compare(draft.data, reference(A, B, C), PROTOCOL)
+    assert counts(result, "order") == {"silent_error": 1}
+    assert result["compared"] is True
 
 
 def test_swapped_deploys_are_a_silent_order_error():
@@ -160,6 +183,20 @@ def test_operator_with_correct_candidate_is_pending_hit_not_an_order_error():
         assert counts(result, field) == {"correct": 1}
 
 
+def test_missing_skill_without_its_own_pending_item_is_a_silent_error(tmp_path):
+    # 干员名没有候选：草稿的干员表里没有这次部署的条目，也就没有几技能的待确认项。
+    draft = Draft(A).field("/actions/1/name")
+    draft.data["copilot"]["actions"][1]["name"] = None
+    draft.data["copilot"]["opers"] = []
+    draft.data["generated_opers"] = []
+    result = compare(draft.data, reference(A, skills={"塔露拉": 2}), PROTOCOL)
+    assert counts(result, "operator") == {"pending_miss": 1}
+    assert counts(result, "skill") == {"silent_error": 1}
+    case = Case(sample("s1"), tmp_path / "s1.mp4", reference(A, skills={"塔露拉": 2}))
+    summary = evaluate([case], PROTOCOL, tmp_path / "out", fake_analyze({"s1": draft.data}), RESOURCES)
+    assert summary["zero_silent_errors"] is False
+
+
 def fake_analyze(drafts: dict[str, dict[str, Any] | int]):
     """analyze 的替身：按样本 id 写出草稿并返回 0，或者返回给定的非零退出码。"""
 
@@ -175,7 +212,7 @@ def fake_analyze(drafts: dict[str, dict[str, Any] | int]):
 
 
 def sample(sample_id: str) -> Sample:
-    return Sample(sample_id, f"{sample_id}.mp4", 1, 1, None, None, "合成样本", ())
+    return Sample(sample_id, f"{sample_id}.mp4", 1, 1, "BV1xx411c7mD", 1, "合成样本", ())
 
 
 def test_failed_analyze_breaks_zero_silent_errors(tmp_path):
@@ -191,6 +228,33 @@ def test_failed_analyze_breaks_zero_silent_errors(tmp_path):
 
     passing = evaluate(cases[:1], PROTOCOL, tmp_path / "again", fake_analyze({"ok": Draft(A).data}), RESOURCES)
     assert passing["zero_silent_errors"] is True
+
+    wrong = evaluate(cases[:1], PROTOCOL, tmp_path / "wrong", fake_analyze({"ok": Draft(B).data}), RESOURCES)
+    assert wrong["failed"] == []
+    assert wrong["silent_errors"] > 0
+    assert wrong["zero_silent_errors"] is False
+
+
+@pytest.mark.parametrize("link", ["samples", "samples/s1"])
+def test_linked_sample_directory_is_refused_before_any_analyze(tmp_path, link):
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "draft.json").write_text("keep", "utf-8")
+    out = tmp_path / "out"
+    (out / link).parent.mkdir(parents=True, exist_ok=True)
+    (out / link).symlink_to(outside, target_is_directory=True)
+    ran = []
+
+    def analyze(sample: Sample, video: Path, dest: Path) -> tuple[int, str]:
+        ran.append(sample.id)
+        return 1, ""
+
+    case = Case(sample("s1"), tmp_path / "s1.mp4", reference(A))
+    with pytest.raises(OutputConflict):
+        evaluate([case], PROTOCOL, out, analyze, RESOURCES)
+    assert ran == []
+    assert [p.name for p in outside.iterdir()] == ["draft.json"]
+    assert (outside / "draft.json").read_text("utf-8") == "keep"
 
 
 def write_manifest(tmp_path: Path, corrections: list[dict[str, Any]], labelled: dict[str, Any] | None = None) -> Path:
@@ -251,3 +315,29 @@ def test_correction_can_fill_a_skill_the_copilot_left_out(tmp_path):
         cases, PROTOCOL, tmp_path / "out", fake_analyze({"s1": Draft(A, skills={"塔露拉": 2}).data}), RESOURCES
     )
     assert counts(result["samples"][0], "skill") == {"correct": 1}
+
+
+@pytest.mark.parametrize("key", ["bv", "part"])
+def test_manifest_entry_without_public_identifier_is_rejected(tmp_path, key):
+    path = write_manifest(tmp_path, [])
+    data = json.loads(path.read_text("utf-8"))
+    del data["samples"][0][key]
+    path.write_text(json.dumps(data, ensure_ascii=False), "utf-8")
+    with pytest.raises(ManifestError, match=key):
+        prepare(path, tmp_path / "videos", PROTOCOL)
+
+
+def test_truncated_copilot_site_response_is_a_manifest_error(monkeypatch):
+    class Truncated(io.BytesIO):
+        def read(self, *args):
+            raise http.client.IncompleteRead(b'{"data"', 100)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+    monkeypatch.setattr(manifest_module.urllib.request, "urlopen", lambda *a, **k: Truncated())
+    with pytest.raises(ManifestError, match="111915"):
+        manifest_module.fetch_copilot(111915)

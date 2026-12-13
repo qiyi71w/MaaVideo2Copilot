@@ -1,6 +1,7 @@
 """样本清单：读取并检查清单，找到每个样本的视频，取得人写作业并应用标签更正。格式见 docs/evaluation.md。"""
 
 import copy
+import http.client
 import json
 import re
 import urllib.request
@@ -24,7 +25,7 @@ class ManifestError(Exception):
 
 @dataclass(frozen=True)
 class Correction:
-    pointer: str  # 人写作业内的 JSON Pointer，位置必须存在
+    pointer: str  # 人写作业内的 JSON Pointer；对象成员可以原来没有，数组元素必须已存在
     value: Any
     reason: str
 
@@ -35,8 +36,8 @@ class Sample:
     video: str  # 视频根目录下的相对路径，或者绝对路径
     battle: int
     copilot: int | str  # 作业站 id，或者本地作业文件（相对清单所在目录）
-    bv: str | None
-    part: int | None
+    bv: str
+    part: int
     notes: str
     corrections: tuple[Correction, ...]
 
@@ -50,19 +51,15 @@ class Case:
     reference: dict[str, Any]
 
 
-def _text(item: dict[str, Any], key: str, where: str, required: bool = True) -> str | None:
+def _text(item: dict[str, Any], key: str, where: str) -> str:
     value = item.get(key)
-    if value is None and not required:
-        return None
     if not isinstance(value, str) or not value.strip():
         raise ManifestError(f"{where} 的 {key} 必须是非空字符串")
     return value
 
 
-def _positive(item: dict[str, Any], key: str, where: str, required: bool = True) -> int | None:
+def _positive(item: dict[str, Any], key: str, where: str) -> int:
     value = item.get(key)
-    if value is None and not required:
-        return None
     if not is_int(value) or value < 1:
         raise ManifestError(f"{where} 的 {key} 必须是从 1 开始的整数")
     return value
@@ -100,8 +97,8 @@ def _sample(item: Any, n: int) -> Sample:
         video=_text(item, "video", where),
         battle=_positive(item, "battle", where),
         copilot=copilot,
-        bv=_text(item, "bv", where, required=False),
-        part=_positive(item, "part", where, required=False),
+        bv=_text(item, "bv", where),
+        part=_positive(item, "part", where),
         notes=_text(item, "notes", where),
         corrections=_corrections(item, where),
     )
@@ -142,7 +139,7 @@ def fetch_copilot(copilot_id: int) -> Any:
         with urllib.request.urlopen(request, timeout=30) as response:
             body = json.load(response)
         return json.loads(body["data"]["content"])
-    except (OSError, ValueError, KeyError, TypeError) as e:
+    except (OSError, http.client.HTTPException, ValueError, KeyError, TypeError) as e:
         raise ManifestError(f"取不到作业站的作业 {copilot_id}：{e}") from None
 
 

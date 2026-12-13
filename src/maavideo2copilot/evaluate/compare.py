@@ -6,7 +6,6 @@
 
 from collections import Counter
 from dataclasses import dataclass
-from math import comb
 from typing import Any
 
 from maavideo2copilot.draft.format import ACTION, DELETE, FIELD
@@ -189,11 +188,12 @@ def _order(tool: list[_ToolDeploy], ref: list[_RefDeploy]) -> tuple[list[str], s
         if deletable:
             note += f"，工具里带删除候选的只有 {len(deletable)} 个"
         return [SILENT_ERROR], note, None
-    if not deletable:
+    if n == m:
         tops, truths = [_key(t) for t in tool], [_key(r) for r in ref]
         if tops != truths and Counter(tops) == Counter(truths):
             return [SILENT_ERROR], "按干员和格子的最高候选能一一配对，但顺序与人写作业不同", tool
-        return [CORRECT], "", tool
+        if not deletable:
+            return [CORRECT], "", tool
     ways, deleted = _deletions(tool, ref)
     if ways == 1:
         actions = "、".join(str(tool[i].action) for i in deleted) or "无"
@@ -201,11 +201,8 @@ def _order(tool: list[_ToolDeploy], ref: list[_RefDeploy]) -> tuple[list[str], s
         return [PENDING_HIT] * len(deletable), f"删除候选只有一种可行的删法，删除的动作下标：{actions}", kept
     reason = "找不到" if ways == 0 else "有多种"
     note = f"{reason}从带删除候选的部署里删掉 {n - m} 个、使剩下的部署与人写作业逐位一致的删法"
-    if comb(len(deletable), n - m) == 1:
-        # 要删的个数只允许一种挑法（全删或全不删），对应关系仍然确定。
-        drop = n - m == len(deletable)
-        return [SILENT_ERROR], note, [t for t in tool if not (drop and t.deletable)]
-    return [SILENT_ERROR], note, None
+    # 数量相同时不用删，仍按位置比较其他字段；数量不同又定不下删哪几个时，部署对应不上。
+    return [SILENT_ERROR], note, tool if n == m else None
 
 
 def compare(draft: dict[str, Any], reference: dict[str, Any], protocol: CopilotProtocol) -> dict[str, Any]:
@@ -222,11 +219,8 @@ def compare(draft: dict[str, Any], reference: dict[str, Any], protocol: CopilotP
 
     positions = []
     for t, r in zip(aligned, ref, strict=True) if aligned is not None else ():
-        if t.skill is not None:
-            skill = _judge(t.skill, r.skill)
-        else:
-            # 草稿的干员表里没有这名干员（干员名没有候选），几技能要人在定稿前补上。
-            skill = PENDING_MISS if t.operator.pending is not None else SILENT_ERROR
+        # 草稿的干员表里没有这名干员（干员名没有候选）时，也就没有几技能的值和待确认项。
+        skill = _judge(t.skill, r.skill) if t.skill is not None else SILENT_ERROR
         results = {
             "operator": (t.operator.value, r.operator, _judge(t.operator, r.operator)),
             "skill": (t.skill.value if t.skill else None, r.skill, skill),

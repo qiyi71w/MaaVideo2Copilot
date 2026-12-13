@@ -24,7 +24,15 @@ from maavideo2copilot.analyze import (
     battle_list,
 )
 from maavideo2copilot.draft import DraftRejected, finalize_draft, load_protocol
-from maavideo2copilot.evaluate import RESULT_FILE, ManifestError, evaluate, prepare, run_analyze, summary_lines
+from maavideo2copilot.evaluate import (
+    RESULT_FILE,
+    ManifestError,
+    OutputConflict,
+    evaluate,
+    prepare,
+    run_analyze,
+    summary_lines,
+)
 from maavideo2copilot.observation import Source
 from maavideo2copilot.resources import UPSTREAMS, ResourceCache, ResourceError, open_resources
 
@@ -257,14 +265,19 @@ def _evaluate(args: argparse.Namespace) -> int:
     except OSError as e:
         print(f"错误：写不了输出目录 {out}：{e}")
         return EXIT_ERROR
-    result = evaluate(
-        cases,
-        protocol,
-        out,
-        functools.partial(run_analyze, force=args.force),
-        res.versions,
-        progress=lambda line: print(line, file=sys.stderr, flush=True),
-    )
+    try:
+        result = evaluate(
+            cases,
+            protocol,
+            out,
+            functools.partial(run_analyze, force=args.force),
+            res.versions,
+            progress=lambda line: print(line, file=sys.stderr, flush=True),
+        )
+    except OutputConflict as e:
+        print(f"错误：{e}")
+        print("没有运行评估。")
+        return EXIT_ERROR
     data = (json.dumps(result, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
     path = out / RESULT_FILE
     try:

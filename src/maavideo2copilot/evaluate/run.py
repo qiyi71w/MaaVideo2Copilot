@@ -29,14 +29,14 @@ CATEGORY_LABELS = {
 }
 
 
+class OutputConflict(Exception):
+    """输出目录里的样本目录不能写；消息是给用户看的原因。"""
+
+
 def run_analyze(sample: Sample, video: Path, out: Path, force: bool = False) -> tuple[int, str]:
     """在子进程里运行 mv2c analyze，进度照常输出到标准错误。"""
     argv = [sys.executable, "-m", "maavideo2copilot", "analyze", str(video), "--out", str(out)]
-    argv += ["--battle", str(sample.battle)]
-    if sample.bv is not None:
-        argv += ["--bv", sample.bv]
-    if sample.part is not None:
-        argv += ["--part", str(sample.part)]
+    argv += ["--battle", str(sample.battle), "--bv", sample.bv, "--part", str(sample.part)]
     if force:
         argv.append("--force")
     env = {**os.environ, "PYTHONIOENCODING": "utf-8"}
@@ -54,7 +54,14 @@ def evaluate(
     resources: dict[str, str],
     progress: Callable[[str], None] = lambda line: None,
 ) -> dict[str, Any]:
-    """逐个样本运行 analyze 并比较；analyze 返回非零的样本计为失败，不参与计数。"""
+    """逐个样本运行 analyze 并比较；analyze 返回非零的样本计为失败，不参与计数。
+
+    样本的输出目录在 out/samples/<id>；这两层里有符号链接时，在运行任何 analyze 之前抛 OutputConflict，
+    免得 analyze 经链接写到输出目录以外。
+    """
+    for path in (out / SAMPLES_DIR, *(out / SAMPLES_DIR / case.sample.id for case in cases)):
+        if path.is_symlink():
+            raise OutputConflict(f"输出目录里的 {path} 是符号链接；评估只写在输出目录里，不经过链接写入")
     totals = {f: dict.fromkeys(CATEGORIES, 0) for f in FIELDS}
     samples: list[dict[str, Any]] = []
     failed: list[dict[str, Any]] = []
