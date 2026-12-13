@@ -1,0 +1,63 @@
+# 开发
+
+## 环境
+
+依赖用 [uv](https://docs.astral.sh/uv/) 管理。在仓库根目录：
+
+```bash
+uv sync                      # 按 uv.lock 建立 .venv，包含开发依赖
+uv run mv2c --help           # 从源码运行命令行
+```
+
+增减依赖用 `uv add <包>`（开发依赖加 `--dev`），并提交更新后的 `uv.lock`。
+
+## 测试
+
+测试用 pytest：
+
+```bash
+uv run pytest                          # 全部测试
+uv run pytest tests/test_resources.py  # 单个文件
+uv run pytest -k unreachable           # 按名字筛选
+```
+
+测试不访问网络，也不依赖游戏数据、模型或真实视频。资源相关的测试在本机启动一个假上游 HTTP 服务（`tests/fake_upstream.py`），里面只放合成的小文件，并通过下面的环境变量把工具指向它。视频输入的测试用合成画面，或者用 OpenCV 现场写出的小视频。
+
+| 环境变量 | 默认值 | 用途 |
+|---|---|---|
+| `MV2C_CACHE_DIR` | 系统的用户缓存目录 | 资源缓存的位置 |
+| `MV2C_GITHUB_API` | `https://api.github.com` | 把分支解析成提交 SHA 的接口地址 |
+| `MV2C_GITHUB_RAW` | `https://raw.githubusercontent.com` | 按提交 SHA 下载文件的地址 |
+
+上游地址必须是 HTTPS；只有本机回环地址（`localhost`、`127.0.0.1` 等）允许用 HTTP，供测试使用。
+
+## 对照真实上游检查
+
+假上游证明不了真实仓库的路径和文件格式没有变化。改动资源相关代码后，用一个临时缓存目录对照真实上游跑一遍：
+
+```bash
+export MV2C_CACHE_DIR="$(mktemp -d)"
+uv run mv2c resources update
+uv run mv2c resources status
+```
+
+然后在 Python 里用 `maavideo2copilot.resources.open_resources()` 逐项取一遍关卡地图、干员数据、技能、模型和协议文档。
+
+## 用真实视频检查识别
+
+识别部分（画面状态、HUD 读数、信息面板和编队界面的文字、朝向选择 UI、格子投影和检测器）的仓库内测试只覆盖投影公式、黑边裁剪、读数序列的处理、把读到的文字对到合成的干员数据上，以及在合成的朝向选择 UI 画面上判断朝向。视频准入（对局切分、开局检查、跳剪）的测试用合成的准入观测序列；`analyze/admission.py` 开头的跳剪阈值按原型视频上实测的正常画面差异定下，HUD 读数断开的门槛按评估视频上技能特效的误判和原型视频上人为剪辑前后的读数定下，击杀数误读的 1 秒窗口按评估视频上伤害数字误读到读回原值的最长间隔定下（短于 1 秒会漏掉一部分误读），暂停的亮度阈值还没有在带暂停的真实视频上核对过。`analyze/deploy.py` 把相邻读数间隔不超过 0.5 秒、一路变小的费用读数算作同一次骤降，依据是评估视频上一次部署期间扫描读到了递减动画的中间值（20 → 11 → 2）；`analyze/screen.py` 给只有一个字宽的干员名左右补边，依据是评估视频上“芬”不补边会读成“共”。改动识别代码后，用本地的通关视频跑一遍，并打开输出目录里的证据图，核对格子网格是否与地块对齐、所选格子是否与干员位置一致、信息面板上框出的文字和草稿里的干员、几技能是否一致、朝向证据图上标出的方向和画面上的箭头是否一致。改动准入判定后，至少再确认完整的通关视频仍然返回 0，并用剪掉一段、从中途开始、两段拼接的剪辑分别确认返回 3、3、4：
+
+```bash
+uv run mv2c analyze 通关视频.mp4 --out "$(mktemp -d)/out"
+```
+
+视频和截图都不放进仓库。
+
+## 代码布局
+
+- `src/maavideo2copilot/cli.py`：命令行入口 `mv2c`
+- `src/maavideo2copilot/resources/`：资源缓存。`upstream.py` 定义两个上游和下载方式，`cache.py` 管理固定版本和缓存目录，`data.py` 提供关卡、干员、技能和模型的查询，`validate.py` 检查下载的文件
+- `src/maavideo2copilot/analyze/`：`mv2c analyze` 的识别流水线。`video.py` 裁黑边、检查画幅并缩放到 1280×720，扫描时逐帧计算相邻两帧的整体差异，`screen.py` 判定画面状态并读取费用、击杀数、倍速、关卡标题、信息面板和编队界面的文字，`admission.py` 是视频准入：切分对局、标出暂停、检查开局和跳剪、按 `--battle` 选定对局，`ocr.py`、`detector.py` 封装文字识别和干员检测模型，`identity.py` 把读到的干员名、技能名和等级对到干员数据上，`projection.py` 把格子投影到画面上，`direction_ui.py` 找朝向选择 UI，`direction.py` 按菱形箭头和攻击范围高亮判断朝向（阈值都集中在 `DirectionThresholds`：亮白和橙色像素的颜色范围、选定方向和降噪的像素数、范围高亮的判定、把握的上限和候选下限），`deploy.py` 识别部署、格子和朝向，`evidence.py` 画证据图，`pipeline.py` 把这些串起来生成部署观测和草稿，`report.py` 只读草稿，把它写成离线的 HTML 报告
+- `src/maavideo2copilot/evaluate/`：`mv2c evaluate`。`manifest.py` 读样本清单、取人写作业并应用标签更正，`compare.py` 按[比较规则](evaluation.md#比较规则)比较一份草稿和人写作业，`run.py` 逐个样本运行 analyze 并汇总
+- `eval/samples.json`：核对过的配对样本清单，用法见[评估](evaluation.md)
+- `tests/`：pytest 测试

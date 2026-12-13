@@ -1,0 +1,207 @@
+"""样本清单：读取并检查清单，找到每个样本的视频，取得人写作业并应用标签更正。格式见 docs/evaluation.md。"""
+
+import copy
+import http.client
+import json
+import re
+import urllib.request
+from collections.abc import Callable
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from maavideo2copilot.draft.finalize import locate
+from maavideo2copilot.draft.protocol import CopilotProtocol, is_int
+from maavideo2copilot.evaluate.compare import InvalidReference, reference_deploys
+
+COPILOT_SITE = "https://prts.maa.plus/copilot/get/{id}"
+_SAMPLE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
+_INDEX = re.compile(r"0|[1-9][0-9]*")
+
+
+class ManifestError(Exception):
+    """清单或人写作业有问题，评估没有开始；消息是给用户看的原因。"""
+
+
+@dataclass(frozen=True)
+class Correction:
+    pointer: str  # 人写作业内的 JSON Pointer；对象成员可以原来没有，数组元素必须已存在
+    value: Any
+    reason: str
+
+
+@dataclass(frozen=True)
+class Sample:
+    id: str
+    video: str  # 视频根目录下的相对路径，或者绝对路径
+    battle: int
+    copilot: int | str  # 作业站 id，或者本地作业文件（相对清单所在目录）
+    bv: str
+    part: int
+    notes: str
+    corrections: tuple[Correction, ...]
+
+
+@dataclass(frozen=True)
+class Case:
+    """准备好的样本：视频路径和应用过标签更正的人写作业。"""
+
+    sample: Sample
+    video: Path
+    reference: dict[str, Any]
+
+
+def _text(item: dict[str, Any], key: str, where: str) -> str:
+    value = item.get(key)
+    if not isinstance(value, str) or not value.strip():
+        raise ManifestError(f"{where} 的 {key} 必须是非空字符串")
+    return value
+
+
+def _positive(item: dict[str, Any], key: str, where: str) -> int:
+    value = item.get(key)
+    if not is_int(value) or value < 1:
+        raise ManifestError(f"{where} 的 {key} 必须是从 1 开始的整数")
+    return value
+
+
+def _corrections(item: dict[str, Any], where: str) -> tuple[Correction, ...]:
+    raw = item.get("corrections", [])
+    if not isinstance(raw, list):
+        raise ManifestError(f"{where} 的 corrections 必须是列表")
+    result = []
+    for n, c in enumerate(raw, 1):
+        at = f"{where} 的第 {n} 条标签更正"
+        if not isinstance(c, dict) or "value" not in c:
+            raise ManifestError(f"{at} 必须是含 pointer、value、reason 的对象")
+        pointer = _text(c, "pointer", at)
+        if not pointer.startswith("/"):
+            raise ManifestError(f"{at} 的 pointer 必须是以 / 开头的 JSON Pointer")
+        result.append(Correction(pointer, c["value"], _text(c, "reason", at)))
+    return tuple(result)
+
+
+def _sample(item: Any, n: int) -> Sample:
+    where = f"第 {n} 个样本"
+    if not isinstance(item, dict):
+        raise ManifestError(f"{where} 必须是 JSON 对象")
+    sample_id = _text(item, "id", where)
+    if not _SAMPLE_ID.fullmatch(sample_id):
+        raise ManifestError(f"{where} 的 id 只能用字母、数字、点、下划线和连字符，并以字母或数字开头：{sample_id}")
+    where = f"样本 {sample_id}"
+    copilot = item.get("copilot")
+    if not ((is_int(copilot) and copilot > 0) or (isinstance(copilot, str) and copilot.strip())):
+        raise ManifestError(f"{where} 的 copilot 必须是作业站 id（正整数）或本地作业文件的路径")
+    return Sample(
+        id=sample_id,
+        video=_text(item, "video", where),
+        battle=_positive(item, "battle", where),
+        copilot=copilot,
+        bv=_text(item, "bv", where),
+        part=_positive(item, "part", where),
+        notes=_text(item, "notes", where),
+        corrections=_corrections(item, where),
+    )
+
+
+def parse_manifest(text: str) -> list[Sample]:
+    try:
+        data = json.loads(text)
+    except ValueError as e:
+        raise ManifestError(f"清单不是合法的 JSON：{e}") from None
+    if not isinstance(data, dict) or not isinstance(data.get("samples"), list) or not data["samples"]:
+        raise ManifestError("清单必须是含非空 samples 列表的 JSON 对象")
+    samples = [_sample(item, n) for n, item in enumerate(data["samples"], 1)]
+    seen: set[str] = set()
+    for s in samples:
+        if s.id in seen:
+            raise ManifestError(f"样本 id 重复：{s.id}")
+        seen.add(s.id)
+    return samples
+
+
+def resolve_video(sample: Sample, root: Path | None) -> Path:
+    path = Path(sample.video).expanduser()
+    if path.is_absolute():
+        return path
+    if root is None:
+        raise ManifestError(
+            f"样本 {sample.id} 的视频 {sample.video} 不是绝对路径，需要用 --video-root 或环境变量 MV2C_VIDEO_ROOT 指定视频根目录"
+        )
+    return root / path
+
+
+def fetch_copilot(copilot_id: int) -> Any:
+    """从作业站取作业；作业 JSON 以字符串形式放在响应的 data.content 里。"""
+    url = COPILOT_SITE.format(id=copilot_id)
+    request = urllib.request.Request(url, headers={"User-Agent": "MaaVideo2Copilot"})
+    try:
+        with urllib.request.urlopen(request, timeout=30) as response:
+            body = json.load(response)
+        return json.loads(body["data"]["content"])
+    except (OSError, http.client.HTTPException, ValueError, KeyError, TypeError) as e:
+        raise ManifestError(f"取不到作业站的作业 {copilot_id}：{e}") from None
+
+
+def _read_copilot(path: Path) -> Any:
+    try:
+        return json.loads(path.read_text("utf-8"))
+    except (OSError, ValueError) as e:
+        raise ManifestError(f"读不到作业文件 {path}：{e}") from None
+
+
+def _container(doc: Any, pointer: str) -> Any:
+    if pointer == "":
+        return doc
+    target = locate(doc, pointer)
+    return None if target is None else target[0][target[1]]
+
+
+def apply_corrections(copilot: Any, corrections: tuple[Correction, ...]) -> Any:
+    """返回应用了标签更正的副本：把每条更正的 value 写到 pointer 指向的位置。
+
+    pointer 指向对象的成员时，成员可以原来没有（例如补上干员表里没写的 skill）；指向数组元素时，元素必须已存在。
+    """
+    corrected = copy.deepcopy(copilot)
+    for c in corrections:
+        parent_pointer, _, last = c.pointer.rpartition("/")
+        key: Any = last.replace("~1", "/").replace("~0", "~")
+        parent = _container(corrected, parent_pointer)
+        if isinstance(parent, list) and _INDEX.fullmatch(key) and int(key) < len(parent):
+            key = int(key)
+        elif not isinstance(parent, dict):
+            raise ManifestError(f"标签更正指向的位置在人写作业里不存在：{c.pointer}")
+        parent[key] = copy.deepcopy(c.value)
+    return corrected
+
+
+def prepare(
+    manifest: Path,
+    video_root: Path | None,
+    protocol: CopilotProtocol,
+    fetch: Callable[[int], Any] = fetch_copilot,
+) -> list[Case]:
+    """读清单，找到各样本的视频，取得人写作业并应用标签更正；有任何问题都在运行 analyze 之前报出。"""
+    try:
+        text = manifest.read_text("utf-8")
+    except (OSError, UnicodeDecodeError) as e:
+        raise ManifestError(f"读不到样本清单 {manifest}：{e}") from None
+    cases = []
+    for sample in parse_manifest(text):
+        video = resolve_video(sample, video_root)
+        if not video.is_file():
+            raise ManifestError(f"样本 {sample.id} 的视频文件不存在：{video}")
+        if isinstance(sample.copilot, int):
+            raw = fetch(sample.copilot)
+        else:
+            raw = _read_copilot(manifest.parent / Path(sample.copilot).expanduser())
+        try:
+            reference = apply_corrections(raw, sample.corrections)
+        except ManifestError as e:
+            raise ManifestError(f"样本 {sample.id}：{e}") from None
+        try:
+            reference_deploys(reference, protocol)
+        except InvalidReference as e:
+            raise ManifestError(f"样本 {sample.id} 的人写作业不能用来比较：{e}") from None
+        cases.append(Case(sample, video, reference))
+    return cases

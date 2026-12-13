@@ -1,0 +1,179 @@
+"""报告：用草稿夹具写出 report.html，只看页面上显示的文字、引用的图片和页内链接。"""
+
+import json
+from html.parser import HTMLParser
+from pathlib import Path
+from urllib.parse import unquote
+
+import pytest
+
+from maavideo2copilot.analyze.report import REPORT_FILE, write_report
+
+FIXTURE = Path(__file__).parent / "fixtures" / "draft_report.json"
+_VOID = {"img", "meta", "br", "hr", "input", "link"}
+
+
+class Page(HTMLParser):
+    """按元素 id 收集其中的文字、图片、页内链接、表格行和各 class 的文字，另外收集整页的图片和链接。"""
+
+    def __init__(self, text: str):
+        super().__init__()
+        self.stack: list[tuple[str | None, list[str]]] = []  # 每层元素的 (id, class 列表)
+        self.text: dict[str, str] = {}
+        self.images: dict[str, list[str]] = {}
+        self.anchors: dict[str, list[str]] = {}
+        self.rows: dict[str, list[list[str]]] = {}
+        self.classes: dict[tuple[str, str], str] = {}  # (id, class) -> 这个 id 里带该 class 的元素的文字
+        self.all_images: list[str] = []
+        self.links: list[str] = []
+        self.row: list[str] | None = None
+        self.cell: str | None = None
+        self.feed(text)
+
+    def _ids(self) -> list[str]:
+        return [element for element, _ in self.stack if element]
+
+    def handle_starttag(self, tag, attrs):
+        a = dict(attrs)
+        if tag == "img":
+            self.all_images.append(a["src"])
+            for element in self._ids():
+                self.images[element].append(a["src"])
+        if tag == "a":
+            self.links.append(a["href"])
+            if a["href"].startswith("#"):
+                for element in self._ids():
+                    self.anchors[element].append(a["href"][1:])
+        if tag == "tr":
+            self.row = []
+        if tag == "td":
+            self.cell = ""
+        if tag in _VOID:
+            return
+        if "id" in a:
+            for store in (self.images, self.anchors, self.rows):
+                store[a["id"]] = []
+            self.text[a["id"]] = ""
+        self.stack.append((a.get("id"), (a.get("class") or "").split()))
+
+    def handle_endtag(self, tag):
+        if tag in _VOID:
+            return
+        if tag == "td" and self.row is not None and self.cell is not None:
+            self.row.append(self.cell.strip())
+            self.cell = None
+        if tag == "tr" and self.row is not None:
+            for element in self._ids():
+                self.rows[element].append(self.row)
+            self.row = None
+        self.stack.pop()
+
+    def handle_data(self, data):
+        ids = self._ids()
+        for element in ids:
+            self.text[element] += data
+            for _, classes in self.stack:
+                for c in classes:
+                    self.classes[element, c] = self.classes.get((element, c), "") + data
+        if self.cell is not None:
+            self.cell += data
+
+
+@pytest.fixture
+def draft():
+    return json.loads(FIXTURE.read_text("utf-8"))
+
+
+@pytest.fixture
+def page(tmp_path, draft):
+    """像 analyze 的输出目录一样：证据图和报告放在同一层。"""
+    for items in draft["evidence"]:
+        for item in items:
+            (tmp_path / item["image"]).write_bytes(b"jpeg")
+    assert write_report(tmp_path, draft) == REPORT_FILE
+    return Page((tmp_path / REPORT_FILE).read_text("utf-8"))
+
+
+def test_every_pending_item_shows_its_candidates_and_evidence(page, draft):
+    for item in draft["pending"]:
+        pid = item["id"]
+        assert page.classes.get((pid, "pid")) == pid  # 页面上看得到 id，不只是锚点
+        assert item["reason"] in page.text[pid]
+        rows = page.rows[pid][1:] if item["candidates"] else page.rows[pid]  # 去掉表头
+        expected = [
+            (
+                json.dumps(c["value"], ensure_ascii=False),
+                f"{c['confidence']:.2f}" if c["confidence"] is not None else "未给出",
+            )
+            for c in item["candidates"]
+        ]
+        assert len(rows) == len(expected)
+        for (shown, confidence), (literal, wanted) in zip(rows, expected, strict=True):
+            assert shown.startswith(literal)
+            assert confidence == wanted
+        assert ("没有候选" in page.classes.get((pid, "none"), "")) == (not item["candidates"])
+        assert [unquote(src) for src in page.images[pid]] == [e["image"] for e in item["evidence"]]
+        for e in item["evidence"]:
+            assert e["note"] in page.text[pid]
+
+
+def test_pending_items_name_the_field_they_point_to(page):
+    assert "第 3 个动作（部署 德克萨斯，格子 [5, 5]）的干员" in page.text["p2"]
+    assert "第 4 个动作（部署 冻河，格子 [4, 4]）的朝向" in page.text["p3"]
+    assert "干员表第 2 项（德克萨斯）的几技能" in page.text["p4"]
+    assert "第 5 个动作（部署 德克萨斯，格子 [6, 5]）：保留还是删除" in page.text["p5"]
+
+
+def test_new_kind_of_evidence_is_shown_without_special_handling(page):
+    assert "新的证据说明：部署后干员的剪影" in page.text["p3"]
+    assert "deploy-03-silhouette.jpg" in page.images["p3"]
+    assert "deploy-03-silhouette.jpg" in page.images["a4"]
+
+
+def test_timeline_lists_every_action_with_its_evidence_and_pending_links(page, draft):
+    for i, items in enumerate(draft["evidence"]):
+        assert [unquote(src) for src in page.images[f"a{i + 1}"]] == [e["image"] for e in items]
+    assert "[5, 5]" in page.text["a3"]
+    linked = {
+        f"a{int(item['pointer'].split('/')[2]) + 1}": item["id"]
+        for item in draft["pending"]
+        if item["pointer"].startswith("/actions/")
+    }
+    assert linked == {"a1": "p1", "a3": "p2", "a4": "p3", "a5": "p5"}
+    for i in range(len(draft["copilot"]["actions"])):
+        action = f"a{i + 1}"
+        assert [p for p in page.anchors[action] if p.startswith("p")] == ([linked[action]] if action in linked else [])
+
+
+def test_referenced_images_exist_and_links_resolve(tmp_path, page):
+    assert page.all_images
+    for src in page.all_images:
+        assert (tmp_path / unquote(src)).is_file()
+    for href in page.links:
+        if href.startswith("#"):
+            assert href[1:] in page.text
+        else:
+            assert (tmp_path / unquote(href)).is_file()
+
+
+def test_text_from_the_video_is_escaped(page):
+    # 面板上读到的文字原样显示，不会变成页面里的标签
+    assert "「<b>德克萨斯</b>」" in page.text["p2"]
+
+
+def test_battle_information_and_resource_versions(page, draft):
+    info = page.text["battle"]
+    for value in (draft["resources"]["maa"], draft["resources"]["gamedata"], "sample.mp4", "BV1xx411c7mD", "示例作者"):
+        assert value in info
+    assert "0:11.4–1:47.8" in info
+    assert "突袭" in info
+
+
+@pytest.mark.parametrize("pending", [True, False], ids=["with-pending", "without-pending"])
+def test_guide_gives_a_finalize_command_that_runs_where_the_report_is(tmp_path, draft, pending):
+    # 草稿和报告在同一个输出目录里；命令只写文件名，所以要说明在这个目录里运行。
+    if not pending:
+        draft["pending"] = []
+    write_report(tmp_path, draft)
+    guide = Page((tmp_path / REPORT_FILE).read_text("utf-8")).text["guide"]
+    assert "在这份报告所在的目录里运行 mv2c finalize draft.json --out 作业.json" in guide

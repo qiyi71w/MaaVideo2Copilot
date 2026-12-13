@@ -1,0 +1,231 @@
+"""在一组固定 SHA 上查询关卡地图、干员、技能和模型。"""
+
+import json
+from dataclasses import dataclass
+from functools import cached_property
+from pathlib import Path
+from typing import Any
+
+from maavideo2copilot.resources import upstream as up
+from maavideo2copilot.resources import validate
+from maavideo2copilot.resources.cache import ResourceCache
+from maavideo2copilot.resources.errors import ResourceError, UnknownOperator
+
+# 地图格子的 buildableType 允许的干员 position：1 近战位，2 远程位，3 两种都可以；其他值不可部署。
+BUILDABLE_POSITIONS: dict[int, frozenset[str]] = {
+    1: frozenset({"MELEE"}),
+    2: frozenset({"RANGED"}),
+    3: frozenset({"MELEE", "RANGED"}),
+}
+# 职业特性里写明可以额外放置的位置，例如钩索师、推击手是近战干员，特性写着“可以放置于远程位”。
+_TRAIT_POSITIONS = {"可以放置于远程位": "RANGED", "可以放置于近战位": "MELEE"}
+
+
+@dataclass(frozen=True)
+class StageInfo:
+    stage_id: str  # 如 act56side_ex04#f#（突袭）
+    level_id: str
+    code: str  # 关卡代号，如 DS-EX-4；普通和突袭共用
+    name: str
+    width: int
+    height: int
+    filename: str
+
+
+@dataclass(frozen=True)
+class StageMap:
+    info: StageInfo
+    width: int
+    height: int
+    # tiles[行][列]，行号自上而下；每格含 buildableType、heightType、tileKey 等字段。
+    tiles: list[list[dict[str, Any]]]
+    # view[0] 常规机位，view[1] 侧视机位。
+    view: list[list[float]]
+
+
+@dataclass(frozen=True)
+class Operator:
+    char_id: str
+    name: str
+    position: str  # MELEE / RANGED
+    profession: str
+    range_ids: tuple[str, ...]  # 按精英阶段排列
+    trait_positions: frozenset[str] = frozenset()  # 职业特性额外允许放置的位置
+
+    @property
+    def tile_positions(self) -> frozenset[str]:
+        """能放置的格子对应的 position：自己的 position，加上职业特性额外允许的。和 BUILDABLE_POSITIONS 比对。"""
+        return frozenset({self.position} - {""}) | self.trait_positions
+
+
+@dataclass(frozen=True)
+class Skill:
+    skill_id: str
+    name: str
+
+
+@dataclass(frozen=True)
+class OcrModels:
+    det: Path
+    rec: Path
+    keys: Path
+
+
+def _load_json(path: Path) -> Any:
+    with path.open("rb") as f:
+        return json.load(f)
+
+
+class Resources:
+    """一组固定 SHA 上的资源。文件按需从缓存取，缺失时下载。"""
+
+    def __init__(self, cache: ResourceCache, maa_sha: str, gamedata_sha: str):
+        self._cache = cache
+        self.maa_sha = maa_sha
+        self.gamedata_sha = gamedata_sha
+
+    @property
+    def versions(self) -> dict[str, str]:
+        return {up.MAA.key: self.maa_sha, up.GAMEDATA.key: self.gamedata_sha}
+
+    def _maa(self, rel: str, check: validate.Validator) -> Path:
+        return self._cache.fetch(up.MAA, self.maa_sha, rel, check)
+
+    def _gamedata(self, rel: str, check: validate.Validator) -> Path:
+        return self._cache.fetch(up.GAMEDATA, self.gamedata_sha, rel, check)
+
+    @cached_property
+    def _stages(self) -> list[StageInfo]:
+        return [
+            StageInfo(
+                stage_id=e["stageId"],
+                level_id=e["levelId"],
+                code=e["code"],
+                name=e["name"],
+                width=e["width"],
+                height=e["height"],
+                filename=e["filename"],
+            )
+            for e in _load_json(self._maa(up.STAGE_INDEX, validate.stage_index)).values()
+        ]
+
+    def find_stages(self, query: str) -> list[StageInfo]:
+        """按关卡 id（stageId）或关卡代号查关卡。同一代号通常对应普通和突袭两关。"""
+        return [s for s in self._stages if query in (s.stage_id, s.code)]
+
+    def stages(self) -> list[StageInfo]:
+        """关卡总表里的全部关卡。"""
+        return list(self._stages)
+
+    def stage_map(self, stage: StageInfo) -> StageMap:
+        data = _load_json(self._maa(up.TILE_DIR + stage.filename, validate.stage_map))
+        return StageMap(info=stage, width=data["width"], height=data["height"], tiles=data["tiles"], view=data["view"])
+
+    @cached_property
+    def _battle_data(self) -> dict[str, Any]:
+        return _load_json(self._maa(up.BATTLE_DATA, validate.battle_data))
+
+    def operator_names(self) -> list[str]:
+        """干员数据里全部干员的名字，不重复。"""
+        chars = self._battle_data["chars"]
+        return list(dict.fromkeys(c["name"] for char_id, c in chars.items() if char_id.startswith("char_")))
+
+    def operators(self, name: str) -> list[Operator]:
+        """按名字查干员；同名的不同形态（如阿米娅的几种职业）都会返回。职业特性额外允许的位置取自游戏数据的
+        职业描述，游戏数据里没有这名干员时不算。"""
+        return [
+            Operator(
+                char_id=char_id,
+                name=c["name"],
+                position=c.get("position", ""),
+                profession=c.get("profession", ""),
+                range_ids=tuple(c["rangeId"]),
+                trait_positions=self._trait_positions(char_id),
+            )
+            for char_id, c in self._battle_data["chars"].items()
+            if c["name"] == name and char_id.startswith("char_")
+        ]
+
+    def _trait_positions(self, char_id: str) -> frozenset[str]:
+        description = self._characters.get(char_id, {}).get("description")
+        if not isinstance(description, str):
+            return frozenset()
+        return frozenset(p for text, p in _TRAIT_POSITIONS.items() if text in description)
+
+    def attack_range(self, range_id: str) -> tuple[tuple[int, int], ...]:
+        """攻击范围表中的一项：相对干员所在格的格子偏移，按干员朝右时给出。"""
+        try:
+            cells = self._battle_data["ranges"][range_id]
+        except KeyError:
+            raise ResourceError(f"攻击范围表里没有 {range_id}") from None
+        return tuple((dx, dy) for dx, dy in cells)
+
+    @cached_property
+    def _characters(self) -> dict[str, Any]:
+        chars = dict(_load_json(self._gamedata(up.CHARACTER_TABLE, validate.character_table)))
+        chars.update(_load_json(self._gamedata(up.CHAR_PATCH_TABLE, validate.char_patch_table))["patchChars"])
+        return chars
+
+    @cached_property
+    def _skill_table(self) -> dict[str, Any]:
+        return _load_json(self._gamedata(up.SKILL_TABLE, validate.skill_table))
+
+    def _character(self, char_id: str) -> dict[str, Any]:
+        try:
+            return self._characters[char_id]
+        except KeyError:
+            raise UnknownOperator(f"游戏数据里没有干员 {char_id}") from None
+
+    def skills(self, char_id: str) -> list[Skill]:
+        """干员的技能列表，按一技能、二技能……排列。"""
+        result = []
+        for entry in self._character(char_id)["skills"]:
+            skill_id = entry.get("skillId")
+            if skill_id is None:
+                continue
+            levels = self._skill_table.get(skill_id, {}).get("levels") or []
+            if not levels:
+                raise ResourceError(f"技能表里没有 {char_id} 的技能 {skill_id}")
+            result.append(Skill(skill_id=skill_id, name=levels[0]["name"]))
+        return result
+
+    def max_levels(self, char_id: str) -> tuple[int, ...]:
+        """干员各精英阶段的等级上限，按精英 0、精英 1……排列。"""
+        return tuple(phase["maxLevel"] for phase in self._character(char_id)["phases"])
+
+    def detector_model(self) -> Path:
+        """干员检测器 operators_det.onnx。"""
+        return self._maa(up.DETECTOR_MODEL, validate.onnx_model)
+
+    def ocr_models(self) -> OcrModels:
+        """PaddleOCR 的检测模型、识别模型和识别字典。"""
+        return OcrModels(
+            det=self._maa(up.OCR_DET_MODEL, validate.onnx_model),
+            rec=self._maa(up.OCR_REC_MODEL, validate.onnx_model),
+            keys=self._maa(up.OCR_KEYS, validate.ocr_keys),
+        )
+
+    def elite_icons(self) -> tuple[Path, ...]:
+        """MAA 的精英化图标模板（PNG），按精英 0、1、2 排列。"""
+        return tuple(self._maa(rel, validate.icon) for rel in up.ELITE_ICONS)
+
+    def copilot_protocol(self) -> str:
+        """MAA 作业协议文档（Markdown）。"""
+        return self._maa(up.COPILOT_PROTOCOL, validate.text).read_text("utf-8")
+
+
+def open_resources(
+    maa_sha: str | None = None,
+    gamedata_sha: str | None = None,
+    cache: ResourceCache | None = None,
+) -> Resources:
+    """按给定的完整 SHA 取资源；不给时用清单里固定的版本，还没有清单就先固定到上游最新提交。"""
+    cache = cache or ResourceCache()
+    for sha in (maa_sha, gamedata_sha):
+        if sha is not None and not up.FULL_SHA.fullmatch(sha):
+            raise ResourceError(f"不是完整的提交 SHA：{sha}")
+    if maa_sha is None or gamedata_sha is None:
+        pinned = cache.pinned().shas
+        maa_sha = maa_sha or pinned[up.MAA.key]
+        gamedata_sha = gamedata_sha or pinned[up.GAMEDATA.key]
+    return Resources(cache, maa_sha, gamedata_sha)

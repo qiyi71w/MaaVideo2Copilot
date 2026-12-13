@@ -1,0 +1,413 @@
+"""mv2c finalize：以子进程运行命令行，输入 JSON 草稿夹具，资源来自本地假上游。"""
+
+import errno
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+from fake_upstream import maa_files
+from maavideo2copilot.cli import main
+from maavideo2copilot.draft import compile_draft
+from maavideo2copilot.resources import MAA
+from maavideo2copilot.resources import upstream as up
+from test_draft_compiler import deploy, observe
+
+FIXTURE = Path(__file__).parent / "fixtures" / "draft_valid.json"
+
+EXPECTED_ACTIONS = [
+    {"type": "Deploy", "name": "塔露拉", "location": [1, 0], "direction": "Up"},
+    {"type": "Deploy", "name": "德克萨斯", "location": [0, 1], "direction": "Right"},
+    {"type": "Deploy", "name": "冻河", "location": [2, 0], "direction": "Right"},
+    {"type": "SkillDaemon"},
+]
+
+
+@pytest.fixture
+def shas(fake):
+    """草稿记录 v1。之后上游前进到一个冻河改成近战干员的版本：定稿若错用最新版本，合法草稿会被拒绝。"""
+    pinned = fake.publish_both("v1")
+    later = maa_files("v2")
+    battle_data = json.loads(later[up.BATTLE_DATA])
+    battle_data["chars"]["char_9102_tocka"]["position"] = "MELEE"
+    later[up.BATTLE_DATA] = json.dumps(battle_data, ensure_ascii=False).encode()
+    fake.publish(MAA, later)
+    return pinned
+
+
+@pytest.fixture
+def draft(shas):
+    data = json.loads(FIXTURE.read_text("utf-8"))
+    data["resources"] = {"maa": shas[0], "gamedata": shas[1]}
+    return data
+
+
+def pending(draft: dict, item_id: str) -> dict:
+    return next(p for p in draft["pending"] if p["id"] == item_id)
+
+
+def action(draft: dict, index: int) -> dict:
+    return draft["copilot"]["actions"][index]
+
+
+def run(tmp_path: Path, draft: dict | str, *args: str) -> subprocess.CompletedProcess:
+    path = tmp_path / "draft.json"
+    path.write_text(draft if isinstance(draft, str) else json.dumps(draft), "utf-8")
+    return subprocess.run(
+        [sys.executable, "-m", "maavideo2copilot", "finalize", str(path), *args],
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+
+
+def finalize(tmp_path: Path, draft: dict | str, *extra: str) -> tuple[subprocess.CompletedProcess, Path]:
+    out = tmp_path / "copilot.json"
+    return run(tmp_path, draft, "--out", str(out), *extra), out
+
+
+def test_valid_draft_writes_expected_copilot(tmp_path, draft):
+    proc, out = finalize(tmp_path, draft)
+    assert proc.returncode == 0, proc.stdout
+    assert json.loads(out.read_text("utf-8")) == {
+        "minimum_required": "v6.7.0",
+        "stage_name": "act56side_ex04",
+        "difficulty": 2,
+        "doc": draft["copilot"]["doc"],
+        "opers": [
+            {"name": "塔露拉", "skill": 3, "skill_usage": 1},
+            {"name": "德克萨斯", "skill": 1, "skill_usage": 0},
+            {"name": "冻河", "skill": 2, "skill_usage": 0},
+        ],
+        "actions": EXPECTED_ACTIONS,
+    }
+
+
+def test_choices_land_on_original_actions_after_deleting_earlier_ones(tmp_path, draft):
+    # p1 删除 /actions/0，p3 删除 /actions/4；p2 和新增的 p6 指向它们之间的动作。
+    draft["pending"].append(
+        {
+            "id": "p6",
+            "pointer": "/actions/3/location",
+            "kind": "field",
+            "reason": "最高把握 0.60 低于 0.90",
+            "candidates": [{"value": [2, 0], "confidence": 0.6}, {"value": [2, 1], "confidence": 0.3}],
+            "evidence": [],
+            "chosen": [2, 1],
+        }
+    )
+    proc, out = finalize(tmp_path, draft)
+    assert proc.returncode == 0, proc.stdout
+    actions = json.loads(out.read_text("utf-8"))["actions"]
+    assert actions[1] == {"type": "Deploy", "name": "德克萨斯", "location": [0, 1], "direction": "Right"}
+    assert actions[2] == {"type": "Deploy", "name": "冻河", "location": [2, 1], "direction": "Right"}
+    assert len(actions) == 4
+
+
+def test_keep_choice_retains_the_action(tmp_path, draft):
+    pending(draft, "p3")["chosen"] = "keep"
+    proc, out = finalize(tmp_path, draft)
+    assert proc.returncode == 0, proc.stdout
+    actions = json.loads(out.read_text("utf-8"))["actions"]
+    assert actions[3] == {"type": "Deploy", "name": "德克萨斯", "location": [1, 1], "direction": "Left"}
+
+
+def _set(target, **values):
+    return lambda d: target(d).update(values)
+
+
+def _add_item(item_id: str, pointer: str, chosen, kind: str = "field"):
+    item = {"id": item_id, "pointer": pointer, "kind": kind, "reason": "", "candidates": [], "evidence": [], "chosen": chosen}
+    return lambda d: d["pending"].append(dict(item))
+
+
+def _insert_action(new_action: dict):
+    """在 SkillDaemon 之前插入一个动作，不影响夹具里待确认项指向的下标。"""
+    return lambda d: d["copilot"]["actions"].insert(5, new_action)
+
+
+def _all(*mutations):
+    return lambda d: [m(d) for m in mutations]
+
+
+def _deploy_amiya(index: int, skill: int, role: str | None = None):
+    entry = {"name": "阿米娅", "skill": skill, "skill_usage": 0} | ({"role": role} if role else {})
+    return _all(_set(lambda d: action(d, index), name="阿米娅"), lambda d: d["copilot"]["opers"].append(entry))
+
+
+REJECTIONS = {
+    "unresolved-item": (_set(lambda d: pending(d, "p2"), chosen=None), "待确认项 p2（/actions/2/direction）：还没有选定值"),
+    "action-type": (_set(lambda d: action(d, 3), type="Jump"), "/actions/3：动作类型 'Jump' 不在作业协议里"),
+    "direction-edited": (_set(lambda d: action(d, 3), direction="Northeast"), "/actions/3：朝向 'Northeast' 不在作业协议里"),
+    "direction-chosen": (_set(lambda d: pending(d, "p2"), chosen="斜上"), "/actions/2：朝向 '斜上' 不在作业协议里"),
+    "direction-list": (_set(lambda d: action(d, 3), direction=[]), "/actions/3：朝向 [] 不在作业协议里"),
+    "direction-chosen-object": (_set(lambda d: pending(d, "p2"), chosen={}), "/actions/2：朝向 {} 不在作业协议里"),
+    "location-shape": (_set(lambda d: action(d, 3), location=[2]), "/actions/3：location 必须是两个整数"),
+    "click-rect": (_insert_action({"type": "Click", "rect": []}), "/actions/5：rect 必须是四个整数"),
+    "swipe-end": (_insert_action({"type": "Swipe", "begin": [0, 0, 10, 10], "end": "x"}), "/actions/5：end 必须是四个整数"),
+    "camera-distance": (_insert_action({"type": "MoveCamera", "distance": [1]}), "/actions/5：distance 必须是两个数"),
+    "minimum-required": (_set(lambda d: d["copilot"], minimum_required="not-a-version"), "/minimum_required：必填，必须是 MAA 版本号"),
+    "skill-range": (_set(lambda d: d["copilot"]["opers"][2], skill=4), "/opers/2：几技能（skill）必须是 1–3 的整数"),
+    "skill-usage": (_set(lambda d: pending(d, "p4"), chosen=7), "/opers/0：技能用法（skill_usage）必须是 0–3 的整数"),
+    "skill-usage-missing": (lambda d: d["copilot"]["opers"][2].pop("skill_usage"), "/opers/2：技能用法（skill_usage）必须是 0–3 的整数，现在是 None"),
+    "required-field": (lambda d: action(d, 3).pop("direction"), "/actions/3：Deploy 动作缺少必填字段 direction"),
+    "stage-name": (lambda d: d["copilot"].pop("stage_name"), "/stage_name：必填"),
+    "outside-map": (_set(lambda d: action(d, 3), location=[3, 0]), "/actions/3：格子 [3, 0] 在地图外"),
+    "not-buildable": (_set(lambda d: action(d, 1), location=[0, 0]), "/actions/1：格子 [0, 0] 不可部署"),
+    "tile-type": (_set(lambda d: action(d, 3), location=[1, 1]), "/actions/3：格子 [1, 1] 是近战位，冻河 是远程干员"),
+    "occupied": (_set(lambda d: action(d, 1), location=[0, 1]), "/actions/2：格子 [0, 1] 已经被 /actions/1 部署的 塔露拉 占用"),
+    "not-in-opers": (_set(lambda d: action(d, 3), name="能天使"), "/actions/3：部署的干员 能天使 不在干员表里"),
+    "empty-group": (
+        _all(lambda d: d["copilot"].update(groups=[{"name": "空群组", "opers": []}]), _set(lambda d: action(d, 3), name="空群组")),
+        "/groups/0：群组里至少要有一名干员",
+    ),
+    "skill-count": (_set(lambda d: d["copilot"]["opers"][2], skill=3), "/opers/2：几技能 3 超出干员 冻河 的技能数量 2"),
+    "form-skill-count": (_deploy_amiya(1, 3), "/actions/1：格子 [1, 0] 是近战位，阿米娅 能部署在这里的形态只有 2 个技能，几技能 3 超出"),
+    "form-role": (_deploy_amiya(1, 2, role="caster"), "/actions/1：格子 [1, 0] 是近战位，阿米娅 是远程干员"),
+    "action-role": (
+        _set(lambda d: action(d, 3), location=[1, 1], role="medic"),
+        "/actions/3：干员 冻河 没有职业为 medic 的形态",
+    ),
+    "timing": (_set(lambda d: action(d, 3), kills=5), "/actions/3：动作里有时机条件 kills"),
+    "opers-inserted": (
+        lambda d: d["copilot"]["opers"].insert(0, {"name": "斯卡蒂", "skill": 1, "skill_usage": 2}),
+        "作业 /opers/0：生成草稿时这里是工具生成的干员 塔露拉 的条目，现在是一个手工条目（斯卡蒂）",
+    ),
+    "opers-same-name-inserted": (
+        _all(
+            lambda d: d["copilot"]["opers"].insert(2, {"name": "冻河", "skill": 1, "skill_usage": 1}),
+            _add_item("p6", "/actions/3", "delete", kind="action"),
+            _add_item("p7", "/opers/2/skill_usage", 3),  # 原来的冻河条目的选定值，不能落到插入的条目上
+        ),
+        "作业 /opers/2：生成草稿时这里是工具生成的干员 冻河 的条目，现在是一个手工条目（冻河）",
+    ),
+    "opers-marker-copied": (
+        lambda d: d["copilot"]["opers"].append({"name": "能天使", "skill": 1, "skill_usage": 0, "generated": True}),
+        "作业 /opers/3：只有工具生成的条目带 generated 标记",
+    ),
+    "duplicate-oper": (
+        lambda d: d["copilot"]["opers"].append({"name": "德克萨斯", "role": "pioneer", "skill": 2, "skill_usage": 0}),
+        "作业 /opers/3：干员 德克萨斯 在干员表里已经有条目（/opers/1）",
+    ),
+    "distance-infinite": (_insert_action({"type": "MoveCamera", "distance": [float("inf"), 0]}), "/actions/5：distance 必须是两个数"),
+    "non-finite-number": (lambda d: d["copilot"]["doc"].update(score=float("inf")), "作业里有 JSON 不允许的数值"),
+    "pointer-whole-list": (_add_item("p6", "/actions", []), "待确认项 p6（/actions）：字段型待确认项必须指向某个动作或干员条目里的字段"),
+    "pointer-non-ascii-index": (_set(lambda d: pending(d, "p2"), pointer="/actions/²/direction"), "待确认项 p2（/actions/²/direction）：指向的位置在作业里不存在"),
+    "pointers-overlap": (
+        _all(_add_item("p6", "/doc", {}), _add_item("p7", "/doc/details", "x")),
+        "待确认项 p7（/doc/details）：写回前面的选定值后这个位置已经不存在",
+    ),
+    "lone-surrogate": (lambda d: d["copilot"]["doc"].update(details="\ud800"), "作业里有无法用 UTF-8 保存的字符"),
+}
+
+
+@pytest.mark.parametrize("case", REJECTIONS)
+def test_rejected_draft_exits_5_lists_reason_and_writes_nothing(tmp_path, draft, case):
+    mutate, reason = REJECTIONS[case]
+    mutate(draft)
+    proc, out = finalize(tmp_path, draft)
+    assert proc.returncode == 5
+    assert reason in proc.stdout
+    assert "没有写出作业文件" in proc.stdout
+    assert not out.exists()
+
+
+def test_deeply_nested_draft_is_rejected(tmp_path, draft):
+    proc, out = finalize(tmp_path, '{"a":' * 100_000 + "1" + "}" * 100_000)
+    assert proc.returncode == 5
+    assert "嵌套层数太多" in proc.stdout
+    assert not out.exists()
+
+
+@pytest.mark.parametrize(("index", "skill"), [(1, 2), (3, 3)], ids=["melee-form", "ranged-form"])
+def test_multi_form_operator_passes_when_one_form_fits(tmp_path, draft, index, skill):
+    _deploy_amiya(index, skill)(draft)
+    proc, out = finalize(tmp_path, draft)
+    assert proc.returncode == 0, proc.stdout
+    assert json.loads(out.read_text("utf-8"))["actions"][index - 1]["name"] == "阿米娅"
+
+
+@pytest.mark.parametrize(
+    "field, value",
+    [
+        ("skill_times", "3"),
+        ("skill_times", 0),
+        ("requirements", "精二"),
+        ("requirements", {"elite": "2"}),
+    ],
+)
+def test_optional_oper_fields_must_follow_the_protocol(tmp_path, draft, field, value):
+    draft["copilot"]["opers"][0][field] = value
+    proc, out = finalize(tmp_path, draft)
+    assert proc.returncode == 5, proc.stdout
+    assert "/opers/0" in proc.stdout and field in proc.stdout
+    assert not out.exists()
+
+
+def test_valid_optional_oper_fields_are_kept(tmp_path, draft):
+    draft["copilot"]["opers"][0].update(skill_times=3, requirements={"elite": 2, "level": 90, "module": -1})
+    proc, out = finalize(tmp_path, draft)
+    assert proc.returncode == 0, proc.stdout
+    oper = json.loads(out.read_text("utf-8"))["opers"][0]
+    assert oper["skill_times"] == 3 and oper["requirements"] == {"elite": 2, "level": 90, "module": -1}
+
+
+def test_trait_lets_a_melee_operator_stand_on_a_ranged_tile(tmp_path, draft):
+    # 歌蕾蒂娅是近战干员，钩索师的特性允许放置于远程位；[2, 0] 是远程位。
+    action(draft, 3)["name"] = "歌蕾蒂娅"
+    draft["copilot"]["opers"].append({"name": "歌蕾蒂娅", "skill": 2, "skill_usage": 0})
+    proc, out = finalize(tmp_path, draft)
+    assert proc.returncode == 0, proc.stdout
+    assert json.loads(out.read_text("utf-8"))["actions"][2] == {
+        "type": "Deploy",
+        "name": "歌蕾蒂娅",
+        "location": [2, 0],
+        "direction": "Right",
+    }
+
+
+def test_manual_entry_sharing_a_generated_name_is_kept(tmp_path, draft):
+    # 德克萨斯的两次部署都删除，但仍要她留在编队里：在末尾补一个手工条目。
+    _add_item("p6", "/actions/2", "delete", kind="action")(draft)
+    manual = {"name": "德克萨斯", "role": "pioneer", "skill": 2, "skill_usage": 2}  # 生成条目的选定值是 0
+    draft["copilot"]["opers"].append(manual)
+    proc, out = finalize(tmp_path, draft)
+    assert proc.returncode == 0, proc.stdout
+    assert json.loads(out.read_text("utf-8"))["opers"] == [
+        {"name": "塔露拉", "skill": 3, "skill_usage": 1},
+        {"name": "冻河", "skill": 2, "skill_usage": 0},
+        manual,
+    ]
+
+
+def _switch_texas_to_skadi(draft: dict) -> None:
+    draft["pending"].append(
+        {
+            "id": "p6",
+            "pointer": "/actions/2/name",
+            "kind": "field",
+            "reason": "识别出的干员不在编队名单内",
+            "candidates": [{"value": "德克萨斯", "confidence": 0.6}, {"value": "斯卡蒂", "confidence": None}],
+            "evidence": [],
+            "chosen": "斯卡蒂",
+        }
+    )
+
+
+def test_switching_operator_requires_an_oper_entry(tmp_path, draft):
+    _switch_texas_to_skadi(draft)
+    proc, out = finalize(tmp_path, draft)
+    assert proc.returncode == 5
+    assert "/actions/2：部署的干员 斯卡蒂 不在干员表里" in proc.stdout
+    assert not out.exists()
+
+
+def test_switching_operator_prunes_only_unused_generated_opers(tmp_path, draft):
+    _switch_texas_to_skadi(draft)
+    draft["copilot"]["opers"] += [
+        {"name": "斯卡蒂", "skill": 2, "skill_usage": 0},
+        {"name": "能天使", "skill": 1, "skill_usage": 1},  # 手工加的、没有部署
+    ]
+    proc, out = finalize(tmp_path, draft)
+    assert proc.returncode == 0, proc.stdout
+    copilot = json.loads(out.read_text("utf-8"))
+    assert [o["name"] for o in copilot["opers"]] == ["塔露拉", "冻河", "斯卡蒂", "能天使"]
+    assert copilot["actions"][1]["name"] == "斯卡蒂"
+
+
+def test_existing_output_is_kept_without_force(tmp_path, draft):
+    out = tmp_path / "copilot.json"
+    out.write_text("old", "utf-8")
+    proc = run(tmp_path, draft, "--out", str(out))
+    assert proc.returncode == 1
+    assert "已存在" in proc.stdout
+    assert out.read_text("utf-8") == "old"
+
+    proc = run(tmp_path, draft, "--out", str(out), "--force")
+    assert proc.returncode == 0, proc.stdout
+    assert json.loads(out.read_text("utf-8"))["actions"] == EXPECTED_ACTIONS
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows 上不支持硬链接时改用 rename")
+def test_without_hard_links_copilot_is_written_and_a_file_appearing_meanwhile_is_kept(
+    tmp_path, draft, monkeypatch, capsys
+):
+    """像 FAT/exFAT 一样不支持硬链接（os.link 抛 EPERM）时，照样写出作业，也照样不覆盖已有文件。"""
+    appear = False
+
+    def link(src, dst, *args, **kwargs):
+        if appear:  # 检查过输出文件不存在之后，别人在同一位置写了文件
+            Path(dst).write_text("user", "utf-8")
+        raise PermissionError(errno.EPERM, "Operation not permitted")
+
+    monkeypatch.setattr(os, "link", link)
+    path, out = tmp_path / "draft.json", tmp_path / "copilot.json"
+    path.write_text(json.dumps(draft), "utf-8")
+
+    assert main(["finalize", str(path), "--out", str(out)]) == 0
+    assert json.loads(out.read_text("utf-8"))["actions"] == EXPECTED_ACTIONS
+    assert not list(tmp_path.glob(".copilot.json.*"))  # 没有留下临时文件
+
+    out.unlink()
+    appear = True
+    capsys.readouterr()
+    assert main(["finalize", str(path), "--out", str(out)]) == 1
+    assert "已存在" in capsys.readouterr().out
+    assert out.read_text("utf-8") == "user"
+
+
+@pytest.mark.parametrize(
+    ("args", "reason"),
+    [(["finalize", "draft.json"], "mv2c finalize：错误："), (["resources"], "mv2c resources：错误：")],
+    ids=["finalize-without-out", "resources-without-action"],
+)
+def test_usage_error_reason_goes_to_stdout(tmp_path, args, reason):
+    proc = subprocess.run([sys.executable, "-m", "maavideo2copilot", *args], capture_output=True, text=True, timeout=60)
+    assert proc.returncode == 2
+    assert proc.stdout.startswith("usage: ")
+    assert reason in proc.stdout
+    assert proc.stderr == ""
+
+
+def test_help_still_exits_0():
+    proc = subprocess.run([sys.executable, "-m", "maavideo2copilot", "--help"], capture_output=True, text=True, timeout=60)
+    assert proc.returncode == 0
+    assert "finalize" in proc.stdout
+
+
+@pytest.mark.parametrize(("difficulty", "code"), [(1, 0), (2, 5), (0, 5)], ids=["normal", "raid", "both"])
+def test_difficulty_selects_the_map(tmp_path, draft, difficulty, code):
+    # [0, 0] 在普通关是近战位，在突袭关不可部署；难度 0 时两张地图都要符合。
+    draft["copilot"]["difficulty"] = difficulty
+    action(draft, 1)["location"] = [0, 0]
+    proc, out = finalize(tmp_path, draft)
+    assert proc.returncode == code, proc.stdout
+    assert out.exists() == (code == 0)
+
+
+def test_compiled_draft_finalizes_once_items_are_chosen(tmp_path, shas):
+    obs = observe(
+        [
+            deploy(18.0, "塔露拉", location=(1, 0)),
+            deploy(30.0, "德克萨斯", location=(0, 1)),
+            deploy(45.0, "冻河", location=(2, 0)),
+        ],
+        toggles=(60.0,),
+        initial=2,
+    )
+    draft = compile_draft(obs, {"maa": shas[0], "gamedata": shas[1]}, "v6.7.0")
+    for item in draft["pending"]:
+        item["chosen"] = "keep" if item["kind"] == "action" else 0
+    proc, out = finalize(tmp_path, draft)
+    assert proc.returncode == 0, proc.stdout
+    assert [a["type"] for a in json.loads(out.read_text("utf-8"))["actions"]] == [
+        "SpeedUp",
+        "Deploy",
+        "Deploy",
+        "Deploy",
+        "SpeedUp",
+        "SkillDaemon",
+    ]

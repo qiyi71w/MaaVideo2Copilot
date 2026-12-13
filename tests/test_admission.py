@@ -1,0 +1,365 @@
+"""视频准入：用合成的准入观测序列测试对局切分、开局检查、跳剪判定和 --battle 的选择。"""
+
+from dataclasses import replace
+
+import pytest
+
+from maavideo2copilot.analyze.admission import (
+    AdmissionFrame,
+    Battle,
+    BattleChoiceNeeded,
+    admit,
+    battle_list,
+    split_battles,
+)
+from maavideo2copilot.analyze.screen import Screen
+from maavideo2copilot.analyze.video import UnsupportedVideo
+
+B, SIDE, T, S, O = Screen.BATTLE, Screen.BATTLE_SIDE, Screen.TRANSITION, Screen.SETTLEMENT, Screen.OTHER
+NORMAL_CHANGE = (1.5, 2.5, 3.0, 2.0, 1.0)  # 正常战斗画面每 0.2 秒的整体差异分数
+
+
+def frames(*runs) -> list[AdmissionFrame]:
+    """runs：(画面状态, 帧数, 各帧共同的字段)。每 0.2 秒一帧；战斗画面默认击杀数 0、正常的差异分数、亮度 100；
+    转场默认读到开场标题。"""
+    result = []
+    for screen, n, *fields in runs:
+        extra = fields[0] if fields else {}
+        for _ in range(n):
+            i = len(result)
+            values = {}
+            if screen in (B, SIDE):
+                values = {"kills": 0, "cost": 10, "change": NORMAL_CHANGE[i % len(NORMAL_CHANGE)]}
+                if screen == B:
+                    values["level"] = 100.0
+            elif screen == T:
+                values = {"title": "DS-EX-4"}
+            values.update(extra)
+            result.append(AdmissionFrame(i * 6, round(i * 0.2, 3), screen, **values))
+    return result
+
+
+def at(seq, k, **fields) -> list[AdmissionFrame]:
+    """把第 k 帧的字段换掉。"""
+    seq = list(seq)
+    seq[k] = replace(seq[k], **fields)
+    return seq
+
+
+def hud_jump(seq, k, by=6) -> list[AdmissionFrame]:
+    """从第 k 帧起费用都多 by：第 k-1、k 帧之间 HUD 读数断开，像是中间的一段时间被剪掉了。"""
+    return [replace(f, cost=f.cost + by) if i >= k and f.cost is not None else f for i, f in enumerate(seq)]
+
+
+def cut(seq, k, change=12.0) -> list[AdmissionFrame]:
+    """第 k-1、k 帧之间剪掉了一段：画面整体突变，费用也接不上。"""
+    return hud_jump(at(seq, k, change=change), k)
+
+
+def no_operators(k):
+    return 0
+
+
+# ---- 开局 ----
+
+
+def test_battle_after_transition_with_clean_opening_is_admitted():
+    seq = frames((T, 10), (B, 60), (S, 5))
+    assert admit(seq, no_operators) == Battle(10, 70)
+
+
+def test_video_starting_mid_battle_is_rejected_as_missing_opening():
+    seq = frames((B, 40, {"kills": 7}), (S, 5))
+    with pytest.raises(UnsupportedVideo, match="没拍到对局开局") as e:
+        admit(seq, lambda k: 2)
+    assert "击杀数是 7" in str(e.value)
+
+
+def test_operators_on_field_at_first_battle_frame_mean_missing_opening_even_with_zero_kills():
+    seq = frames((T, 10), (B, 40), (S, 5))
+    with pytest.raises(UnsupportedVideo, match="场上检测到 1 名干员"):
+        admit(seq, lambda k: 1)
+
+
+def test_operators_are_counted_on_the_first_battle_frame():
+    seq = frames((T, 10), (B, 40), (S, 5))
+    asked = []
+    admit(seq, lambda k: asked.append(k) or 0)
+    assert asked == [10]
+
+
+# ---- 跳剪 ----
+
+
+def test_sudden_change_in_battle_is_a_jump_cut():
+    seq = cut(frames((T, 10), (B, 60), (S, 5)), 40)
+    with pytest.raises(UnsupportedVideo, match="有跳剪") as e:
+        admit(seq, no_operators)
+    assert "0:07.8–0:08.0" in str(e.value)
+    assert "费用从 10 变成 16" in str(e.value)
+
+
+def test_sudden_change_with_several_kills_at_once_is_a_jump_cut():
+    seq = at(frames((T, 10), (B, 30), (B, 30, {"kills": 3}), (S, 5)), 40, change=12.0)
+    with pytest.raises(UnsupportedVideo, match="击杀数从 0 变成 3"):
+        admit(seq, no_operators)
+
+
+@pytest.mark.parametrize(
+    "hud",
+    [{}, {"cost": 11}, {"kills": 1}],
+    ids=["hud-unchanged", "cost-regenerates-one", "one-more-kill"],
+)
+def test_sudden_change_while_the_hud_runs_on_is_a_skill_effect_not_a_jump_cut(hud):
+    # 大范围技能特效、弹窗：画面整体突变，但费用、击杀数按正常的节奏走，没有一段时间被剪掉。
+    seq = frames((T, 10), (B, 30), (B, 30, hud), (S, 5))
+    seq = at(seq, 40, change=12.0)
+    assert admit(seq, no_operators) == Battle(10, 70)
+
+
+def test_camera_switch_is_not_a_jump_cut():
+    # 拖卡：切到侧视机位、切回常规机位时画面整体突变；切换前一帧镜头已经开始转动，还没读到信息面板。
+    seq = frames((T, 10), (B, 20), (SIDE, 5), (B, 30), (S, 5))
+    for k, change in ((29, 21.0), (30, 40.0), (35, 45.0), (36, 11.0)):
+        seq = cut(seq, k, change)
+    assert admit(seq, no_operators) == Battle(10, 65)
+
+
+def test_pause_dimming_is_not_a_jump_cut():
+    # 暂停：画面整体变暗再恢复，进出暂停时整体突变；暂停期间画面几乎不动。
+    seq = frames((T, 10), (B, 20), (B, 15, {"level": 55.0, "change": 0.2}), (B, 30), (S, 5))
+    for k, change in ((30, 30.0), (45, 30.0), (46, 6.0)):  # 恢复后镜头上的东西一下子都动起来
+        seq = cut(seq, k, change)
+    assert admit(seq, no_operators) == Battle(10, 75)
+
+
+def test_busy_battle_with_large_but_steady_changes_is_not_a_jump_cut():
+    seq = frames((T, 10), (B, 60, {"change": 8.0}), (S, 5))
+    seq = cut(seq, 40, 14.0)  # 比前后大，但没有大到像跳剪
+    assert admit(seq, no_operators) == Battle(10, 70)
+
+
+def test_cost_jump_from_skill_refund_is_not_a_jump_cut():
+    seq = frames((T, 10), (B, 30, {"cost": 3}), (B, 30, {"cost": 28}), (S, 5))
+    assert admit(seq, no_operators) == Battle(10, 70)
+
+
+def test_kills_going_back_is_a_jump_cut():
+    seq = frames((T, 10), (B, 20), (B, 20, {"kills": 9}), (B, 20, {"kills": 4}), (S, 5))
+    with pytest.raises(UnsupportedVideo, match="击杀数从 9 回退到 4"):
+        admit(seq, no_operators)
+
+
+def test_single_misread_of_kills_is_not_a_jump_cut():
+    seq = frames((T, 10), (B, 20), (B, 20, {"kills": 9}), (S, 5))
+    seq = at(seq, 40, kills=3)
+    assert admit(seq, no_operators) == Battle(10, 50)
+
+
+def damage_digits_in_kills(change=None):
+    """伤害数字飘到击杀数左边：“6/83”连续两帧读成“56/83”（第 40、41 帧），随后读回 6、再涨到 7。
+    change 给定时，读成 56 的那一帧画面同时整体突变（技能特效）。"""
+    seq = frames(
+        (T, 10),
+        (B, 10),
+        (B, 20, {"kills": 6}),
+        (B, 2, {"kills": 56}),
+        (B, 1, {"kills": 6}),
+        (B, 27, {"kills": 7}),
+        (S, 5),
+    )
+    return seq if change is None else at(seq, 40, change=change)
+
+
+@pytest.mark.parametrize("change", [None, 12.0], ids=["hud-only", "with-skill-effect"])
+def test_damage_digits_read_into_kills_are_not_a_jump_cut(change):
+    assert admit(damage_digits_in_kills(change), no_operators) == Battle(10, 70)
+
+
+def mass_kill():
+    """大范围技能一次消灭几十个敌人：击杀数从 6 涨到 50（第 30 帧），之后停在高位继续涨。"""
+    return frames((T, 10), (B, 10), (B, 10, {"kills": 6}), (B, 20, {"kills": 50}), (B, 20, {"kills": 51}), (S, 5))
+
+
+def test_kills_jumping_by_dozens_and_staying_up_is_a_mass_kill_not_a_misread():
+    assert admit(mass_kill(), no_operators) == Battle(10, 70)
+
+
+def test_sudden_change_with_a_mass_kill_still_counts_the_kills_as_a_hud_break():
+    with pytest.raises(UnsupportedVideo, match="击杀数从 6 变成 50"):
+        admit(at(mass_kill(), 30, change=12.0), no_operators)
+
+
+def test_kills_going_back_right_after_a_brief_rise_is_still_a_jump_cut():
+    # 击杀数 9 保持了一段，涨到 12 不到一秒就回退到 4：12 的读数存疑，但回退前已经读准的击杀数比 4 大，回退照样成立。
+    seq = frames((T, 10), (B, 10), (B, 20, {"kills": 9}), (B, 3, {"kills": 12}), (B, 17, {"kills": 4}), (S, 5))
+    with pytest.raises(UnsupportedVideo, match="回退到 4"):
+        admit(seq, no_operators)
+
+
+def test_kills_held_a_little_over_a_second_then_going_back_is_a_jump_cut():
+    # 击杀数从 6 涨到 9，保持 1.2 秒（比误读回落的最长 1 秒久）后回退到 7：9 是读准的，回退成立。
+    seq = frames((T, 10), (B, 10), (B, 20, {"kills": 6}), (B, 6, {"kills": 9}), (B, 20, {"kills": 7}), (S, 5))
+    with pytest.raises(UnsupportedVideo, match="击杀数从 9 回退到 7"):
+        admit(seq, no_operators)
+
+
+# ---- 对局切分 ----
+
+
+def two_battles(second_kills=0):
+    return frames(
+        (T, 10),
+        (B, 40),
+        (S, 10),
+        (O, 20),
+        (Screen.FORMATION, 10),
+        (T, 10),
+        (B, 40, {"kills": second_kills}),
+        (S, 5),
+    )
+
+
+def test_battles_are_split_at_settlement_and_transition():
+    assert split_battles(two_battles()) == [Battle(10, 50), Battle(100, 140)]
+
+
+def test_battle_without_settlement_ends_at_its_last_battle_frame_before_a_transition():
+    seq = frames((T, 10), (B, 40, {"kills": 3}), (T, 10), (B, 40), (S, 5))
+    assert split_battles(seq) == [Battle(10, 49), Battle(60, 100)]
+
+
+def test_brief_unreadable_frame_inside_battle_does_not_split_it():
+    seq = frames((T, 10), (B, 20), (T, 2), (B, 20), (S, 5))
+    assert split_battles(seq) == [Battle(10, 52)]
+
+
+def test_multiple_battles_without_choice_list_every_battle():
+    with pytest.raises(BattleChoiceNeeded) as e:
+        admit(two_battles(), no_operators)
+    battles = e.value.battles
+    assert [(b.number, b.start, b.end, b.problem) for b in battles] == [(1, 2.0, 10.0, None), (2, 20.0, 28.0, None)]
+    lines = battle_list(e.value)
+    assert "--battle" in lines[0]
+    assert lines[1:] == ["  1. 0:02.0–0:10.0  受支持", "  2. 0:20.0–0:28.0  受支持"]
+
+
+def test_battle_list_gives_reason_for_unsupported_battles():
+    with pytest.raises(BattleChoiceNeeded) as e:
+        admit(two_battles(second_kills=5), no_operators)
+    assert e.value.battles[0].problem is None
+    assert "没拍到对局开局" in e.value.battles[1].problem
+    assert "不受支持，没拍到对局开局" in battle_list(e.value)[2]
+
+
+def test_choosing_a_supported_battle_ignores_the_others():
+    assert admit(two_battles(), no_operators, choice=2) == Battle(100, 140)
+    seq = at(two_battles(), 30, change=20.0)  # 第一个对局有跳剪
+    assert admit(seq, no_operators, choice=2) == Battle(100, 140)
+
+
+def test_choosing_an_unsupported_battle_is_rejected():
+    with pytest.raises(UnsupportedVideo, match="没拍到对局开局"):
+        admit(two_battles(second_kills=5), no_operators, choice=2)
+
+
+def test_choosing_a_battle_that_does_not_exist_lists_the_battles():
+    with pytest.raises(BattleChoiceNeeded) as e:
+        admit(two_battles(), no_operators, choice=3)
+    assert e.value.requested == 3
+    assert "没有第 3 个" in battle_list(e.value)[0]
+
+
+def test_video_without_battle_screens_is_unsupported():
+    with pytest.raises(UnsupportedVideo, match="没有识别到对局"):
+        admit(frames((T, 10), (O, 10)), no_operators)
+
+
+# ---- 评审修复 ----
+
+
+def test_sudden_change_near_an_unreadable_frame_is_still_a_jump_cut():
+    # 读不出 HUD 的一帧不是机位切换、暂停或拖卡，不能拿来解释旁边的突变。
+    seq = cut(frames((T, 10), (B, 30), (O, 1), (B, 30), (S, 5)), 42)
+    with pytest.raises(UnsupportedVideo, match="有跳剪"):
+        admit(seq, no_operators)
+
+
+def test_opening_fade_in_right_after_the_first_battle_frame_is_not_a_jump_cut():
+    seq = frames((T, 10), (B, 60), (S, 5))
+    seq = cut(seq, 11, 19.0)
+    seq = cut(seq, 12, 14.0)
+    assert admit(seq, no_operators) == Battle(10, 70)
+
+
+def test_opening_fade_in_exactly_half_a_second_after_the_first_battle_frame_at_12_fps():
+    # 12 fps 每 2 帧取一帧：第一个战斗帧是第 22 帧（1.833 秒），淡入的突变落在第 28 帧（2.333 秒）和第 30 帧之间。
+    def at12(index, screen, **fields):
+        if screen == B:
+            change = NORMAL_CHANGE[index // 2 % len(NORMAL_CHANGE)]
+            fields = {"kills": 0, "cost": 10, "change": change, "level": 100.0, **fields}
+        return AdmissionFrame(index, round(index / 12, 3), screen, **fields)
+
+    seq = [at12(i, T, title="DS-EX-4") for i in range(0, 22, 2)]
+    seq += [at12(i, B, **({"change": 12.0} if i == 30 else {})) for i in range(22, 400, 2)]
+    seq = hud_jump(seq, 15) + [at12(400, S)]  # 第 15 个观测是第 30 帧
+    assert admit(seq, no_operators) == Battle(11, len(seq) - 1)
+
+
+def battle_with_ending():
+    """开局倍速按钮暗一会儿；对局结束时倍速按钮变暗，“任务完成”横幅滑入，画面几次整体突变后转场进入结算。"""
+    seq = frames(
+        (T, 10),
+        (B, 3, {"speed_active": False}),
+        (B, 57, {"speed_active": True}),
+        (B, 10, {"speed_active": False}),  # 第 70 帧（14.0 秒）起对局结束
+        (T, 5),
+        (S, 5),
+    )
+    for k, change in ((70, 18.5), (71, 9.5), (72, 12.0), (76, 10.7)):
+        seq = cut(seq, k, change)
+    return seq
+
+
+def test_mission_accomplished_banner_at_battle_end_is_not_a_jump_cut():
+    assert admit(battle_with_ending(), no_operators) == Battle(10, 85)
+
+
+def test_jump_cut_a_second_before_the_battle_end_is_still_a_jump_cut():
+    seq = cut(battle_with_ending(), 64, 20.0)
+    with pytest.raises(UnsupportedVideo, match="0:12.6–0:12.8"):
+        admit(seq, no_operators)
+
+
+def test_dark_button_at_the_opening_is_not_taken_as_the_battle_end():
+    # 开局时按钮是暗的，之后一直读不出按钮（例如被水印挡住）：战斗中的跳剪照样要发现。
+    seq = frames((T, 10), (B, 3, {"speed_active": False}), (B, 57), (S, 5))
+    seq = cut(seq, 40, 20.0)
+    with pytest.raises(UnsupportedVideo, match="0:07.8–0:08.0"):
+        admit(seq, no_operators)
+
+
+def test_interruption_of_exactly_the_break_does_not_split_a_battle():
+    def at30(index, screen, **fields):  # 30 fps 视频的帧号和时间（视频时间取到毫秒）
+        if screen == B:
+            fields = {"kills": 0, "change": 2.0, "level": 100.0, **fields}
+        return AdmissionFrame(index, round(index / 30, 3), screen, **fields)
+
+    seq = [at30(90, T, title="DS-EX-4"), at30(96, T, title="DS-EX-4")]
+    seq += [at30(102, B)]  # 3.4 秒
+    seq += [at30(i, T, title="DS-EX-4") for i in range(108, 132, 6)]  # HUD 一时读不出，标题还在
+    seq += [at30(i, B) for i in range(132, 300, 6)]  # 4.4 秒起，与上一个战斗帧恰好相隔 1 秒
+    seq += [at30(300, S)]
+    assert split_battles(seq) == [Battle(2, len(seq) - 1)]
+
+
+def test_battle_without_readable_opening_title_is_listed_and_rejected_as_unsupported():
+    seq = two_battles()
+    seq = [replace(f, title=None) if k >= 60 else f for k, f in enumerate(seq)]  # 第二个对局的开场标题没读出来
+    with pytest.raises(BattleChoiceNeeded) as e:
+        admit(seq, no_operators)
+    assert e.value.battles[0].problem is None
+    assert "关卡代号" in e.value.battles[1].problem
+    with pytest.raises(UnsupportedVideo, match="关卡代号"):
+        admit(seq, no_operators, choice=2)
+    assert admit(seq, no_operators, choice=1) == Battle(10, 50)
