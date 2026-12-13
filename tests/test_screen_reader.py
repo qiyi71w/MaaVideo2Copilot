@@ -41,3 +41,25 @@ def test_kills_read_on_the_first_try_are_not_read_again():
     ocr = FakeOcr("3/7", "8/7")
     reading = ScreenReader(ocr, elite_icons=None).read(FRAME)
     assert (reading.screen, reading.kills, ocr.kills_reads) == (Screen.BATTLE, 3, 1)
+
+
+def name_strip(*blocks, dot=None):
+    """合成的干员名裁图（32×240，黑底）：blocks 是白字所占的列范围 (x0, x1)，含两端；dot 是暗淡的小点的起始列。"""
+    image = np.zeros((32, 240, 3), np.uint8)
+    for x0, x1 in blocks:
+        image[8:25, x0 : x1 + 1] = 255
+    if dot is not None:
+        image[15:18, dot : dot + 3] = 120  # 点又小又暗，算不上文字列
+    return image
+
+
+def test_a_name_split_by_a_dot_is_read_whole():
+    """“凯尔希·思衡托”：点两边的两段字相差 20 列，要连成一个名字。"""
+    text = screen.leading_text(name_strip((7, 58), (78, 125), dot=66))
+    assert text.shape[1] == (125 + 1 + screen._TEXT_PAD) - (7 - screen._TEXT_PAD)
+
+
+def test_another_element_right_of_the_name_is_left_out():
+    """名字右边没有点、相差 24 列的另一块亮色（评估视频里“煌”右边的亮色就隔这么远）不算名字。"""
+    text = screen.leading_text(name_strip((7, 30), (54, 140)))
+    assert text.shape[1] == (30 + 1 + screen._TEXT_PAD) - (7 - screen._TEXT_PAD)
