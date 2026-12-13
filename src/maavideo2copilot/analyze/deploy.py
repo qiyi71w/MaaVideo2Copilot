@@ -23,7 +23,6 @@ from maavideo2copilot.analyze.direction_ui import DirectionUi, find_direction_ui
 from maavideo2copilot.analyze.identity import Identifier, Identity
 from maavideo2copilot.analyze.ocr import Text
 from maavideo2copilot.analyze.screen import (
-    PANEL_ELITE_REGION,
     PANEL_LEVEL_REGION,
     PANEL_NAME_REGION,
     PANEL_SKILL_REGION,
@@ -214,11 +213,12 @@ class DeployFinder:
         return w
 
     def _panel_evidence(self, w: _Window, identity: Identity, number: int) -> Evidence | None:
+        """信息面板的证据图。精英化只给朝向判断用，不写进证据说明（证据说明会进草稿）。"""
         if identity.shown is None:
             return None
         index, text = w.panels[identity.shown]
         img = self.video.frame(index)
-        for region in (PANEL_NAME_REGION, PANEL_ELITE_REGION, PANEL_LEVEL_REGION, PANEL_SKILL_REGION):
+        for region in (PANEL_NAME_REGION, PANEL_LEVEL_REGION, PANEL_SKILL_REGION):
             img = evidence.mark_region(img, region)
         path = evidence.save(self.out_dir, f"deploy-{number:02d}-panel.jpg", img)
 
@@ -226,11 +226,7 @@ class DeployFinder:
             return f"「{t.text}」" if t else "没读出"
 
         level = text.level if text.level is not None else "没读出"
-        icon = max(range(len(text.elite)), key=lambda e: text.elite[e])
-        note = (
-            f"拖卡时的信息面板：干员名{shown(text.name)}，技能名{shown(text.skill)}，等级 {level}，"
-            f"精英化图标最像精英 {icon}（匹配分 {text.elite[icon]:.2f}）"
-        )
+        note = f"拖卡时的信息面板：干员名{shown(text.name)}，技能名{shown(text.skill)}，等级 {level}"
         return Evidence(path, note, self.video.time(index))
 
     def _examine(

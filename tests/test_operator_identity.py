@@ -147,6 +147,11 @@ def test_partly_read_name_is_pending_and_keeps_the_closest_operator():
     assert item["candidates"][0]["value"] == "塔露拉"
 
 
+def test_unknown_name_keeps_a_panel_frame_for_evidence():
+    unknown = [PanelText(Text("某位新干员", s), Text("新技能", 0.99), 60, ()) for s in (0.9, 0.99, 0.95)]
+    assert Identifier(Catalog()).identify(unknown).shown == 1
+
+
 def test_elite_is_narrowed_by_level_and_left_out_of_the_draft():
     assert values(identify("冻河", "寒潮", level=60).elite) == [1, 2]
     assert values(identify("冻河", "寒潮", level=85).elite) == [2]
@@ -211,3 +216,6 @@ def test_skill_name_picks_the_form_of_an_operator_with_several_forms():
     assert identify("阿米娅", "奇美拉").tile_positions(()) == {"RANGED"}
     unread = [PanelText(Text("阿米娅", 0.99), None, 60, ()) for _ in range(3)]
     assert Identifier(Catalog()).identify(unread).tile_positions(()) == {"MELEE", "RANGED"}
+    # 技能名只读出一个字、把握很低：不能凭它认定形态。
+    weak = [PanelText(Text("阿米娅", 0.99), Text("影", 0.4), 60, ()) for _ in range(3)]
+    assert Identifier(Catalog()).identify(weak).tile_positions(()) == {"MELEE", "RANGED"}

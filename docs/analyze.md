@@ -23,7 +23,7 @@ mv2c analyze 通关视频.mp4 --out 输出目录 [--bv BV号] [--part 分P] [--u
 ├── stage-title.jpg          开场标题，关卡和难度的证据
 ├── speed-initial.jpg        开局时的倍速指示
 ├── speed-01.jpg …           每次倍速切换
-├── deploy-01-panel.jpg …    拖卡时左侧的信息面板，框出读到的干员名、精英化图标、等级和技能名
+├── deploy-01-panel.jpg …    拖卡时左侧的信息面板，框出读到的干员名、等级和技能名
 ├── deploy-01-side.jpg …     部署前的朝向选择 UI，叠加侧视机位的格子网格
 ├── deploy-01-grid.jpg …     部署后的常规机位画面，叠加格子网格和干员检测框
 └── battle-end.jpg           第一张结算画面，SkillDaemon 的证据

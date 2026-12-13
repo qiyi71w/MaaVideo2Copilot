@@ -152,9 +152,11 @@ class Identifier:
         """panels 是拖卡时各帧的信息面板读数，按时间排列。"""
         start = self.last_card(panels)
         panels = panels[start:]
+        name_score = [p.name.score if p.name else 0.0 for p in panels]
+        shown = start + max(reversed(range(len(panels))), key=lambda k: name_score[k]) if panels else None
         operator = _ranked(_average((p.name for p in panels), self.match_name))
         if not operator:
-            return Identity((), (), (), frozenset(), None)
+            return Identity((), (), (), frozenset(), shown)
         forms = self._forms(operator[0].value, [p.skill for p in panels])
 
         def match_skill(text: str) -> dict[int, float]:
@@ -168,8 +170,6 @@ class Identifier:
         skill = _ranked(_average((p.skill for p in panels), match_skill))
         elite = self._elite(panels, forms)
         positions = frozenset(form.position for form in forms if form.position)
-        name_score = [p.name.score if p.name else 0.0 for p in panels]
-        shown = start + max(reversed(range(len(panels))), key=lambda k: name_score[k])
         return Identity(operator, skill, elite, positions, shown)
 
     def _skill_similarity(self, form: Operator, text: str) -> dict[int, float]:
@@ -182,12 +182,20 @@ class Identifier:
         return result
 
     def _forms(self, name: str, skills: Sequence[Text | None]) -> list[Operator]:
-        """这个名字的各形态里，技能名对得最好的那些；没读到技能名或哪个形态都对不上时，全部形态。"""
+        """这个名字的各形态里，技能名有把握地对上的那些（OCR 置信度 × 相似度在各帧上的平均值，
+        至少达到草稿不再列为待确认项的把握）；没读到技能名或没有哪个形态对得这么有把握时，全部形态。"""
         forms = self._catalog.operators(name)
-        texts = [t.text for t in skills if t is not None]
-        scores = [sum(max(self._skill_similarity(f, t).values(), default=0.0) for t in texts) for f in forms]
+        reads = [t for t in skills if t is not None]
+        if not reads:
+            return forms
+        scores = [
+            sum(t.score * max(self._skill_similarity(f, t.text).values(), default=0.0) for t in reads) / len(reads)
+            for f in forms
+        ]
         best = max(scores, default=0.0)
-        return [f for f, s in zip(forms, scores, strict=True) if s == best] if best > 0 else forms
+        if best < DEFAULT_THRESHOLDS.min_confidence:
+            return forms
+        return [f for f, s in zip(forms, scores, strict=True) if s == best]
 
     def _elite(self, panels: Sequence[PanelText], forms: list[Operator]) -> tuple[Candidate[int], ...]:
         """先看图标：和某个模板明显最像、而且这个阶段在等级上可能，就取这个阶段，把握是匹配分。
