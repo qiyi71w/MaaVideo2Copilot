@@ -8,9 +8,10 @@
 - 跳剪：常规机位下，一帧的整体差异分数远高于前后正常画面的水平，同时 HUD 读数断开（见 _hud_break），而且不能用
   画面状态变化解释：前后 _MARGIN 秒内没有侧视机位（机位切换、拖卡界面）或暂停，不在对局开头的淡入里，也不在对局
   结束以后（倍速按钮变暗，“任务完成”横幅滑入，转入结算）；或者击杀数回退。只有画面突变、HUD 读数连续的，是技能
-  特效、弹窗一类，不算跳剪。费用跳涨不单独算依据，技能也会立即回费。
+  特效、弹窗一类，不算跳剪。费用跳涨不单独算依据，技能也会立即回费。击杀数先去掉误读（见 _without_kills_misreads）。
 """
 
+import itertools
 import statistics
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
@@ -26,6 +27,7 @@ _FLOOR = 1.0  # 正常画面差异水平的下限，免得近乎静止的画面�
 _JUMP_RATIO = 4.0  # 整体差异分数至少是正常水平的这么多倍，才算突变
 _JUMP_MIN = 5.0  # 整体差异分数至少这么大（逐像素灰度差的平均值），才算突变
 _HUD_JUMP = 2  # 突变前后费用或击杀数一次至少涨这么多，才算 HUD 读数断开
+_MISREAD = 1.0  # 击杀数读数之后这么多秒内，击杀数又连续两次读到同一个更小的值，这次读数算误读（秒）
 _PAUSE_LEVEL = 0.75  # 常规机位画面的亮度低于本对局中位数的这个比例，算暂停变暗
 _EXPLAINING = (Screen.BATTLE_SIDE, Screen.PAUSE)  # 能解释画面突变的画面状态：机位切换、拖卡界面、暂停
 TITLE_AFTER_START = 3.0  # 对局开始后还在读关卡标题的时长（秒），标题会叠在战斗画面上淡出
@@ -235,8 +237,35 @@ def _hud_break(before: AdmissionFrame, after: AdmissionFrame) -> str | None:
     return None
 
 
+def _without_kills_misreads(frames: Sequence[AdmissionFrame], battle: Battle) -> list[AdmissionFrame]:
+    """去掉对局里的击杀数误读：一个读数之后 _MISREAD 秒内，击杀数连续两次读到同一个更小的值，这个读数就不采信。
+
+    击杀数在对局里只增不减。顶部击杀数的裁图左边带着一小块战场，伤害数字飘到击杀数左边时会多读出几位（“6/83”读成
+    “56/83”“686/83”），随后又读回原值。误读回落得快：评估视频里，误读之后最晚 1 秒就连续两次读回原值。一次涨几十、之后停在高位
+    的读数（大范围技能同时消灭很多敌人）照常采信。真正的回退之后一直停在低位，回退前 _MISREAD 秒以外读准的击杀数
+    仍在，回退照样能查出来。"""
+    inside = [k for k in range(battle.first, battle.end + 1) if frames[k].kills is not None]
+    settled = [
+        (frames[a].time, frames[a].kills) for a, b in itertools.pairwise(inside) if frames[a].kills == frames[b].kills
+    ]
+    misread = set()
+    start = 0  # settled 里第一个晚于当前读数的位置
+    for k in inside:
+        f = frames[k]
+        while start < len(settled) and settled[start][0] <= f.time:
+            start += 1
+        j = start
+        while j < len(settled) and seconds(settled[j][0] - f.time) <= _MISREAD:
+            if settled[j][1] < f.kills:
+                misread.add(k)
+                break
+            j += 1
+    return [replace(f, kills=None) if k in misread else f for k, f in enumerate(frames)]
+
+
 def jump_cut_problem(frames: Sequence[AdmissionFrame], battle: Battle) -> str | None:
     """对局里有跳剪时返回原因：先看画面突变，再看击杀数回退。frames 里的暂停应已标出（mark_pauses）。"""
+    frames = _without_kills_misreads(frames, battle)
     ended = _ended(frames, battle)
     for k in range(battle.first + 1, battle.end + 1):
         f = frames[k]
@@ -255,7 +284,7 @@ def jump_cut_problem(frames: Sequence[AdmissionFrame], battle: Battle) -> str | 
 
 
 def _kills_regression(frames: Sequence[AdmissionFrame], battle: Battle) -> str | None:
-    """击杀数回退。连续两次读到同一个值才算数，单独一次的误读不算。"""
+    """击杀数回退。连续两次读到同一个值才算数，单独一次的误读不算；回落得快的误读应已去掉（_without_kills_misreads）。"""
     readings = [f for f in frames[battle.first : battle.end + 1] if f.kills is not None]
     highest = None  # 到目前为止读准的最高击杀数，以及最后一次读到它的那一帧
     for k in range(1, len(readings)):

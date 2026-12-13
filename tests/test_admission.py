@@ -156,6 +156,47 @@ def test_single_misread_of_kills_is_not_a_jump_cut():
     assert admit(seq, no_operators) == Battle(10, 50)
 
 
+def damage_digits_in_kills(change=None):
+    """伤害数字飘到击杀数左边：“6/83”连续两帧读成“56/83”（第 40、41 帧），随后读回 6、再涨到 7。
+    change 给定时，读成 56 的那一帧画面同时整体突变（技能特效）。"""
+    seq = frames(
+        (T, 10),
+        (B, 10),
+        (B, 20, {"kills": 6}),
+        (B, 2, {"kills": 56}),
+        (B, 1, {"kills": 6}),
+        (B, 27, {"kills": 7}),
+        (S, 5),
+    )
+    return seq if change is None else at(seq, 40, change=change)
+
+
+@pytest.mark.parametrize("change", [None, 12.0], ids=["hud-only", "with-skill-effect"])
+def test_damage_digits_read_into_kills_are_not_a_jump_cut(change):
+    assert admit(damage_digits_in_kills(change), no_operators) == Battle(10, 70)
+
+
+def mass_kill():
+    """大范围技能一次消灭几十个敌人：击杀数从 6 涨到 50（第 30 帧），之后停在高位继续涨。"""
+    return frames((T, 10), (B, 10), (B, 10, {"kills": 6}), (B, 20, {"kills": 50}), (B, 20, {"kills": 51}), (S, 5))
+
+
+def test_kills_jumping_by_dozens_and_staying_up_is_a_mass_kill_not_a_misread():
+    assert admit(mass_kill(), no_operators) == Battle(10, 70)
+
+
+def test_sudden_change_with_a_mass_kill_still_counts_the_kills_as_a_hud_break():
+    with pytest.raises(UnsupportedVideo, match="击杀数从 6 变成 50"):
+        admit(at(mass_kill(), 30, change=12.0), no_operators)
+
+
+def test_kills_going_back_right_after_a_brief_rise_is_still_a_jump_cut():
+    # 击杀数 9 保持了一段，涨到 12 不到一秒就回退到 4：12 的读数存疑，但回退前已经读准的击杀数比 4 大，回退照样成立。
+    seq = frames((T, 10), (B, 10), (B, 20, {"kills": 9}), (B, 3, {"kills": 12}), (B, 17, {"kills": 4}), (S, 5))
+    with pytest.raises(UnsupportedVideo, match="回退到 4"):
+        admit(seq, no_operators)
+
+
 # ---- 对局切分 ----
 
 
