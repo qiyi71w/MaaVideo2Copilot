@@ -1,11 +1,12 @@
 """analyze 的流水线：视频输入 → 画面状态与 HUD → 视频准入（对局切分、开局、跳剪）→ 关卡 → 难度 → 倍速 → 编队名单
 → 部署 → 部署观测 → 草稿。"""
 
+import functools
 import json
 import re
 import sys
 from collections import Counter
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -49,8 +50,10 @@ from maavideo2copilot.observation import (
     SpeedState,
     SpeedToggle,
     TimeSpan,
+    Unit,
+    UnitKind,
 )
-from maavideo2copilot.resources import Resources, StageInfo
+from maavideo2copilot.resources import Resources, StageInfo, UnknownOperator
 
 SCAN_FPS = 5  # 平时的扫描帧率
 _FORMATION_GAP = 1.0  # 同一段编队界面相邻两个扫描帧之间最长的空档（秒）
@@ -321,7 +324,10 @@ def analyze(
     roster = identifier.roster([s.reading.roster for s in last_formation(samples, start)])
     _progress(f"编队名单：{'、'.join(roster)}" if roster else "没有读到编队名单，不核对干员是否在编队内")
     geometry = stage_geometry(resources, stage_info)
-    finder = DeployFinder(video, reader, detector, geometry, out_dir, identifier, roster)
+    devices = stage_devices(resources, stage_info)
+    finder = DeployFinder(
+        video, reader, detector, geometry, out_dir, identifier, roster, devices, functools.cache(summons_of(resources))
+    )
     deployments = finder.find([Sample(s.index, s.time, s.reading.screen, s.reading.cost) for s in battle_samples])
 
     end_note = (
@@ -337,11 +343,33 @@ def analyze(
         speed_toggles=toggles,
         deployments=tuple(deployments),
         battle_end=Evidence(_save_frame(video, out_dir, "battle-end.jpg", end), end_note, end.time),
+        units=tuple(finder.units),
     )
     draft = compile_draft(observation, resources.versions, load_protocol(resources).minimum_required)
     (out_dir / DRAFT_FILE).write_text(json.dumps(draft, ensure_ascii=False, indent=2) + "\n", "utf-8")
     write_report(out_dir, draft)
     return draft
+
+
+def stage_devices(resources: Resources, info: StageInfo) -> tuple[Unit, ...]:
+    """本关待部署区里的关卡装置（单关文件的 tokenCards，含编队时才选的卡）。"""
+    return tuple(Unit(c.token.name, UnitKind.DEVICE, c.token.costs) for c in resources.stage_level(info).token_cards)
+
+
+def summons_of(resources: Resources) -> Callable[[str], tuple[Unit, ...]]:
+    """按干员名查这名干员（各形态）的召唤物。"""
+
+    def summons(name: str) -> tuple[Unit, ...]:
+        units: list[Unit] = []
+        for form in resources.operators(name):
+            try:
+                tokens = resources.summons(form.char_id)
+            except UnknownOperator:  # MAA 有、游戏数据里还没有的干员
+                continue
+            units += [Unit(t.name, UnitKind.SUMMON, t.costs) for t in tokens]
+        return tuple(dict.fromkeys(units))
+
+    return summons
 
 
 def _save_frame(

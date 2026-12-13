@@ -7,6 +7,7 @@ from typing import Any, TypeVar
 
 from maavideo2copilot.draft.format import (
     ACTION,
+    CATEGORY,
     DELETE,
     FIELD,
     FORMAT_VERSION,
@@ -15,6 +16,7 @@ from maavideo2copilot.draft.format import (
     CandidateJSON,
     DraftJSON,
     EvidenceJSON,
+    HintJSON,
     PendingJSON,
     ResourcesJSON,
 )
@@ -25,6 +27,7 @@ from maavideo2copilot.observation import (
     Evidence,
     Flag,
     Source,
+    UnitKind,
 )
 
 T = TypeVar("T")
@@ -43,6 +46,9 @@ DEFAULT_THRESHOLDS = Thresholds()
 TOOL_MARK = "由工具生成（MaaVideo2Copilot）"
 REDEPLOY_REASON = "同一名干员离场后再次部署；里程碑 1 不生成撤退动作"
 NOT_IN_ROSTER_REASON = "识别出的干员不在编队名单内"
+KIND_NAMES = {UnitKind.OPERATOR: "干员", UnitKind.SUMMON: "召唤物", UnitKind.DEVICE: "关卡装置"}
+NO_DIRECTION = "None"  # 作业协议里“无”朝向的写法；部署动作必须带朝向
+CATEGORY_DIRECTION_REASON = '没有找到朝向选择界面：部署的是召唤物或关卡装置时填 "None"，是干员时按视频填朝向'
 OPENING_SPEED_REASON = "视频开局时已经是 2 倍速，切到 2 倍速的那次操作不在对局内；MAA 开局是 1 倍速，这里补一个倍速动作"
 SKILL_USAGE_REASON = "里程碑 1 不判断技能用法；可选 0 不自动使用、1 好了就用、2 使用 X 次、3 自动判断使用时机"
 
@@ -156,6 +162,17 @@ class _Builder:
         candidates: list[CandidateJSON] = [{"value": KEEP, "confidence": None}, {"value": DELETE, "confidence": None}]
         self.add(pointer, ACTION, [reason], candidates, evidence)
 
+    def category(self, pointer: str, name: Any, event: DeployEvent) -> None:
+        """类别型待确认项：同名的干员、召唤物、关卡装置分不开。"""
+        kinds = _ranked(event.kind)
+        names = "、".join(KIND_NAMES[c.value] for c in kinds)
+        reason = (
+            f"{names}都有叫 {name} 的，画面上读到的编队名单、召唤物面板、费用降幅和剩余可放置角色都区分不开；"
+            "选干员时这次部署写进干员表并写上职业 role，选召唤物或关卡装置时不进干员表、不写 role"
+        )
+        candidates: list[CandidateJSON] = [{"value": c.value.value, "confidence": c.confidence} for c in kinds]
+        self.add(pointer, CATEGORY, [reason], candidates, event.evidence)
+
 
 def compile_draft(
     obs: DeploymentObservation,
@@ -181,30 +198,59 @@ def compile_draft(
 
     actions: list[dict[str, Any]] = []
     evidence: list[list[EvidenceJSON]] = []
-    first_deploy: dict[str, DeployEvent] = {}  # 干员名 -> 首次部署
+    unit_kinds: list[str | None] = []
+    first_deploy: dict[str, DeployEvent] = {}  # 干员名 -> 首次部署；有确定是干员的部署时取它，不取类别未定的部署
+    certain: set[str] = set()  # 有确定是干员的部署的名字
+    unsure_at: set[int] = set()  # 类别未定的部署动作的下标
     deployed: set[str] = set()
+    unit_names = {u.name for u in obs.units}
     for index, (_, _, action, items, event) in enumerate(timeline):
         actions.append(action)
         evidence.append(_evidence(items))
+        unit_kinds.append(None)
         if event is None:
             continue
         where = f"/actions/{index}"
         if Flag.NOT_IN_ROSTER in event.flags:
             name = b.field(
                 f"{where}/name",
-                event.operator,
+                event.name,
                 event.evidence,
                 extra_reasons=(NOT_IN_ROSTER_REASON,),
                 extra_values=tuple(n for n in obs.roster if n not in deployed),
             )
         else:
-            name = b.field(f"{where}/name", event.operator, event.evidence)
+            name = b.field(f"{where}/name", event.name, event.evidence)
         action["name"] = name
+        kind = _ranked(event.kind)[0].value if event.kind else UnitKind.OPERATOR
+        unit_kinds[index] = kind.value
+        unsure = bool(event.kind) and bool(uncertainty(event.kind, thresholds))
+        if unsure:
+            unsure_at.add(index)
+            b.category(where, name, event)
+        if kind == UnitKind.OPERATOR and name in unit_names:
+            # 同名冲突：干员一边写职业 role，MAA 选卡时按职业排除同名的召唤物和装置。
+            action["role"] = b.field(f"{where}/role", event.role, event.evidence)
         action["location"] = b.field(f"{where}/location", event.location, event.evidence)
-        action["direction"] = b.field(f"{where}/direction", event.direction, event.evidence)
+        if event.direction_ui or kind == UnitKind.OPERATOR and not unsure:
+            action["direction"] = b.field(f"{where}/direction", event.direction, event.evidence)
+        elif unsure:
+            action["direction"] = b.field(
+                f"{where}/direction",
+                event.direction,
+                event.evidence,
+                extra_reasons=(CATEGORY_DIRECTION_REASON,),
+                extra_values=(NO_DIRECTION,),
+            )
+        else:
+            action["direction"] = NO_DIRECTION  # 召唤物和关卡装置部署时没有朝向选择界面
         if Flag.REDEPLOY in event.flags:
             b.operation(where, REDEPLOY_REASON, event.evidence)
-        if name is not None:
+        maybe_operator = kind == UnitKind.OPERATOR or unsure and any(c.value == UnitKind.OPERATOR for c in event.kind)
+        if name is not None and maybe_operator:
+            if not unsure and name not in certain:
+                certain.add(name)
+                first_deploy[name] = event  # 保留首次出现的位置，几技能的证据换成这次确定是干员的部署
             first_deploy.setdefault(name, event)
             deployed.add(name)
 
@@ -216,6 +262,7 @@ def compile_draft(
 
     actions.append({"type": "SkillDaemon"})
     evidence.append(_evidence((obs.battle_end,)))
+    unit_kinds.append(None)
 
     title = " ".join(str(part) for part in (stage_name, "、".join(first_deploy)) if part)
     return {
@@ -240,4 +287,58 @@ def compile_draft(
         "resources": {"maa": resources["maa"], "gamedata": resources["gamedata"]},
         "generated_opers": list(first_deploy),
         "evidence": evidence,
+        "unit_kinds": unit_kinds,
+        "hints": _hints(timeline, actions, unit_kinds, unsure_at, obs.roster),
     }
+
+
+def _hints(
+    timeline: list[tuple[float, int, dict[str, Any], tuple[Evidence, ...], DeployEvent | None]],
+    actions: list[dict[str, Any]],
+    unit_kinds: list[str | None],
+    unsure_at: set[int],
+    roster: tuple[str, ...],
+) -> list[HintJSON]:
+    """同名冲突的提示：部署召唤物或关卡装置的那一刻，同名干员的卡还在待部署区时，MAA 按名字选卡可能拖错卡。
+    类别未定的部署（unsure_at）也要看：选召唤物或关卡装置时同样可能拖错卡。
+
+    卡在不在待部署区以画面读数（DeploySignals.operator_card_waiting）为准；没读到时按编队名单和部署顺序推断：
+    同名干员在编队名单里、或者这一局确定部署过，而在这一步之前还没有部署，卡就还在待部署区。"""
+    operators = set(roster) | {
+        a.get("name")
+        for i, (a, k) in enumerate(zip(actions, unit_kinds))
+        if k == UnitKind.OPERATOR and i not in unsure_at
+    }
+    hints: list[HintJSON] = []
+    deployed: set[str] = set()
+    for index, (_, _, action, _, event) in enumerate(timeline):
+        name = action.get("name")
+        if event is None or name is None:
+            continue
+        unsure = index in unsure_at
+        if unit_kinds[index] == UnitKind.OPERATOR and not unsure:
+            deployed.add(name)
+            continue
+        waiting = event.signals.operator_card_waiting
+        if waiting is None:
+            waiting = name in operators and name not in deployed
+            seen = f"按编队名单和部署顺序，同名干员 {name} 这时还没有部署，卡在待部署区"
+        else:
+            seen = f"画面上同名干员 {name} 的卡这时还在待部署区"
+        if not waiting:
+            continue
+        if unsure:
+            what = f"这一步部署的类别还没定（{name}），选召唤物或关卡装置时这一步 MAA 可能拖错卡（MAA 协议的限制）"
+        else:
+            what = f"这一步 MAA 可能拖错卡（MAA 协议的限制）：部署的是{KIND_NAMES[UnitKind(unit_kinds[index])]} {name}"
+        hints.append(
+            {
+                "id": f"h{len(hints) + 1}",
+                "pointer": f"/actions/{index}",
+                "message": (
+                    f"{what}，{seen}。"
+                    "MAA 按名字找卡，召唤物和关卡装置的部署不能写职业 role，同名的卡里先找到哪张就拖哪张。"
+                ),
+            }
+        )
+    return hints

@@ -43,6 +43,8 @@ _EXCEL = "zh_CN/gamedata/excel/"
 CHARACTER_TABLE = _EXCEL + "character_table.json"
 CHAR_PATCH_TABLE = _EXCEL + "char_patch_table.json"
 SKILL_TABLE = _EXCEL + "skill_table.json"
+# 单关文件：路径是关卡总表里的 levelId 加 .json，用到时才下载。
+LEVEL_DIR = "zh_CN/gamedata/levels/"
 
 MAA = Upstream(
     key="maa",

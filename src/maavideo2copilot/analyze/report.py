@@ -13,22 +13,32 @@ from urllib.parse import quote
 from maavideo2copilot.analyze.admission import clock
 from maavideo2copilot.draft.format import (
     ACTION,
+    CATEGORY,
     DELETE,
     KEEP,
     DifficultyBasisJSON,
     DraftJSON,
     EvidenceJSON,
+    HintJSON,
     PendingJSON,
 )
 
 REPORT_FILE = "report.html"
 
 _ACTION_TYPES = {"Deploy": "部署", "SpeedUp": "切换倍速", "SkillDaemon": "摆完挂机（SkillDaemon）"}
-_FIELDS = {"name": "干员", "location": "格子", "direction": "朝向", "skill": "几技能", "skill_usage": "技能用法"}
-_DIRECTIONS = {"Up": "上", "Right": "右", "Down": "下", "Left": "左"}
+_FIELDS = {
+    "name": "干员",
+    "role": "职业（role）",
+    "location": "格子",
+    "direction": "朝向",
+    "skill": "几技能",
+    "skill_usage": "技能用法",
+}
+_DIRECTIONS = {"Up": "上", "Right": "右", "Down": "下", "Left": "左", "None": "无"}
 _DIFFICULTIES = {1: "普通", 2: "突袭", 3: "兼容"}
 _SKILL_USAGES = {0: "不自动使用", 1: "好了就用", 2: "使用 X 次", 3: "自动判断使用时机"}
 _OPERATIONS = {KEEP: "保留这个动作", DELETE: "删除这个动作"}
+_KINDS = {"operator": "干员", "summon": "召唤物", "device": "关卡装置"}
 
 
 def write_report(out_dir: Path, draft: DraftJSON) -> str:
@@ -69,11 +79,12 @@ def _resolve(document: Any, tokens: list[str]) -> Any:
 
 
 def _gloss(field: str | None, value: Any) -> str | None:
-    """取值的中文含义；没有固定含义时返回 None。field 为 None 表示操作型待确认项。"""
+    """取值的中文含义；没有固定含义时返回 None。field 为 None 表示操作型待确认项，"category" 表示类别型。"""
     if isinstance(value, bool):
         return None
     table: dict[Any, str] = {
         None: _OPERATIONS,
+        "category": _KINDS,
         "direction": _DIRECTIONS,
         "difficulty": _DIFFICULTIES,
         "skill_usage": _SKILL_USAGES,
@@ -92,34 +103,44 @@ def _value(field: str | None, value: Any, literal: bool = True) -> str:
     return f'{text} <span class="gloss">{_e(gloss)}</span>' if gloss else text
 
 
-def _action_title(action: Any) -> str:
+def _action_title(action: Any, kind: str | None = None) -> str:
+    """动作标题。召唤物和关卡装置的部署标出类别，干员的部署照旧只写名字。"""
     if not isinstance(action, dict):
         return "动作"
-    kind = action.get("type")
-    title = _ACTION_TYPES.get(kind, str(kind))
-    if kind == "Deploy":
-        title += f" {action.get('name') or '（干员未定）'}"
+    kind_of_action = action.get("type")
+    title = _ACTION_TYPES.get(kind_of_action, str(kind_of_action))
+    if kind_of_action == "Deploy":
+        unit = _KINDS.get(kind) if kind not in (None, "operator") else None
+        title += f"{unit or ''} {action.get('name') or ('（名字未定）' if unit else '（干员未定）')}"
     return title
 
 
-def _action_label(actions: list[Any], i: int) -> str:
+def _action_label(actions: list[Any], kinds: list[Any], i: int) -> str:
     """“第 N 个动作（部署 塔露拉，格子 [5, 3]）”。"""
     action = actions[i] if i < len(actions) else None
-    detail = _action_title(action)
+    detail = _action_title(action, kinds[i] if i < len(kinds) else None)
     if isinstance(action, dict) and action.get("type") == "Deploy" and action.get("location") is not None:
         detail += f"，格子 {_literal(action['location'])}"
     return f"第 {i + 1} 个动作（{detail}）"
 
 
-def _target(copilot: dict[str, Any], tokens: list[str]) -> str:
+def _target(copilot: dict[str, Any], kinds: list[Any], item: PendingJSON) -> str:
     """待确认项指向哪里，用户能看懂的说法。"""
+    tokens = _tokens(item["pointer"])
     if tokens == ["stage_name"]:
         return "关卡"
     field = _FIELDS.get(tokens[2], tokens[2]) if len(tokens) == 3 else None
     i = _index(tokens, "actions")
     if i is not None and len(tokens) in (2, 3):
-        label = _action_label(copilot.get("actions", []), i)
-        return f"{label}的{field}" if field else f"{label}：保留还是删除"
+        label = _action_label(copilot.get("actions", []), kinds, i)
+        if field:
+            if tokens[2] == "name" and i < len(kinds) and kinds[i] not in (None, "operator"):
+                field = "名字"
+            return f"{label}的{field}"
+        if item["kind"] == CATEGORY:
+            options = "还是".join(_KINDS.get(c["value"], str(c["value"])) for c in item["candidates"])
+            return f"{label}：部署的是{options}"
+        return f"{label}：保留还是删除"
     i = _index(tokens, "opers")
     if i is not None and field:
         oper = _resolve(copilot, ["opers", str(i)])
@@ -160,18 +181,23 @@ def _confidence(value: Any) -> str:
     return '<span class="quiet">未给出</span>'
 
 
-def _pending_item(copilot: dict[str, Any], item: PendingJSON) -> str:
+def _pending_item(copilot: dict[str, Any], kinds: list[Any], item: PendingJSON) -> str:
     pid = _e(item["id"])
     tokens = _tokens(item["pointer"])
-    field = None if item["kind"] == ACTION else (tokens[-1] if tokens else None)
+    field = {ACTION: None, CATEGORY: "category"}.get(item["kind"], tokens[-1] if tokens else None)
     href, link = _anchor(tokens)
     parts = [
         f'<section class="item" id="{pid}" aria-labelledby="{pid}-h">',
-        f'<div class="item-head"><h3 id="{pid}-h"><span class="pid">{pid}</span>{_e(_target(copilot, tokens))}</h3>',
+        f'<div class="item-head"><h3 id="{pid}-h"><span class="pid">{pid}</span>{_e(_target(copilot, kinds, item))}</h3>',
         f'<a href="{href}">{link}</a></div>',
         f'<p class="reason">{_e(item["reason"])}</p>',
     ]
-    if item["kind"] != ACTION:
+    if item["kind"] == CATEGORY:
+        i = _index(tokens, "actions")
+        current = kinds[i] if i is not None and i < len(kinds) else None
+        if current is not None:
+            parts.append(f'<p class="current">草稿里现在按 {_value(field, current)} 写</p>')
+    elif item["kind"] != ACTION:
         current = _resolve(copilot, tokens)
         shown = _value(field, current) if current is not None else '<span class="quiet">空（null）</span>'
         parts.append(f'<p class="current">草稿里现在填的是 {shown}</p>')
@@ -193,7 +219,7 @@ def _pending_item(copilot: dict[str, Any], item: PendingJSON) -> str:
 
 def _deploy_fields(action: dict[str, Any]) -> str:
     rows = []
-    for key in ("location", "direction"):  # 干员名已经写在动作标题里
+    for key in ("role", "location", "direction"):  # 名字已经写在动作标题里
         if key not in action:
             continue
         value = action[key]
@@ -207,31 +233,68 @@ def _pending_links(items: list[tuple[PendingJSON, list[str]]]) -> str:
         return ""
     links = []
     for item, tokens in items:
-        what = _FIELDS.get(tokens[-1], tokens[-1]) if item["kind"] != ACTION else "保留还是删除"
+        what = {ACTION: "保留还是删除", CATEGORY: "类别"}.get(item["kind"]) or _FIELDS.get(tokens[-1], tokens[-1])
         links.append(f'<a href="#{_e(item["id"])}">{_e(item["id"])} {_e(what)}</a>')
     return f'<p class="flags">待确认：{"、".join(links)}</p>'
+
+
+def _hint_links(hints: list[HintJSON]) -> str:
+    if not hints:
+        return ""
+    links = "、".join(f'<a href="#{_e(h["id"])}">{_e(h["id"])}</a>' for h in hints)
+    return f'<p class="hint-links">提示：{links}</p>'
+
+
+def _by_action(items: list[Any]) -> dict[int, list[Any]]:
+    """按指向的动作下标分组。"""
+    groups: dict[int, list[Any]] = {}
+    for item in items:
+        i = _index(_tokens(item["pointer"]), "actions")
+        if i is not None:
+            groups.setdefault(i, []).append(item)
+    return groups
 
 
 def _timeline(draft: DraftJSON) -> str:
     actions = draft["copilot"].get("actions", [])
     evidence = draft.get("evidence", [])
-    by_action: dict[int, list[tuple[PendingJSON, list[str]]]] = {}
-    for item in draft["pending"]:
-        tokens = _tokens(item["pointer"])
-        i = _index(tokens, "actions")
-        if i is not None:
-            by_action.setdefault(i, []).append((item, tokens))
+    kinds = draft.get("unit_kinds", [])
+    pending = _by_action(draft["pending"])
+    hints = _by_action(draft.get("hints", []))
     rows = []
     for i, action in enumerate(actions):
         # 草稿里没有动作本身的时刻（部署时刻是费用骤降那一帧），只有各条证据的视频时间，写在每张证据图下面。
         items = evidence[i] if i < len(evidence) else []
         fields = _deploy_fields(action) if isinstance(action, dict) and action.get("type") == "Deploy" else ""
+        title = _action_title(action, kinds[i] if i < len(kinds) else None)
+        flags = _pending_links([(item, _tokens(item["pointer"])) for item in pending.get(i, [])])
         rows.append(
             f'<li class="action" id="a{i + 1}"><div class="n">动作 {i + 1}</div>'
-            f'<div class="body"><h3>{_e(_action_title(action))}</h3>{fields}'
-            f"{_pending_links(by_action.get(i, []))}{_evidence(items)}</div></li>"
+            f'<div class="body"><h3>{_e(title)}</h3>{fields}'
+            f"{flags}{_hint_links(hints.get(i, []))}{_evidence(items)}</div></li>"
         )
     return f'<ol class="timeline">{"".join(rows)}</ol>'
+
+
+def _hints(draft: DraftJSON) -> str:
+    """提示区：不阻止定稿的说明，每条链接到它涉及的动作。"""
+    hints = draft.get("hints", [])
+    if not hints:
+        return '<p class="quiet">没有提示。</p>'
+    actions = draft["copilot"].get("actions", [])
+    kinds = draft.get("unit_kinds", [])
+    items = []
+    for hint in hints:
+        hid = _e(hint["id"])
+        i = _index(_tokens(hint["pointer"]), "actions")
+        where = _action_label(actions, kinds, i) if i is not None else hint["pointer"]
+        link = f'<a href="#a{i + 1}">在时间线里看这个动作</a>' if i is not None else ""
+        items.append(
+            f'<li class="hint" id="{hid}"><div class="item-head"><h3><span class="hid">{hid}</span>{_e(where)}</h3>'
+            f'{link}</div><p class="reason">{_e(hint["message"])}</p></li>'
+        )
+    lead = '<p class="lead">提示不用处理，也不影响定稿；用 MAA 运行作业时，留意这些步骤。</p>'
+    return f'{lead}<ul class="hints">{"".join(items)}</ul>'
 
 
 def _optional(value: Any) -> str:
@@ -288,23 +351,27 @@ def render_report(draft: DraftJSON) -> str:
     """报告的 HTML。"""
     copilot = draft["copilot"]
     pending = draft["pending"]
+    hints = draft.get("hints", [])
+    kinds = draft.get("unit_kinds", [])
     actions = copilot.get("actions", [])
     stage = copilot.get("stage_name") or "关卡未定"
     battle = draft["source"].get("battle", {})
     span = f"对局 {clock(battle['start'])}–{clock(battle['end'])}" if {"start", "end"} <= battle.keys() else ""
-    summary = " · ".join(
-        p
-        for p in (draft["source"].get("video", ""), span, f"待确认项 {len(pending)} 个", f"动作 {len(actions)} 个")
-        if p
-    )
+    counts = (f"待确认项 {len(pending)} 个", f"提示 {len(hints)} 个", f"动作 {len(actions)} 个")
+    summary = " · ".join(p for p in (draft["source"].get("video", ""), span, *counts) if p)
     finalize = "在这份报告所在的目录里运行 <code>mv2c finalize draft.json --out 作业.json</code>。"
     if pending:
+        categories = (
+            '类别型的项填 <code>"operator"</code>（干员）、<code>"summon"</code>（召唤物）或 <code>"device"</code>（关卡装置）；'
+            if any(item["kind"] == CATEGORY for item in pending)
+            else ""
+        )
         guide = (
             "逐项对照证据图选定取值：在同一目录的 <code>draft.json</code> 里，找到 <code>pending</code> 中同一 id 的项，"
             '把取值按候选里的写法填进 <code>chosen</code>；操作型的项填 <code>"keep"</code>（保留）或 '
-            f'<code>"delete"</code>（删除）。全部填完后，{finalize}'
+            f'<code>"delete"</code>（删除）；{categories}全部填完后，{finalize}'
         )
-        items = "".join(_pending_item(copilot, item) for item in pending)
+        items = "".join(_pending_item(copilot, kinds, item) for item in pending)
     else:
         guide = f"没有待确认项。核对时间线没有问题后，{finalize}"
         items = '<p class="quiet">没有待确认项。</p>'
@@ -322,9 +389,10 @@ def render_report(draft: DraftJSON) -> str:
 <p class="summary">{_e(summary)}</p>
 <p class="guide" id="guide">{guide}</p>
 </header>
-<nav aria-label="报告目录"><a href="#pending">待确认项 <span class="count">{len(pending)}</span></a><a href="#timeline">动作时间线 <span class="count">{len(actions)}</span></a><a href="#battle">对局信息</a></nav>
+<nav aria-label="报告目录"><a href="#pending">待确认项 <span class="count">{len(pending)}</span></a><a href="#hints">提示 <span class="count">{len(hints)}</span></a><a href="#timeline">动作时间线 <span class="count">{len(actions)}</span></a><a href="#battle">对局信息</a></nav>
 <main>
 <section id="pending" aria-labelledby="pending-h"><h2 id="pending-h">待确认项</h2>{items}</section>
+<section id="hints" aria-labelledby="hints-h"><h2 id="hints-h">提示</h2>{_hints(draft)}</section>
 <section id="timeline" aria-labelledby="timeline-h"><h2 id="timeline-h">动作时间线</h2>{_timeline(draft)}</section>
 <section id="battle" aria-labelledby="battle-h"><h2 id="battle-h">对局信息与资源版本</h2>{_battle_info(draft)}</section>
 </main>
@@ -366,10 +434,13 @@ nav .count { color: var(--muted); font-weight: 400; margin-left: 2px; }
 main > section { padding-top: 40px; scroll-margin-top: 48px; }
 h2 { font-size: 1.25rem; margin: 0 0 16px; font-weight: 650; }
 h3 { font-size: 1.05rem; margin: 0; font-weight: 600; line-height: 1.45; }
-.item { padding: 20px 0 28px; border-top: 1px solid var(--line); scroll-margin-top: 48px; }
-.item:target, .action:target { background: var(--attention-soft); margin: 0 -12px; padding-left: 12px; padding-right: 12px; }
+.item, .hint { padding: 20px 0 28px; border-top: 1px solid var(--line); scroll-margin-top: 48px; }
+.item:target, .hint:target, .action:target { background: var(--attention-soft); margin: 0 -12px; padding-left: 12px; padding-right: 12px; }
 .item-head { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: baseline; gap: 4px 16px; }
 .pid { color: var(--attention); font-weight: 700; margin-right: 10px; font-variant-numeric: tabular-nums; }
+.hid { color: var(--muted); font-weight: 700; margin-right: 10px; font-variant-numeric: tabular-nums; }
+.lead { margin: 0 0 8px; max-width: 72ch; color: var(--muted); }
+.hints { list-style: none; margin: 0; padding: 0; }
 .reason { margin: 8px 0 0; max-width: 75ch; }
 .current { margin: 6px 0 0; color: var(--muted); }
 .current code, .candidates code, .fields code { color: var(--ink); }
@@ -402,6 +473,7 @@ dd { margin: 0; }
 .basis { margin: 2px 0 0; color: var(--muted); }
 .flags { margin: 8px 0 0; color: var(--attention); font-weight: 600; }
 .flags a { font-weight: 600; }
+.hint-links { margin: 8px 0 0; color: var(--muted); }
 .info { display: grid; gap: 8px; margin: 0; }
 .info dt { flex: 0 0 9em; }
 .opers { margin: 32px 0 64px; scroll-margin-top: 48px; }

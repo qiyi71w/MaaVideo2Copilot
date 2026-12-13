@@ -25,6 +25,7 @@ from maavideo2copilot.analyze import (
     battle_list,
 )
 from maavideo2copilot.draft import DraftRejected, finalize_draft, load_protocol
+from maavideo2copilot.draft.finalize import copilot_units
 from maavideo2copilot.evaluate import (
     RESULT_FILE,
     ManifestError,
@@ -273,7 +274,12 @@ def _evaluate(args: argparse.Namespace) -> int:
     res = open_resources()
     protocol = load_protocol(res)
     try:
-        cases = prepare(Path(args.manifest), Path(root) if root else None, protocol)
+        cases = prepare(
+            Path(args.manifest),
+            Path(root) if root else None,
+            protocol,
+            units=functools.partial(copilot_units, res, protocol),
+        )
     except ManifestError as e:
         print(f"错误：{e}")
         print("没有运行评估。")

@@ -63,6 +63,7 @@ def evaluate(
         if path.is_symlink():
             raise OutputConflict(f"输出目录里的 {path} 是符号链接；评估只写在输出目录里，不经过链接写入")
     totals = {f: dict.fromkeys(CATEGORIES, 0) for f in FIELDS}
+    no_direction_ui = 0
     samples: list[dict[str, Any]] = []
     failed: list[dict[str, Any]] = []
     for n, case in enumerate(cases, 1):
@@ -86,10 +87,11 @@ def evaluate(
             progress(f"  analyze 失败，退出码 {code}")
         else:
             draft = json.loads((out / rel / DRAFT_FILE).read_text("utf-8"))
-            result = compare(draft, case.reference, protocol)
+            result = compare(draft, case.reference, protocol, case.units)
             for field, counts in result["fields"].items():
                 for category, count in counts.items():
                     totals[field][category] += count
+            no_direction_ui += result["direction_not_compared"]
             entry["pending"] = len(draft["pending"])
             entry["resources"] = draft["resources"]
             entry.update(result)
@@ -100,6 +102,7 @@ def evaluate(
         "samples": samples,
         "failed": failed,
         "totals": totals,
+        "direction_not_compared": no_direction_ui,
         "silent_errors": silent,
         "zero_silent_errors": not failed and silent == 0,
     }
@@ -113,6 +116,8 @@ def summary_lines(result: dict[str, Any]) -> list[str]:
     for field in FIELDS:
         counts = result["totals"][field]
         lines.append(f"  {FIELD_LABELS[field]}：" + " / ".join(str(counts[c]) for c in CATEGORIES))
+    if result["direction_not_compared"]:
+        lines.append(f"没有朝向选择界面、朝向不比较的召唤物和关卡装置部署：{result['direction_not_compared']} 个")
     not_compared = [s["id"] for s in samples if s["analyze_exit_code"] == 0 and not s["compared"]]
     if not_compared:
         lines.append(f"部署对应不上、其他字段未比较的样本：{'、'.join(not_compared)}")

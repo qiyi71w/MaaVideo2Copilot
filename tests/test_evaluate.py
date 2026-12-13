@@ -7,11 +7,12 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-
 from fake_upstream import protocol_doc
+
 from maavideo2copilot.draft import parse_protocol
 from maavideo2copilot.evaluate import Case, ManifestError, Sample, compare, evaluate, prepare
 from maavideo2copilot.evaluate import manifest as manifest_module
+from maavideo2copilot.evaluate.compare import InvalidReference, reference_deploys
 from maavideo2copilot.evaluate.run import OutputConflict
 
 PROTOCOL = parse_protocol(protocol_doc("v1"))
@@ -341,3 +342,26 @@ def test_truncated_copilot_site_response_is_a_manifest_error(monkeypatch):
     monkeypatch.setattr(manifest_module.urllib.request, "urlopen", lambda *a, **k: Truncated())
     with pytest.raises(ManifestError, match="111915"):
         manifest_module.fetch_copilot(111915)
+
+
+# ---- 人写作业里部署的类别和朝向 ----
+
+
+def unit_reference(name: str, direction_fields: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "stage_name": "act56side_ex04",
+        "opers": [{"name": "塔露拉", "skill": 1, "skill_usage": 0}],
+        "actions": [{"type": "Deploy", "name": name, "location": [5, 3], **direction_fields}],
+    }
+
+
+@pytest.mark.parametrize("fields", [{}, {"direction": None}], ids=["不写", "null"])
+def test_operator_deploy_without_direction_is_rejected(fields):
+    with pytest.raises(InvalidReference, match="没有写朝向"):
+        reference_deploys(unit_reference("塔露拉", fields), PROTOCOL, {"Mon3tr"})
+
+
+@pytest.mark.parametrize("fields", [{}, {"direction": None}, {"direction": "None"}], ids=["不写", "null", "None"])
+def test_summon_deploy_without_direction_compares_as_none(fields):
+    (deploy,) = reference_deploys(unit_reference("Mon3tr", fields), PROTOCOL, {"Mon3tr"})
+    assert deploy.direction == "None" and not deploy.is_operator

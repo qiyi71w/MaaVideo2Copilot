@@ -45,6 +45,33 @@ class Flag(StrEnum):
     NOT_IN_ROSTER = "not_in_roster"  # 识别出的干员不在编队名单内
 
 
+class UnitKind(StrEnum):
+    """部署的单位的类别。"""
+
+    OPERATOR = "operator"  # 干员
+    SUMMON = "summon"  # 召唤物
+    DEVICE = "device"  # 关卡装置
+
+
+@dataclass(frozen=True)
+class Unit:
+    """本局可能部署的一种召唤物或关卡装置。"""
+
+    name: str
+    kind: UnitKind  # SUMMON 或 DEVICE
+    costs: tuple[int, ...] = ()  # 数据里的部署费用（各阶段），用来和费用降幅比对
+
+
+@dataclass(frozen=True)
+class DeploySignals:
+    """部署时刻前后的画面读数：区分同名的干员、召唤物和关卡装置，以及判断同名冲突要不要提示。None 表示没读到。"""
+
+    summon_panel: bool | None = None  # 拖下去那张卡的信息面板上有召唤物图标（召唤物面板）
+    cost_drop: int | None = None  # 费用降幅：骤降前的读数减去骤降后的读数
+    remaining_change: int | None = None  # “剩余可放置角色”在部署前后的变化：-1 或 0
+    operator_card_waiting: bool | None = None  # 部署这一刻，同名干员的卡还在待部署区
+
+
 @dataclass(frozen=True)
 class Evidence:
     """一条证据：图片路径（相对输出目录）、说明、视频时间。"""
@@ -83,14 +110,20 @@ class DifficultyDecision:
 
 @dataclass(frozen=True)
 class DeployEvent:
+    """一次部署。部署的可以是干员、召唤物或关卡装置：name 是名字，kind 是类别。"""
+
     video_time: float  # 部署时刻：费用骤降的那一帧
-    operator: tuple[Candidate[str], ...]
-    skill: tuple[Candidate[int], ...]  # 几技能，1–3
+    name: tuple[Candidate[str], ...]
+    skill: tuple[Candidate[int], ...]  # 几技能，1–3；只对干员有意义
     elite: tuple[Candidate[int], ...]  # 精英化阶段，只用于内部判断朝向
     location: tuple[Candidate[tuple[int, int]], ...]  # 格子 (列, 行)，行号自上而下
     direction: tuple[Candidate[Direction], ...]
     evidence: tuple[Evidence, ...]
     flags: frozenset[Flag] = field(default_factory=frozenset)
+    kind: tuple[Candidate[UnitKind], ...] = (Candidate(UnitKind.OPERATOR, 1.0),)  # 名字最可能的那个单位的类别
+    role: tuple[Candidate[str], ...] = ()  # 干员的职业，按作业 role 的写法（如 "medic"）；同名冲突时写进动作
+    direction_ui: bool = True  # 部署前找到了朝向选择界面；没找到时召唤物和关卡装置的朝向写“无”
+    signals: DeploySignals = DeploySignals()
 
     def __post_init__(self):
         if not self.evidence:
@@ -148,3 +181,4 @@ class DeploymentObservation:
     speed_toggles: tuple[SpeedToggle, ...]
     deployments: tuple[DeployEvent, ...]
     battle_end: Evidence  # 第一张结算画面
+    units: tuple[Unit, ...] = ()  # 本局识别身份时用到的召唤物和关卡装置候选；名字和干员相同时是同名冲突

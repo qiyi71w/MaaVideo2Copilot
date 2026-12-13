@@ -81,7 +81,7 @@ def compile_one(identity, roster=()):
     evidence = (Evidence("deploy-01-panel.jpg", "信息面板", 18.0),)
     event = DeployEvent(
         video_time=18.0,
-        operator=identity.operator,
+        name=identity.name,
         skill=identity.skill,
         elite=identity.elite,
         location=(Candidate((1, 1), 0.99),),
@@ -109,8 +109,8 @@ def pending_at(draft, pointer):
 
 def test_clear_panel_gives_operator_and_skill_number():
     identity = identify("德克萨斯", "冲锋号令·γ型")
-    assert identity.operator[0] == Candidate("德克萨斯", 0.99)
-    assert identity.operator[0].confidence - identity.operator[1].confidence >= 0.2  # 缄默德克萨斯 只是相近
+    assert identity.name[0] == Candidate("德克萨斯", 0.99)
+    assert identity.name[0].confidence - identity.name[1].confidence >= 0.2  # 缄默德克萨斯 只是相近
     assert values(identity.skill) == [1]
     draft = compile_one(identity)
     assert draft["copilot"]["actions"][0]["name"] == "德克萨斯"
@@ -147,7 +147,7 @@ def test_operator_not_in_roster_is_pending_with_roster_names_as_candidates():
 
 def test_name_not_in_operator_data_is_pending():
     identity = identify("某位新干员", "新技能")
-    assert identity.operator == () and identity.skill == ()
+    assert identity.name == () and identity.skill == ()
     draft = compile_one(identity)
     assert draft["copilot"]["actions"][0]["name"] is None
     assert pending_at(draft, "/actions/0/name")[0]["candidates"] == []
@@ -165,7 +165,7 @@ class WithNewOperator(Catalog):
 
 def test_operator_missing_from_game_data_keeps_its_name_without_skill_or_elite_candidates():
     identity = Identifier(WithNewOperator()).identify(panels("新干员", "新技能"))
-    assert values(identity.operator) == ["新干员"]
+    assert values(identity.name) == ["新干员"]
     assert identity.skill == () and identity.elite == ()
 
 
@@ -238,7 +238,7 @@ def test_switched_card_only_counts_from_the_direction_ui_of_the_final_drag():
     final = final_card(reads, 30)
     assert [i for i, _ in final] == [30, 31, 32]
     identity = Identifier(Catalog()).identify([t for _, t in final])
-    assert identity.operator == (Candidate("塔露拉", 0.99),)
+    assert identity.name == (Candidate("塔露拉", 0.99),)
     assert values(identity.skill) == [1]
     # 没找到朝向选择 UI 时用全部读数：混了两张卡，干员名列为待确认项。
     ident = Identifier(Catalog())
@@ -251,7 +251,7 @@ def test_switched_card_only_counts_from_the_direction_ui_of_the_final_drag():
     assert "塔露拉" in [c["value"] for c in item["candidates"]]
     # 只是读丢了前缀（相像的名字）不算换卡。
     truncated = panels("缄默德克萨斯", "暗锋", frames=6) + panels("德克萨斯", "暗锋", frames=1)
-    assert ident.identify(truncated, one_card=False).operator[0].value == "缄默德克萨斯"
+    assert ident.identify(truncated, one_card=False).name[0].value == "缄默德克萨斯"
 
 
 def test_roster_keeps_names_read_in_most_formation_frames():

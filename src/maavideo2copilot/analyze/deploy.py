@@ -13,7 +13,7 @@
 
 import math
 import sys
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
@@ -34,7 +34,16 @@ from maavideo2copilot.analyze.screen import (
     ScreenReader,
 )
 from maavideo2copilot.analyze.video import Video
-from maavideo2copilot.observation import Candidate, DeployEvent, Direction, Evidence, Flag
+from maavideo2copilot.observation import (
+    Candidate,
+    DeployEvent,
+    DeploySignals,
+    Direction,
+    Evidence,
+    Flag,
+    Unit,
+    UnitKind,
+)
 from maavideo2copilot.resources import BUILDABLE_POSITIONS
 
 Tile = tuple[int, int]
@@ -52,6 +61,10 @@ _DETECTOR_ONLY = 0.85  # 没找到朝向选择 UI、只靠检测器时的最高�
 _MIN_CONFIDENCE = 0.01
 _COUNTDOWN_GAP = 0.5  # 费用递减动画中相邻两次读数最长的间隔（秒）；扫描每 0.2 秒一帧，中间读不出一帧也连得上
 NO_DIRECTION_UI_NOTE = "没找到朝向选择 UI：这是部署前最后一张侧视机位画面，朝向需要对照视频确认"
+NO_DIRECTION_UI_UNIT_NOTE = (
+    "部署前没有朝向选择界面：这是部署前最后一张侧视机位画面；召唤物和关卡装置没有朝向选择时朝向写“无”"
+)
+_KIND_NAMES = {UnitKind.OPERATOR: "干员", UnitKind.SUMMON: "召唤物", UnitKind.DEVICE: "关卡装置"}
 
 
 @dataclass(frozen=True)
@@ -176,8 +189,11 @@ class DeployFinder:
         out_dir: Path,
         identifier: Identifier,
         roster: tuple[str, ...],
+        devices: Sequence[Unit] = (),
+        summons: Callable[[str], Sequence[Unit]] = lambda name: (),
     ):
-        """roster 是编队名单，没拍到编队界面时为空。"""
+        """roster 是编队名单，没拍到编队界面时为空。devices 是本关的关卡装置（tokenCards），summons 按干员名给出
+        这名干员的召唤物。"""
         self.video = video
         self.reader = reader
         self.detector = detector
@@ -185,31 +201,46 @@ class DeployFinder:
         self.out_dir = out_dir
         self.identifier = identifier
         self.roster = roster
+        self.devices = tuple(devices)
+        self.summons = summons
+        self.units: list[Unit] = []  # find 用到的全部召唤物和关卡装置候选
+
+    def _units(self, owners: Sequence[str]) -> list[Unit]:
+        """一次部署可能的召唤物和关卡装置：owners 各自的召唤物，加上本关的关卡装置。"""
+        units = list(dict.fromkeys([u for name in owners for u in self.summons(name)] + list(self.devices)))
+        self.units = list(dict.fromkeys([*self.units, *units]))
+        return units
 
     def find(self, samples: Sequence[Sample]) -> list[DeployEvent]:
         """samples 是对局内的扫描结果，按时间排列。
 
-        预填的干员名和这一局里更早的部署相同时，干员离场后又部署了一次：这次部署加上“再部署”标记。
+        召唤物的候选取编队名单里各干员的召唤物；没拍到编队界面时，识别每次部署时取这一局在这次部署之前识别出的
+        干员的召唤物（召唤物的卡在主人部署以后才出现在待部署区），全部部署识别完以后 units 再补上这一局识别出的
+        全部干员的召唤物，草稿按这个完整的集合判断同名冲突。
+        预填的干员名和这一局里更早部署的干员相同时，干员离场后又部署了一次：这次部署加上“再部署”标记。
+        召唤物和关卡装置可以反复部署，不加这个标记；类别还没定下来的部署也不算已部署的干员。
         """
         by_index = {s.index: s for s in samples}
         deployed: list[Tile] = []
-        names: set[str] = set()
+        names: dict[str, None] = {}  # 这一局已部署、确定是干员的名字，按部署顺序
         events = []
         drops = find_cost_drops([s for s in samples if s.screen in (Screen.BATTLE, Screen.BATTLE_SIDE)])
         for n, drop in enumerate(drops, 1):
             print(f"分析费用骤降 {n}/{len(drops)}（{drop.after.time:.1f} 秒）", file=sys.stderr, flush=True)
-            result = self._examine(drop, samples, by_index, deployed, len(events) + 1)
+            units = self._units(self.roster or list(names))
+            result = self._examine(drop, samples, by_index, deployed, len(events) + 1, units)
             if result is None:
                 continue
             event = result.event
-            if event.operator:
-                name = event.operator[0].value
+            if event.name and [c.value for c in event.kind] == [UnitKind.OPERATOR]:
+                name = event.name[0].value
                 if name in names:
                     event = replace(event, flags=event.flags | {Flag.REDEPLOY})
-                names.add(name)
+                names[name] = None
             events.append(event)
             if result.tile is not None:
                 deployed.append(result.tile)
+        self._units(self.roster or list(names))
         return events
 
     def _drag_start(self, drop: CostDrop, samples: Sequence[Sample]) -> Sample | None:
@@ -272,7 +303,7 @@ class DeployFinder:
             return f"「{t.text}」" if t else "没读出"
 
         level = text.level if text.level is not None else "没读出"
-        note = f"拖卡时的信息面板：干员名{shown(text.name)}，技能名{shown(text.skill)}，等级 {level}"
+        note = f"拖卡时的信息面板：名字{shown(text.name)}，技能名{shown(text.skill)}，等级 {level}"
         return Evidence(path, note, self.video.time(index))
 
     def _examine(
@@ -282,6 +313,7 @@ class DeployFinder:
         by_index: dict[int, Sample],
         deployed: list[Tile],
         number: int,
+        units: Sequence[Unit],
     ) -> Deployment | None:
         drag_start = self._drag_start(drop, samples)
         w = self._read_window(drop, drag_start, by_index)
@@ -293,7 +325,8 @@ class DeployFinder:
 
         run = last_ui_run(w.ui)
         panels = final_card(w.panels, run[0][0] if run else None)
-        identity = self.identifier.identify([text for _, text in panels], one_card=bool(run))
+        signals = DeploySignals(cost_drop=drop.before.cost - drop.after.cost)
+        identity = self.identifier.identify([text for _, text in panels], bool(run), units, signals, self.roster)
 
         # 当时被占用的格子：之前部署过、拖卡前仍检测得到的格子（没有可用画面时按仍被占用处理）。
         seen_before = set().union(*w.before) if w.before else None
@@ -354,18 +387,24 @@ class DeployFinder:
 
         event = DeployEvent(
             video_time=round(when, 3),
-            operator=identity.operator,
+            name=identity.name,
             skill=identity.skill,
             elite=identity.elite,
             location=location,
             direction=direction,
             evidence=tuple(items),
             flags=identity.flags(self.roster),
+            kind=identity.kind,
+            role=identity.role,
+            direction_ui=bool(run),
+            signals=signals,
         )
-        name = identity.operator[0].value if identity.operator else "未定"
+        name = identity.name[0].value if identity.name else "未定"
+        what = "/".join(_KIND_NAMES[c.value] for c in identity.kind)
         facing = direction[0].value if direction else "未定"
         print(
-            f"  {when:.2f} 秒：部署，干员 {name}，格子 {list(top) if top else '未定'}，朝向 {facing}", file=sys.stderr
+            f"  {when:.2f} 秒：部署，{what} {name}，格子 {list(top) if top else '未定'}，朝向 {facing}",
+            file=sys.stderr,
         )
         return Deployment(event, top)
 
@@ -385,7 +424,8 @@ class DeployFinder:
                 return (), None
             index, frame = w.side_frame
             path = evidence.save(self.out_dir, f"deploy-{number:02d}-direction.jpg", frame)
-            return (), Evidence(path, NO_DIRECTION_UI_NOTE, self.video.time(index))
+            note = NO_DIRECTION_UI_NOTE if identity.operator or len(identity.kind) > 1 else NO_DIRECTION_UI_UNIT_NOTE
+            return (), Evidence(path, note, self.video.time(index))
         indices = [i for i, _ in run[1:]]
         center = self.geo.side.get(tile, ui_center)
         ranges = self.identifier.attack_ranges(identity, self.roster) if tile is not None else ()
