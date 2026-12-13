@@ -286,15 +286,16 @@ def render_report(draft: DraftJSON) -> str:
         for p in (draft["source"].get("video", ""), span, f"待确认项 {len(pending)} 个", f"动作 {len(actions)} 个")
         if p
     )
+    finalize = "在这份报告所在的目录里运行 <code>mv2c finalize draft.json --out 作业.json</code>。"
     if pending:
         guide = (
             "逐项对照证据图选定取值：在同一目录的 <code>draft.json</code> 里，找到 <code>pending</code> 中同一 id 的项，"
             '把取值按候选里的写法填进 <code>chosen</code>；操作型的项填 <code>"keep"</code>（保留）或 '
-            '<code>"delete"</code>（删除）。全部填完后运行 <code>mv2c finalize draft.json --out 作业.json</code>。'
+            f'<code>"delete"</code>（删除）。全部填完后，{finalize}'
         )
         items = "".join(_pending_item(copilot, item) for item in pending)
     else:
-        guide = "没有待确认项。核对时间线没有问题后，运行 <code>mv2c finalize draft.json --out 作业.json</code>。"
+        guide = f"没有待确认项。核对时间线没有问题后，{finalize}"
         items = '<p class="quiet">没有待确认项。</p>'
     return f"""<!doctype html>
 <html lang="zh-CN">
@@ -308,7 +309,7 @@ def render_report(draft: DraftJSON) -> str:
 <header class="page">
 <h1>草稿报告：<code>{_e(stage)}</code></h1>
 <p class="summary">{_e(summary)}</p>
-<p class="guide">{guide}</p>
+<p class="guide" id="guide">{guide}</p>
 </header>
 <nav aria-label="报告目录"><a href="#pending">待确认项 <span class="count">{len(pending)}</span></a><a href="#timeline">动作时间线 <span class="count">{len(actions)}</span></a><a href="#battle">对局信息</a></nav>
 <main>

@@ -104,6 +104,7 @@ def admission_frames(samples: Sequence[Scanned]) -> list[AdmissionFrame]:
             s.change,
             level=s.reading.level,
             title=s.title,
+            speed_active=s.reading.speed.active if s.reading.speed else None,
         )
         for s in samples
     ]

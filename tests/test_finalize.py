@@ -1,6 +1,8 @@
 """mv2c finalize：以子进程运行命令行，输入 JSON 草稿夹具，资源来自本地假上游。"""
 
+import errno
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -8,6 +10,7 @@ from pathlib import Path
 import pytest
 
 from fake_upstream import maa_files
+from maavideo2copilot.cli import main
 from maavideo2copilot.draft import compile_draft
 from maavideo2copilot.resources import MAA
 from maavideo2copilot.resources import upstream as up
@@ -287,6 +290,34 @@ def test_existing_output_is_kept_without_force(tmp_path, draft):
     proc = run(tmp_path, draft, "--out", str(out), "--force")
     assert proc.returncode == 0, proc.stdout
     assert json.loads(out.read_text("utf-8"))["actions"] == EXPECTED_ACTIONS
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows 上不支持硬链接时改用 rename")
+def test_without_hard_links_copilot_is_written_and_a_file_appearing_meanwhile_is_kept(
+    tmp_path, draft, monkeypatch, capsys
+):
+    """像 FAT/exFAT 一样不支持硬链接（os.link 抛 EPERM）时，照样写出作业，也照样不覆盖已有文件。"""
+    appear = False
+
+    def link(src, dst, *args, **kwargs):
+        if appear:  # 检查过输出文件不存在之后，别人在同一位置写了文件
+            Path(dst).write_text("user", "utf-8")
+        raise PermissionError(errno.EPERM, "Operation not permitted")
+
+    monkeypatch.setattr(os, "link", link)
+    path, out = tmp_path / "draft.json", tmp_path / "copilot.json"
+    path.write_text(json.dumps(draft), "utf-8")
+
+    assert main(["finalize", str(path), "--out", str(out)]) == 0
+    assert json.loads(out.read_text("utf-8"))["actions"] == EXPECTED_ACTIONS
+    assert not list(tmp_path.glob(".copilot.json.*"))  # 没有留下临时文件
+
+    out.unlink()
+    appear = True
+    capsys.readouterr()
+    assert main(["finalize", str(path), "--out", str(out)]) == 1
+    assert "已存在" in capsys.readouterr().out
+    assert out.read_text("utf-8") == "user"
 
 
 @pytest.mark.parametrize(

@@ -1,5 +1,10 @@
 """干员身份、几技能、编队名单和格子类型约束：合成的游戏数据和面板读数。"""
 
+from types import SimpleNamespace
+
+import pytest
+
+from maavideo2copilot import cli
 from maavideo2copilot.analyze.deploy import StageGeometry, final_card, tile_candidates
 from maavideo2copilot.analyze.identity import Identifier
 from maavideo2copilot.analyze.ocr import Text
@@ -17,7 +22,8 @@ from maavideo2copilot.observation import (
     SpeedState,
     TimeSpan,
 )
-from maavideo2copilot.resources import Operator, ResourceError, Skill
+from maavideo2copilot.resources import GAMEDATA, Operator, ResourceCache, Skill, UnknownOperator, open_resources
+from maavideo2copilot.resources import upstream as up
 
 # 名字 -> [(char_id, position, 技能名, 各精英阶段的等级上限)]。阿米娅有近战、远程两种形态。
 OPERATORS = {
@@ -44,7 +50,7 @@ class Catalog:
             for cid, _, skills, levels in forms:
                 if cid == char_id:
                     return skills, levels
-        raise ResourceError(f"游戏数据里没有干员 {char_id}")
+        raise UnknownOperator(f"游戏数据里没有干员 {char_id}")
 
     def skills(self, char_id):
         return [Skill(f"{char_id}_{n}", s) for n, s in enumerate(self._entry(char_id)[0], 1)]
@@ -139,6 +145,46 @@ def test_name_not_in_operator_data_is_pending():
     draft = compile_one(identity)
     assert draft["copilot"]["actions"][0]["name"] is None
     assert pending_at(draft, "/actions/0/name")[0]["candidates"] == []
+
+
+class WithNewOperator(Catalog):
+    """MAA 的干员数据里有、游戏数据里还没有的干员（两个上游分别固定版本时会出现）。"""
+
+    def operator_names(self):
+        return [*OPERATORS, "新干员"]
+
+    def operators(self, name):
+        return [Operator("char_new", name, "MELEE", "", ())] if name == "新干员" else super().operators(name)
+
+
+def test_operator_missing_from_game_data_keeps_its_name_without_skill_or_elite_candidates():
+    identity = Identifier(WithNewOperator()).identify(panels("新干员", "新技能"))
+    assert values(identity.operator) == ["新干员"]
+    assert identity.skill == () and identity.elite == ()
+
+
+@pytest.mark.parametrize("table", [up.SKILL_TABLE, up.CHARACTER_TABLE], ids=["skill-table", "character-table"])
+def test_game_data_download_failure_while_identifying_fails_analyze_without_a_draft(
+    tmp_path, fake, monkeypatch, capsys, table
+):
+    fake.publish_both("v1")
+    assert cli.main(["resources", "update"]) == 0
+    (ResourceCache().file_path(GAMEDATA, open_resources().gamedata_sha, table)).unlink()
+    fake.stop()  # 缺的表补下载不了
+
+    def identifying(video, staging, source, resources, battle=None):
+        Identifier(resources).identify(panels("德克萨斯", "剑雨"))
+        (staging / "draft.json").write_text("{}", "utf-8")
+        return {"copilot": {"actions": [], "stage_name": "act56side_ex04"}, "pending": []}
+
+    monkeypatch.setattr(cli, "Video", lambda path: SimpleNamespace(close=lambda: None))
+    monkeypatch.setattr(cli, "analyze", identifying)
+    video, out = tmp_path / "clip.mp4", tmp_path / "out"
+    video.write_bytes(b"video")
+    capsys.readouterr()
+    assert cli.main(["analyze", str(video), "--out", str(out)]) == 1
+    assert "无法访问" in capsys.readouterr().out
+    assert not out.exists()
 
 
 def test_partly_read_name_is_pending_and_keeps_the_closest_operator():

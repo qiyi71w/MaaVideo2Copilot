@@ -1,6 +1,7 @@
 """草稿编译：把一份部署观测编译成草稿。"""
 
 from dataclasses import dataclass
+from decimal import Decimal
 from enum import Enum
 from typing import Any, TypeVar
 
@@ -39,9 +40,6 @@ class Thresholds:
 
 DEFAULT_THRESHOLDS = Thresholds()
 
-# 比较把握程度时容许的浮点误差，避免 0.95 - 0.75 这类差值落在阈值的错误一侧。
-_EPSILON = 1e-9
-
 TOOL_MARK = "由工具生成（MaaVideo2Copilot）"
 REDEPLOY_REASON = "同一名干员离场后再次部署；里程碑 1 不生成撤退动作"
 NOT_IN_ROSTER_REASON = "识别出的干员不在编队名单内"
@@ -65,18 +63,30 @@ def _ranked(candidates: tuple[Candidate[T], ...]) -> list[Candidate[T]]:
     return sorted(candidates, key=lambda c: c.confidence, reverse=True)
 
 
+def _decimal(value: float) -> Decimal:
+    """按把握程度的十进制写法取值（例如 0.95、0.75），相减时没有二进制浮点误差：0.95 − 0.75 正好是 0.2，
+    0.8999999995 也仍然低于 0.9。"""
+    return Decimal(repr(value))
+
+
+def _shown(value: Decimal) -> str:
+    """原因里显示的数值：按原来的位数写出，不四舍五入，免得写出“0.90 低于 0.90”。"""
+    return f"{value.normalize():f}"
+
+
 def uncertainty(candidates: tuple[Candidate[Any], ...], thresholds: Thresholds) -> list[str]:
     """候选为什么拿不准；拿得准时返回空列表。"""
     ranked = _ranked(candidates)
     if not ranked:
         return ["没有候选"]
     reasons = []
-    top = ranked[0].confidence
-    second = ranked[1].confidence if len(ranked) > 1 else 0.0
-    if top < thresholds.min_confidence - _EPSILON:
-        reasons.append(f"最高把握 {top:.2f} 低于 {thresholds.min_confidence:.2f}")
-    if top - second < thresholds.min_margin - _EPSILON:
-        reasons.append(f"最高与次高把握之差 {top - second:.2f} 低于 {thresholds.min_margin:.2f}")
+    top = _decimal(ranked[0].confidence)
+    second = _decimal(ranked[1].confidence) if len(ranked) > 1 else Decimal(0)
+    min_confidence, min_margin = _decimal(thresholds.min_confidence), _decimal(thresholds.min_margin)
+    if top < min_confidence:
+        reasons.append(f"最高把握 {_shown(top)} 低于 {_shown(min_confidence)}")
+    if top - second < min_margin:
+        reasons.append(f"最高与次高把握之差 {_shown(top - second)} 低于 {_shown(min_margin)}")
     return reasons
 
 

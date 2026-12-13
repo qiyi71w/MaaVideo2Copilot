@@ -22,7 +22,7 @@ from maavideo2copilot.analyze.screen import PanelText
 from maavideo2copilot.draft import DEFAULT_THRESHOLDS
 from maavideo2copilot.draft.compiler import uncertainty
 from maavideo2copilot.observation import Candidate, Flag
-from maavideo2copilot.resources import Operator, ResourceError, Skill
+from maavideo2copilot.resources import Operator, Skill, UnknownOperator
 
 _MIN_SIMILARITY = 0.5  # 文字与名字的相似度低于它就不算这个名字
 _MAX_CANDIDATES = 5
@@ -141,13 +141,13 @@ class Identifier:
     def _skills(self, operator: Operator) -> list[Skill]:
         try:
             return self._catalog.skills(operator.char_id)
-        except ResourceError:  # 两个上游分别固定版本，MAA 有、游戏数据里还没有的干员
+        except UnknownOperator:  # 两个上游分别固定版本，MAA 有、游戏数据里还没有的干员；其他资源错误照常抛出
             return []
 
     def _max_levels(self, operator: Operator) -> tuple[int, ...]:
         try:
             return self._catalog.max_levels(operator.char_id)
-        except ResourceError:
+        except UnknownOperator:
             return ()
 
     def identify(self, panels: Sequence[PanelText], one_card: bool = True) -> Identity:

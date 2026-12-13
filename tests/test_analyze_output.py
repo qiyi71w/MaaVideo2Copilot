@@ -1,6 +1,9 @@
 """mv2c analyze 写输出目录的安全性：分析本身用假的实现代替，只看发布结果。"""
 
+import errno
+import io
 import os
+from pathlib import Path
 
 import pytest
 
@@ -145,6 +148,64 @@ def test_temporary_write_failure_is_reported_on_stdout(tmp_path, run, monkeypatc
     assert code == 1
     assert "No space left on device" in stdout
     assert not out.exists()
+
+
+def no_hard_links(monkeypatch, before=None):
+    """像 FAT/exFAT 一样不支持硬链接：os.link 抛 EPERM。before(dst) 在抛出前执行。"""
+
+    def link(src, dst, *args, **kwargs):
+        if before:
+            before(dst)
+        raise PermissionError(errno.EPERM, "Operation not permitted")
+
+    monkeypatch.setattr(os, "link", link)
+
+
+posix_only = pytest.mark.skipif(os.name == "nt", reason="Windows 上不支持硬链接时改用 rename")
+
+
+@posix_only
+def test_without_hard_links_files_are_still_written(tmp_path, run, monkeypatch):
+    no_hard_links(monkeypatch)
+    out = tmp_path / "out"
+    code, _ = run(out)
+    assert code == 0
+    assert sorted(p.name for p in out.iterdir()) == [IMAGE, "draft.json"]  # 没有留下临时文件
+    assert (out / IMAGE).read_bytes() == NEW_IMAGE
+    assert (out / "draft.json").read_text("utf-8") == '{"format": 1}'
+
+
+@posix_only
+def test_without_hard_links_a_file_appearing_after_the_checks_is_not_overwritten(tmp_path, run, monkeypatch):
+    no_hard_links(monkeypatch, before=lambda dst: Path(dst).write_bytes(b"user") if Path(dst).name == IMAGE else None)
+    out = tmp_path / "out"
+    code, stdout = run(out)
+    assert code == 1
+    assert IMAGE in stdout
+    assert (out / IMAGE).read_bytes() == b"user"
+    assert not (out / "draft.json").exists()
+
+
+@posix_only
+@pytest.mark.parametrize("replaced", [False, True], ids=["own-file", "replaced-by-someone-else"])
+def test_without_hard_links_a_failed_write_removes_only_the_file_it_created(tmp_path, run, monkeypatch, replaced):
+    no_hard_links(monkeypatch)
+
+    class Failing(io.FileIO):
+        def write(self, data):
+            if replaced:  # 写到一半时，别人把这个位置换成了自己的文件
+                Path(self.name).unlink()
+                Path(self.name).write_bytes(b"user")
+            raise OSError(errno.ENOSPC, "No space left on device")
+
+    monkeypatch.setattr(cli, "open", lambda path, mode: Failing(path, mode.replace("b", "")), raising=False)
+    out = tmp_path / "out"
+    code, stdout = run(out)
+    assert code == 1
+    assert "No space left on device" in stdout
+    assert sorted(p.name for p in out.iterdir()) == ([IMAGE] if replaced else [])
+    if replaced:
+        assert (out / IMAGE).read_bytes() == b"user"
 
 
 def test_multiple_battles_without_choice_list_them_with_exit_4_and_write_nothing(tmp_path, run, monkeypatch):

@@ -37,6 +37,13 @@ class DirectionThresholds:
     选定方向后箭头所在扇区新增约 750–1500 个亮白像素，其他扇区和未选定时约 0–45。"""
 
     ring: tuple[float, float] = (90.0, 210.0)  # 箭头所在环形区域的内、外半径（像素）
+    # 亮白像素（箭头）：OpenCV HSV 的亮度高于 bright_value、饱和度低于 bright_saturation
+    bright_value: int = 225
+    bright_saturation: int = 90
+    # 橙色像素（攻击范围高亮的斜纹）：色相在 orange_hue 范围内（含两端），饱和度、亮度高于下限
+    orange_hue: tuple[int, int] = (5, 22)
+    orange_saturation: int = 120
+    orange_value: int = 150
     chosen: float = 300.0  # 某个扇区新增的亮白像素至少这么多，这一帧才算已经选定方向
     noise: float = 60.0  # 比较扇区之前，各扇区的新增像素先减去这么多（未选定的扇区约 0–45）
     patch: int = 9  # 范围格格心周围取边长 2×patch 的方块统计新增的橙色
@@ -44,23 +51,26 @@ class DirectionThresholds:
     range_margin: float = 0.1  # 范围高亮最高分比次高分高出的比例（相对最高分）至少这么多，才给出方向
     conflict_cap: float = 0.5  # 箭头和范围高亮不一致时，各候选的把握最多这么高
     conflict_range: float = 0.4  # 不一致时，范围高亮的方向至少给这么高的把握（低于箭头的方向，箭头为主）
+    min_confidence: float = 0.01  # 把握低于它的方向不列为候选
 
 
 DEFAULT_DIRECTION_THRESHOLDS = DirectionThresholds()
-_MIN_CONFIDENCE = 0.01
 
 
-def bright_mask(frame: np.ndarray) -> np.ndarray:
+def bright_mask(frame: np.ndarray, thresholds: DirectionThresholds = DEFAULT_DIRECTION_THRESHOLDS) -> np.ndarray:
     """亮白像素（箭头）。"""
     hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
-    return ((hsv[..., 2] > 225) & (hsv[..., 1] < 90)).astype(np.float32)
+    return ((hsv[..., 2] > thresholds.bright_value) & (hsv[..., 1] < thresholds.bright_saturation)).astype(np.float32)
 
 
-def orange_mask(frame: np.ndarray) -> np.ndarray:
+def orange_mask(frame: np.ndarray, thresholds: DirectionThresholds = DEFAULT_DIRECTION_THRESHOLDS) -> np.ndarray:
     """攻击范围高亮的橙色斜纹。"""
     hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
     h, s, v = hsv[..., 0], hsv[..., 1], hsv[..., 2]
-    return ((h >= 5) & (h <= 22) & (s > 120) & (v > 150)).astype(np.float32)
+    low, high = thresholds.orange_hue
+    return ((h >= low) & (h <= high) & (s > thresholds.orange_saturation) & (v > thresholds.orange_value)).astype(
+        np.float32
+    )
 
 
 def _sectors(
@@ -81,7 +91,7 @@ def arrow_scores(
     thresholds: DirectionThresholds = DEFAULT_DIRECTION_THRESHOLDS,
 ) -> dict[Direction, float]:
     """各扇区相对参考帧新增的亮白像素数。"""
-    delta = np.clip(bright_mask(frame) - bright_mask(reference), 0, 1)
+    delta = np.clip(bright_mask(frame, thresholds) - bright_mask(reference, thresholds), 0, 1)
     return {d: float(delta[m].sum()) for d, m in _sectors(frame.shape, center, thresholds.ring).items()}
 
 
@@ -118,7 +128,7 @@ def range_scores(
     """每个方向的得分：攻击范围朝这个方向时覆盖的格子（在地图内的）格心附近新增橙色比例的平均，减去只有朝别的方向
     才覆盖的格子上的平均。后一项让范围格被地图边界截成另一个朝向的子集时，多出来的高亮仍能把两个朝向分开。
     给了几个范围时，每个方向取得分最高的范围。"""
-    delta = np.clip(orange_mask(frame) - orange_mask(reference), 0, 1)
+    delta = np.clip(orange_mask(frame, thresholds) - orange_mask(reference, thresholds), 0, 1)
     r = thresholds.patch
     lit: dict[Tile, float] = {}
 
@@ -195,7 +205,7 @@ def judge_direction(
     candidates = tuple(
         Candidate(d, round(min(c, 1.0), 3))
         for d, c in sorted(confidence.items(), key=lambda item: (-item[1], item[0] != top))
-        if c >= _MIN_CONFIDENCE
+        if c >= thresholds.min_confidence
     )
     average = {d: float(np.mean([s[d] for s in pixels])) for d in DIRECTIONS}
     return DirectionJudgement(candidates, tuple(chosen), average, range_dir)

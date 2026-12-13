@@ -147,17 +147,42 @@ def test_not_in_roster_item_offers_recognized_names_then_undeployed_roster():
     [
         (cands((Direction.UP, 0.9)), False),
         (cands((Direction.UP, 0.89)), True),
+        (cands((Direction.UP, 0.899)), True),
+        (cands((Direction.UP, 0.8999999995)), True),
         (cands((Direction.UP, 0.95), (Direction.RIGHT, 0.75)), False),
         (cands((Direction.UP, 0.95), (Direction.RIGHT, 0.76)), True),
+        (cands((Direction.UP, 0.999), (Direction.RIGHT, 0.8)), True),
         ((), True),
     ],
-    ids=["top-at-threshold", "top-below", "margin-at-threshold", "margin-below", "no-candidates"],
+    ids=[
+        "top-at-threshold",
+        "top-below",
+        "top-just-below",
+        "top-a-hair-below",
+        "margin-at-threshold",
+        "margin-below",
+        "margin-just-below",
+        "no-candidates",
+    ],
 )
 def test_threshold_boundaries(direction, pending):
     draft = compile_(observe([deploy(18.0, "塔露拉", direction=direction)]))
     assert bool(items_at(draft, "/actions/0/direction")) == pending
     expected = direction[0].value.value if direction else None
     assert draft["copilot"]["actions"][0]["direction"] == expected
+
+
+@pytest.mark.parametrize(
+    ("direction", "reason"),
+    [
+        (cands((Direction.UP, 0.899)), "最高把握 0.899 低于 0.9"),
+        (cands((Direction.UP, 0.999), (Direction.RIGHT, 0.8)), "最高与次高把握之差 0.199 低于 0.2"),
+    ],
+    ids=["top", "margin"],
+)
+def test_reason_shows_values_just_below_a_threshold_without_rounding_them_up(direction, reason):
+    draft = compile_(observe([deploy(18.0, "塔露拉", direction=direction)]))
+    assert [p["reason"] for p in items_at(draft, "/actions/0/direction")] == [reason]
 
 
 def test_thresholds_are_configurable():

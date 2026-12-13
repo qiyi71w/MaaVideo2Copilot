@@ -6,8 +6,8 @@
   战斗帧。战斗画面之间隔着转场、而且中断超过 _BREAK 秒，才算另一个对局，读数偶尔失败的一两帧不会把对局切开。
 - 开局检查：候选对局的第一个战斗帧上击杀数必须是 0、场上必须没有干员，开场标题里要读到关卡代号。
 - 跳剪：常规机位下，一帧的整体差异分数远高于前后正常画面的水平，而且不能用画面状态变化解释：前后 _MARGIN 秒内
-  没有侧视机位（机位切换、拖卡界面）或暂停，也不在对局开头的淡入里；或者击杀数回退。费用跳涨不算依据，
-  技能也会立即回费。
+  没有侧视机位（机位切换、拖卡界面）或暂停，不在对局开头的淡入里，也不在对局结束以后（倍速按钮变暗，“任务完成”
+  横幅滑入，转入结算）；或者击杀数回退。费用跳涨不算依据，技能也会立即回费。
 """
 
 import statistics
@@ -87,6 +87,7 @@ class AdmissionFrame:
     operators: int | None = None  # 场上检测到的干员数量；只在候选对局的第一个战斗帧上检测
     level: float | None = None  # 常规机位画面战场中央的平均灰度，用来标出暂停
     title: str | None = None  # 读到的关卡代号，只在开场前后读
+    speed_active: bool | None = None  # 常规机位上倍速按钮可点；对局结束后按钮变暗，读不出按钮时为 None
 
 
 @dataclass(frozen=True)
@@ -174,19 +175,36 @@ def opening_problem(frames: Sequence[AdmissionFrame], battle: Battle) -> str | N
     return None
 
 
-def _explained(frames: Sequence[AdmissionFrame], battle: Battle, k: int) -> bool:
+def _ended(frames: Sequence[AdmissionFrame], battle: Battle) -> int | None:
+    """对局结束后的第一帧：对局末尾倍速按钮一直是暗的那一段的开头。对局结束时倍速按钮变暗，“任务完成”横幅同时滑入，
+    之后转入结算。读不出按钮的帧不打断这一段；按钮可点或侧视机位（还在拖卡）说明对局还没结束。没有这一段时返回 None。
+
+    击杀数达到敌人总数不能代替这个信号：有的关卡击杀数满了以后对局还要持续十几秒甚至更久。"""
+    ended = None
+    for k in range(battle.end, battle.first, -1):
+        f = frames[k]
+        if f.screen == Screen.BATTLE_SIDE or f.speed_active:
+            break
+        if f.speed_active is False:
+            ended = k
+    return ended
+
+
+def _explained(frames: Sequence[AdmissionFrame], battle: Battle, k: int, ended: int | None) -> bool:
     """第 k-1、k 帧之间的突变能用画面状态变化解释：落在对局开头的淡入里，或者前后 _MARGIN 秒内有侧视机位
-    （机位切换、拖卡界面）或暂停。读不出 HUD 的帧不算解释。"""
-    lo, hi = frames[k - 1].time - _MARGIN, frames[k].time + _MARGIN
-    if lo <= frames[battle.first].time:
+    （机位切换、拖卡界面）或暂停，或者在对局结束（ended，见 _ended）前 _MARGIN 秒以后。读不出 HUD 的帧不算解释。"""
+    before, after = frames[k - 1].time, frames[k].time
+    if seconds(before - frames[battle.first].time) <= _MARGIN:
+        return True
+    if ended is not None and seconds(frames[ended].time - after) <= _MARGIN:
         return True
     j = k - 1
-    while j >= battle.first and frames[j].time >= lo:
+    while j >= battle.first and seconds(before - frames[j].time) <= _MARGIN:
         if frames[j].screen in _EXPLAINING:
             return True
         j -= 1
     j = k
-    while j <= battle.end and frames[j].time <= hi:
+    while j <= battle.end and seconds(frames[j].time - after) <= _MARGIN:
         if frames[j].screen in _EXPLAINING:
             return True
         j += 1
@@ -205,12 +223,13 @@ def _normal_change(frames: Sequence[AdmissionFrame], battle: Battle, k: int) -> 
 
 def jump_cut_problem(frames: Sequence[AdmissionFrame], battle: Battle) -> str | None:
     """对局里有跳剪时返回原因：先看画面突变，再看击杀数回退。frames 里的暂停应已标出（mark_pauses）。"""
+    ended = _ended(frames, battle)
     for k in range(battle.first + 1, battle.end + 1):
         f = frames[k]
         if f.screen != Screen.BATTLE or frames[k - 1].screen != Screen.BATTLE or f.change < _JUMP_MIN:
             continue
         ratio = f.change / _normal_change(frames, battle, k)
-        if ratio >= _JUMP_RATIO and not _explained(frames, battle, k):
+        if ratio >= _JUMP_RATIO and not _explained(frames, battle, k, ended):
             return (
                 f"有跳剪：{clock(frames[k - 1].time)}–{clock(f.time)} 之间画面突变，"
                 f"变化是前后正常画面的 {ratio:.1f} 倍，不是机位切换、暂停或拖卡造成的"

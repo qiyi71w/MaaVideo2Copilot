@@ -9,7 +9,7 @@ from typing import Any
 from maavideo2copilot.resources import upstream as up
 from maavideo2copilot.resources import validate
 from maavideo2copilot.resources.cache import ResourceCache
-from maavideo2copilot.resources.errors import ResourceError
+from maavideo2copilot.resources.errors import ResourceError, UnknownOperator
 
 # 地图格子的 buildableType 允许的干员 position：1 近战位，2 远程位，3 两种都可以；其他值不可部署。
 BUILDABLE_POSITIONS: dict[int, frozenset[str]] = {
@@ -154,7 +154,7 @@ class Resources:
         try:
             return self._characters[char_id]
         except KeyError:
-            raise ResourceError(f"游戏数据里没有干员 {char_id}") from None
+            raise UnknownOperator(f"游戏数据里没有干员 {char_id}") from None
 
     def skills(self, char_id: str) -> list[Skill]:
         """干员的技能列表，按一技能、二技能……排列。"""

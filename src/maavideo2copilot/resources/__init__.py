@@ -11,7 +11,7 @@ from maavideo2copilot.resources.data import (
     StageMap,
     open_resources,
 )
-from maavideo2copilot.resources.errors import ResourceError
+from maavideo2copilot.resources.errors import ResourceError, UnknownOperator
 from maavideo2copilot.resources.upstream import GAMEDATA, MAA, UPSTREAMS, GitHub, Upstream
 
 __all__ = [
@@ -29,6 +29,7 @@ __all__ = [
     "Skill",
     "StageInfo",
     "StageMap",
+    "UnknownOperator",
     "Upstream",
     "UpstreamStatus",
     "default_cache_dir",

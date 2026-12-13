@@ -218,6 +218,45 @@ def test_opening_fade_in_right_after_the_first_battle_frame_is_not_a_jump_cut():
     assert admit(seq, no_operators) == Battle(10, 70)
 
 
+def test_opening_fade_in_exactly_half_a_second_after_the_first_battle_frame_at_12_fps():
+    # 12 fps 每 2 帧取一帧：第一个战斗帧是第 22 帧（1.833 秒），淡入的突变落在第 28 帧（2.333 秒）和第 30 帧之间。
+    def at12(index, screen, **fields):
+        if screen == B:
+            change = NORMAL_CHANGE[index // 2 % len(NORMAL_CHANGE)]
+            fields = {"kills": 0, "cost": 10, "change": change, "level": 100.0, **fields}
+        return AdmissionFrame(index, round(index / 12, 3), screen, **fields)
+
+    seq = [at12(i, T, title="DS-EX-4") for i in range(0, 22, 2)]
+    seq += [at12(i, B, **({"change": 12.0} if i == 30 else {})) for i in range(22, 400, 2)]
+    seq += [at12(400, S)]
+    assert admit(seq, no_operators) == Battle(11, len(seq) - 1)
+
+
+def battle_with_ending():
+    """开局倍速按钮暗一会儿；对局结束时倍速按钮变暗，“任务完成”横幅滑入，画面几次整体突变后转场进入结算。"""
+    seq = frames(
+        (T, 10),
+        (B, 3, {"speed_active": False}),
+        (B, 57, {"speed_active": True}),
+        (B, 10, {"speed_active": False}),  # 第 70 帧（14.0 秒）起对局结束
+        (T, 5),
+        (S, 5),
+    )
+    for k, change in ((70, 18.5), (71, 9.5), (72, 12.0), (76, 10.7)):
+        seq = at(seq, k, change=change)
+    return seq
+
+
+def test_mission_accomplished_banner_at_battle_end_is_not_a_jump_cut():
+    assert admit(battle_with_ending(), no_operators) == Battle(10, 85)
+
+
+def test_jump_cut_a_second_before_the_battle_end_is_still_a_jump_cut():
+    seq = at(battle_with_ending(), 64, change=20.0)
+    with pytest.raises(UnsupportedVideo, match="0:12.6–0:12.8"):
+        admit(seq, no_operators)
+
+
 def test_interruption_of_exactly_the_break_does_not_split_a_battle():
     def at30(index, screen, **fields):  # 30 fps 视频的帧号和时间（视频时间取到毫秒）
         if screen == B:

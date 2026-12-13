@@ -167,3 +167,13 @@ def test_battle_information_and_resource_versions(page, draft):
         assert value in info
     assert "0:11.4–1:47.8" in info
     assert "突袭" in info
+
+
+@pytest.mark.parametrize("pending", [True, False], ids=["with-pending", "without-pending"])
+def test_guide_gives_a_finalize_command_that_runs_where_the_report_is(tmp_path, draft, pending):
+    # 草稿和报告在同一个输出目录里；命令只写文件名，所以要说明在这个目录里运行。
+    if not pending:
+        draft["pending"] = []
+    write_report(tmp_path, draft)
+    guide = Page((tmp_path / REPORT_FILE).read_text("utf-8")).text["guide"]
+    assert "在这份报告所在的目录里运行 mv2c finalize draft.json --out 作业.json" in guide
