@@ -14,7 +14,7 @@
 import math
 import sys
 from collections.abc import Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 import numpy as np
@@ -34,7 +34,7 @@ from maavideo2copilot.analyze.screen import (
     ScreenReader,
 )
 from maavideo2copilot.analyze.video import Video
-from maavideo2copilot.observation import Candidate, DeployEvent, Direction, Evidence
+from maavideo2copilot.observation import Candidate, DeployEvent, Direction, Evidence, Flag
 from maavideo2copilot.resources import BUILDABLE_POSITIONS
 
 Tile = tuple[int, int]
@@ -187,9 +187,13 @@ class DeployFinder:
         self.roster = roster
 
     def find(self, samples: Sequence[Sample]) -> list[DeployEvent]:
-        """samples 是对局内的扫描结果，按时间排列。"""
+        """samples 是对局内的扫描结果，按时间排列。
+
+        预填的干员名和这一局里更早的部署相同时，干员离场后又部署了一次：这次部署加上“再部署”标记。
+        """
         by_index = {s.index: s for s in samples}
         deployed: list[Tile] = []
+        names: set[str] = set()
         events = []
         drops = find_cost_drops([s for s in samples if s.screen in (Screen.BATTLE, Screen.BATTLE_SIDE)])
         for n, drop in enumerate(drops, 1):
@@ -197,7 +201,13 @@ class DeployFinder:
             result = self._examine(drop, samples, by_index, deployed, len(events) + 1)
             if result is None:
                 continue
-            events.append(result.event)
+            event = result.event
+            if event.operator:
+                name = event.operator[0].value
+                if name in names:
+                    event = replace(event, flags=event.flags | {Flag.REDEPLOY})
+                names.add(name)
+            events.append(event)
             if result.tile is not None:
                 deployed.append(result.tile)
         return events

@@ -19,6 +19,7 @@ from maavideo2copilot.observation import (
     Direction,
     Estimate,
     Evidence,
+    Flag,
     Source,
     SpeedState,
     TimeSpan,
@@ -359,3 +360,35 @@ def test_deploy_without_direction_ui_still_has_a_side_view_screenshot(tmp_path):
     assert shot is not None and (tmp_path / shot.image).is_file()
     assert "没找到朝向选择 UI" in shot.note
     assert DRAG / FPS <= shot.video_time < LANDED / FPS
+
+
+class TwoDeploysVideo(FakeVideo):
+    """同一名干员部署、离场后在同一格再部署一次：合成视频重复两遍。"""
+
+    frame_count = 2 * FRAMES
+
+    def frames(self, start, stop):
+        for i in range(max(0, start), min(stop, self.frame_count)):
+            yield i, deploy_frame(i % FRAMES, self.diamond)
+
+    def frame(self, index):
+        return deploy_frame(index % FRAMES, self.diamond)
+
+
+def test_second_deployment_of_the_same_operator_is_flagged_as_redeploy(tmp_path):
+    geometry = StageGeometry([[{"buildableType": 2}] * 11 for _ in range(9)], SIDE, SIDE)
+    video = TwoDeploysVideo(True)
+    finder = DeployFinder(video, FakeReader(), detector, geometry, tmp_path, Identifier(Catalog()), ())
+    samples = [
+        Sample(
+            i,
+            i / FPS,
+            Screen.BATTLE_SIDE if DRAG <= i % FRAMES < LANDED else Screen.BATTLE,
+            20 if i % FRAMES < LANDED else 5,
+        )
+        for i in range(0, video.frame_count, 2)
+    ]
+    first, second = finder.find(samples)
+    assert first.operator[0].value == second.operator[0].value == "冻河"
+    assert Flag.REDEPLOY not in first.flags
+    assert Flag.REDEPLOY in second.flags
