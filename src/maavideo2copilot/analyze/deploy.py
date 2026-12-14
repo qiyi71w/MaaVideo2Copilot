@@ -235,7 +235,7 @@ def side_runs(samples: Sequence[Sample]) -> list[list[Sample]]:
 
 def next_drag(samples: Sequence[Sample], index: int) -> int | None:
     """index 之后下一段侧视机位（中间隔着常规机位画面）的第一帧帧号；没有时为 None。
-    放下以后的读数只用到这里为止：之后的变化属于下一次拖卡。"""
+    0 费部署没有骤降标出放下的时刻：一段侧视机位之后的卡片变化只看到这里为止，之后的变化属于下一段。"""
     battle = False
     for s in samples:
         if s.index <= index:
@@ -251,7 +251,7 @@ class _Around:
     """一次拖卡前后的扫描读数。"""
 
     before: list[Sample]  # 拖卡开始前 _BEFORE 秒内
-    settled: list[Sample]  # 放下 _SETTLE 秒以后、_AFTER 秒以内，到下一段侧视机位为止
+    settled: list[Sample]  # 放下 _SETTLE 秒以后、_AFTER 秒以内，到 cut 为止
 
     @property
     def cards_before(self) -> Sample | None:
@@ -266,9 +266,9 @@ class _Around:
         return card_change(before.cards if before else None, after.cards if after else None, amount)
 
 
-def around(samples: Sequence[Sample], first: Sample, end: tuple[int, float]) -> _Around:
-    """first 是拖卡开始的扫描帧，end 是放下的时刻（帧号, 秒）。0 费部署的发现和确认都用它，时间基准相同。"""
-    cut = next_drag(samples, end[0])
+def around(samples: Sequence[Sample], first: Sample, end: tuple[int, float], cut: int | None) -> _Around:
+    """first 是拖卡开始的扫描帧，end 是放下的时刻（帧号, 秒），放下以后的读数用到帧 cut 之前为止。
+    0 费部署的发现和确认都用它，时间基准和 cut 都相同。"""
     return _Around(
         [s for s in samples if s.index < first.index and first.time - s.time <= _BEFORE],
         [
@@ -448,7 +448,10 @@ class DeployFinder:
             what = "0 费单位的拖卡" if drop.zero_cost else "费用骤降"
             print(f"分析{what} {n}/{len(drops)}（{drop.after.time:.1f} 秒）", file=sys.stderr, flush=True)
             units = self._units(self.roster or list(names))
-            result = self._examine(drop, samples, by_index, deployed, len(events) + 1, units)
+            # 放下以后的读数用到下一次骤降为止：一次卡片变化、剩余可放置角色的变化只确认一次部署。放下后马上点开别的
+            # 卡或场上单位（又切到侧视机位）不改变待部署区，不截断。
+            cut = drops[n].after.index if n < len(drops) else None
+            result = self._examine(drop, samples, by_index, deployed, len(events) + 1, units, cut)
             if result is None:
                 continue
             event = result.event
@@ -474,7 +477,8 @@ class DeployFinder:
                 continue
             end = run[-1]
             after = next((s for s in samples if s.index > end.index), None)
-            if after is not None and around(samples, run[0], (end.index, end.time)).card_change(0) is not None:
+            cut = next_drag(samples, end.index)
+            if after is not None and around(samples, run[0], (end.index, end.time), cut).card_change(0) is not None:
                 result.append(CostDrop(end, after, zero_cost=True))
         return result
 
@@ -490,10 +494,8 @@ class DeployFinder:
                 break
         return start
 
-    def _read_window(
-        self, drop: CostDrop, drag_start: Sample | None, by_index: dict[int, Sample], cut: int | None
-    ) -> _Window:
-        """逐帧读一次部署前后的画面，读到 cut（下一段侧视机位的第一帧）为止。
+    def _read_window(self, drop: CostDrop, drag_start: Sample | None, by_index: dict[int, Sample]) -> _Window:
+        """逐帧读一次部署前后的画面。
         扫描帧里没有拖卡界面时（拖卡很快，落在两张扫描帧之间），骤降前一张扫描帧和骤降之间没抽到的帧也看一下
         是不是侧视机位的拖卡界面：每次这样的骤降只多读几帧。"""
         fps = self.video.fps
@@ -501,8 +503,6 @@ class DeployFinder:
         start = first - round(_BEFORE * fps)
         ui_start = first - round(_UI_MARGIN * fps)
         stop = drop.after.index + round(_AFTER * fps) + 1
-        if cut is not None:
-            stop = min(stop, cut)
         w = _Window()
         for i, frame in self.video.frames(start, stop):
             sample = by_index.get(i)
@@ -562,9 +562,13 @@ class DeployFinder:
         deployed: list[Tile],
         number: int,
         units: Sequence[Unit],
+        cut: int | None,
     ) -> Deployment | None:
+        """cut 是下一次骤降的帧号：放下以后的读数用到它之前。0 费部署没有骤降，和发现它时一样截到下一段侧视机位。"""
+        if drop.zero_cost:
+            cut = next_drag(samples, drop.before.index)
         drag_start = self._drag_start(drop, samples)
-        w = self._read_window(drop, drag_start, by_index, next_drag(samples, drop.before.index))
+        w = self._read_window(drop, drag_start, by_index)
         drop_index = w.drop_index if w.drop_index is not None else drop.after.index
         when = self.video.time(drop_index)
         if drag_start is None and not w.ui and not w.panels:
@@ -576,7 +580,7 @@ class DeployFinder:
         panels = final_card(w.panels, start)
         # 0 费部署从拖卡界面最后一帧算起，和发现它时（_zero_cost_drops）用同一份读数
         end = (drop.before.index, drop.before.time) if drop.zero_cost else (drop_index, when)
-        readings = around(samples, drag_start or drop.before, end)
+        readings = around(samples, drag_start or drop.before, end, cut)
         before, settled = readings.before, readings.settled
         cards_before, cards_after = readings.cards_before, readings.cards_after
         change = readings.card_change(drop.amount)
@@ -592,14 +596,17 @@ class DeployFinder:
             operator_card_waiting=self._operator_card_waiting(identity, cards_before.cards if cards_before else None),
         )
 
-        # 当时被占用的格子：之前部署过、拖卡前仍检测得到的格子（没有可用画面时按仍被占用处理）。只对干员排除：
-        # 召唤物和关卡装置（例如落地即爆的棋子）常在同一格连续部署，格子只要求在地图内。
+        # 当时被占用的格子：之前部署过、拖卡前仍检测得到的格子（没有可用画面时按仍被占用处理）。干员按拖卡前
+        # _BEFORE 秒内的检测框，不放在任何占着的格子上；召唤物和关卡装置（例如落地即爆、常在同一格连续部署的棋子）
+        # 只看拖卡前最后一张常规机位画面：那时格子上还有单位才算占着。
+        operator = all(c.value == UnitKind.OPERATOR for c in identity.kind)
         seen_before = set().union(*w.before) if w.before else None
-        if all(c.value == UnitKind.OPERATOR for c in identity.kind):
-            occupied = {t for t in deployed if seen_before is None or t in seen_before}
+        still = (w.before[-1] if w.before else None) if not operator else seen_before
+        occupied = {t for t in deployed if still is None or t in still}
+        if operator:
             allowed = self.geo.deployable(identity.tile_positions(self.roster)) - occupied
         else:
-            allowed = self.geo.in_map()
+            allowed = self.geo.in_map() - occupied
 
         ui_center = None
         if run:
@@ -782,9 +789,11 @@ class DeployFinder:
             late = []  # 放下以后画面整体变过，持续变化的格子不可信
         if not late and not soon:
             return {}, {}
+        # 一直在变的格子按放下以后的变化量；只在刚放下时变了的格子按那时的变化量，低一档
+        persistent = {t: min((c[t] for c in late), default=0.0) for t in boxes}
         values = {
-            t: max(min((c[t] for c in late), default=0.0), max((c[t] for c in soon), default=0.0) - _DROP_SPREAD)
-            for t in boxes
+            t: v if v >= _DROP_MIN else max((c[t] for c in soon), default=0.0) - _DROP_SPREAD
+            for t, v in persistent.items()
         }
         candidates = {t: v for t, v in values.items() if t in allowed and v >= _DROP_MIN}
         if not candidates:
