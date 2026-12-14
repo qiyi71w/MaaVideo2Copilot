@@ -117,7 +117,7 @@ class DifficultyDecision:
 class DeployEvent:
     """一次部署。部署的可以是干员、召唤物或关卡装置：name 是名字，kind 是类别。"""
 
-    video_time: float  # 部署时刻：费用骤降的那一帧
+    video_time: float  # 部署时刻：费用骤降的那一帧；没有费用骤降的部署取拖卡界面结束后的第一帧
     name: tuple[Candidate[str], ...]
     skill: tuple[Candidate[int], ...]  # 几技能，1–3；没有技能的干员只有一个把握 1.0 的 0；只对干员有意义
     elite: tuple[Candidate[int], ...]  # 精英化阶段，只用于内部判断朝向
@@ -127,7 +127,9 @@ class DeployEvent:
     flags: frozenset[Flag] = field(default_factory=frozenset)
     kind: tuple[Candidate[UnitKind], ...] = (Candidate(UnitKind.OPERATOR, 1.0),)  # 名字最可能的那个单位的类别
     role: tuple[Candidate[str], ...] = ()  # 干员的职业，按作业 role 的写法（如 "medic"）；同名冲突时写进动作
-    direction_ui: bool = True  # 部署前找到了朝向选择界面；没找到时召唤物和关卡装置的朝向写“无”
+    # 部署前找到了朝向选择界面。没找到时，没有方向的召唤物和关卡装置朝向写“无”；攻击范围随朝向变化的单位仍要选朝向，
+    # 朝向列为待确认项
+    direction_ui: bool = True
     signals: DeploySignals = DeploySignals()
     # 认得准的干员，攻击范围在四个方向旋转下完全相同，技能和天赋也和朝向无关（见 Identifier.direction_free）：朝向不影响执行，草稿写最可能的朝向、
     # 不列待确认项

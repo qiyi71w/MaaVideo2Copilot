@@ -91,6 +91,14 @@ def test_missing_file_is_downloaded_again_at_pinned_version(fake, capsys):
     assert not cache_files(maa_v2).exists()
 
 
+def test_role_icons_come_from_the_pinned_maa_commit(fake):
+    fake.publish_both("v1")
+    icons = open_resources().role_icons()
+    assert {role: path.read_bytes() for role, path in icons.items()} == {
+        role: icon_png(f"v1 {role}") for role in up.ROLE_ICONS
+    }
+
+
 def test_cached_resources_work_when_upstream_unreachable(fake, capsys):
     fake.publish_both("v1")
     online = read_everything(open_resources())

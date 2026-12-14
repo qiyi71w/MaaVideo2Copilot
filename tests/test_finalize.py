@@ -8,7 +8,7 @@ import sys
 from pathlib import Path
 
 import pytest
-from fake_upstream import maa_files
+from fake_upstream import NORMAL_STAGE_FILE, RAID_STAGE_FILE, maa_files
 from test_draft_compiler import deploy, observe
 
 from maavideo2copilot.cli import main
@@ -492,6 +492,22 @@ def test_help_still_exits_0():
 )
 def test_difficulty_selects_the_map(tmp_path, draft, difficulty, code):
     # [0, 0] 在普通关是近战位，在突袭关不可部署；难度 3（兼容）和 0 时两张地图都要符合。
+    draft["copilot"]["difficulty"] = difficulty
+    action(draft, 1)["location"] = [0, 0]
+    proc, out = finalize(tmp_path, draft)
+    assert proc.returncode == code, proc.stdout
+    assert out.exists() == (code == 0)
+
+
+@pytest.mark.parametrize(("difficulty", "code"), [(2, 0), (3, 5)], ids=["raid", "compatible"])
+def test_compatible_difficulty_also_checks_the_normal_map(tmp_path, fake, draft, difficulty, code):
+    # 和上面相反的地图：[0, 0] 在突袭关是近战位、在普通关不可部署。兼容只看突袭地图的实现在这里会放过错误的格子。
+    files = maa_files("swapped")
+    for name, buildable in ((RAID_STAGE_FILE, 1), (NORMAL_STAGE_FILE, 0)):
+        stage = json.loads(files[up.TILE_DIR + name])
+        stage["tiles"][0][0]["buildableType"] = buildable
+        files[up.TILE_DIR + name] = json.dumps(stage, ensure_ascii=False).encode()
+    draft["resources"]["maa"] = fake.publish(MAA, files)
     draft["copilot"]["difficulty"] = difficulty
     action(draft, 1)["location"] = [0, 0]
     proc, out = finalize(tmp_path, draft)

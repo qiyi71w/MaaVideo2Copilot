@@ -35,8 +35,8 @@ OPERATORS = {
     "Mon3tr": ("char_monstr", "RANGED", "MEDIC", ["重构", "协议", "终章"], (16, 18, 18)),
     "冻河": ("char_tocka", "RANGED", "SUPPORT", ["冰河之息", "寒潮"], (9, 11, 11)),
 }
-MON3TR = Unit("Mon3tr", SUMMON, (10, 10, 10))
-MON3TR_DEVICE = Unit("Mon3tr", DEVICE, (12,))  # 关卡里同名的关卡装置
+MON3TR = Unit("Mon3tr", SUMMON, (10, 10, 10), directional=True)  # 和游戏数据一样，攻击范围随朝向变化
+MON3TR_DEVICE = Unit("Mon3tr", DEVICE, (12,))  # 关卡里同名的关卡装置，没有方向
 CRATE = Unit("障碍物", DEVICE, (5,))
 
 
@@ -240,12 +240,15 @@ def test_operator_without_direction_ui_is_still_pending():
 
 
 def test_unresolved_cross_category_name_gets_a_category_item():
-    unsure = identify("Mon3tr", signals=DeploySignals(cost_drop=12))
-    draft = compile_(observe(event(20.0, "凯尔希", direction=UP), event(30.0, unsure, direction_ui=False)))
+    # 费用降幅 20 和干员、装置的费用都对不上，类别分不开
+    unsure = identify("Mon3tr", (MON3TR_DEVICE,), DeploySignals(cost_drop=20))
+    draft = compile_(
+        observe(event(20.0, "凯尔希", direction=UP), event(30.0, unsure, direction_ui=False), units=(MON3TR_DEVICE,))
+    )
     (item,) = pending_at(draft, "/actions/1", CATEGORY)
-    assert [(c["value"], c["confidence"]) for c in item["candidates"]] == [("operator", 0.5), ("summon", 0.5)]
+    assert [(c["value"], c["confidence"]) for c in item["candidates"]] == [("operator", 0.5), ("device", 0.5)]
     assert item["chosen"] is None
-    # 最高候选是干员：进干员表，写职业 role；朝向没有界面，候选里有“无”，交给人选
+    # 最高候选是干员：进干员表，写职业 role；朝向没有界面，同名的只有没方向的装置，候选里有“无”，交给人选
     action = draft["copilot"]["actions"][1]
     assert action["role"] == "medic"
     assert draft["generated_opers"] == ["凯尔希", "Mon3tr"]

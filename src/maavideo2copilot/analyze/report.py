@@ -292,7 +292,8 @@ def _timeline(draft: DraftJSON) -> str:
     rows = []
     for i, action in enumerate(actions):
         rows += [_cut_row(item) for item in cuts.get(i, [])]
-        # 草稿里没有动作本身的时刻（部署时刻是费用骤降那一帧），只有各条证据的视频时间，写在每张证据图下面。
+        # 草稿里没有动作本身的时刻（部署时刻是费用骤降那一帧，没有骤降的部署是拖卡界面结束后的第一帧），只有各条证据的
+        # 视频时间，写在每张证据图下面。
         items = evidence[i] if i < len(evidence) else []
         fields = _deploy_fields(action) if isinstance(action, dict) and action.get("type") == "Deploy" else ""
         title = _action_title(action, kinds[i] if i < len(kinds) else None)

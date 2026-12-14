@@ -637,9 +637,14 @@ def test_remaining_count_up_takes_away_the_detector_confirmation(res, tmp_path):
     assert event.signals.remaining_change == 1 and Flag.UNCONFIRMED in event.flags
 
 
-def test_deploy_at_the_cost_cap_is_found_by_its_card(res, tmp_path):
-    # 费用封顶在 99（或者部署时返还费用）：没有骤降，拖障碍物之后那张 5 费的卡数量减 1
-    (event,) = run(res, drag("障碍物", (99, 99), cards=CRATE_CARDS), tmp_path)
+@pytest.mark.parametrize(
+    "cards",
+    [CRATE_CARDS, ((crate(10),), (crate(10, True),))],
+    ids=["count-down-and-cooldown", "cooldown-only"],
+)
+def test_deploy_at_the_cost_cap_is_found_by_its_card(res, tmp_path, cards):
+    # 费用封顶在 99（或者部署时返还费用）：没有骤降，拖障碍物之后那张 5 费的卡数量减 1，或者只是进入冷却
+    (event,) = run(res, drag("障碍物", (99, 99), cards=cards), tmp_path)
     assert event.name[0].value == "障碍物" and event.signals.cost_drop == 0
     assert Flag.UNCONFIRMED not in event.flags
 

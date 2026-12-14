@@ -156,6 +156,7 @@ def maa_files(tag: str) -> dict[str, bytes]:
         up.OCR_KEYS: "\n".join(chr(0x4E00 + i) for i in range(120)).encode(),
         up.COPILOT_PROTOCOL: protocol_doc(tag).encode(),
         **{rel: icon_png(f"{tag} {e}") for e, rel in enumerate(up.ELITE_ICONS)},
+        **{rel: icon_png(f"{tag} {role}") for role, rel in up.ROLE_ICONS.items()},
     }
 
 

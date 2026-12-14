@@ -82,7 +82,10 @@ def test_malformed_stage_level_is_rejected_and_not_cached(fake):
     info = res.find_stages("act56side_ex04")[0]
     with pytest.raises(ResourceError, match="校验失败"):
         res.stage_level(info)
-    assert not any(p.name.endswith(".json") for p in res._cache.root.joinpath("files", "gamedata").rglob("level_*"))
+    # 没有缓存下来：上游停了以后再取，要重新下载，报的是访问不到，而不是读到缓存里的坏文件
+    fake.stop()
+    with pytest.raises(ResourceError, match="无法访问"):
+        open_resources(res.maa_sha, res.gamedata_sha).stage_level(info)
 
 
 def test_level_id_must_stay_inside_the_levels_directory(res):
