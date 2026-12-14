@@ -1,12 +1,13 @@
-"""画面状态与 HUD 读数：用按裁图尺寸作答的假文字识别，测试击杀数读不成“数字/数字”时的补读、开战前画面的按钮、
-拖卡界面的页签、剩余可放置角色；用合成的职业图标模板测试待部署区卡片和信息面板上的召唤物图标。"""
+"""画面状态与 HUD 读数：用按裁图尺寸作答的假文字识别，测试击杀数读不成“数字/数字”时的补读、费用的读取位置、开战前画面的
+按钮、拖卡界面的页签、剩余可放置角色；用合成的职业图标模板测试待部署区卡片和信息面板上的召唤物图标；用合成的识别概率
+测试只认数字的解码。"""
 
 import cv2
 import numpy as np
 import pytest
 
 from maavideo2copilot.analyze import screen
-from maavideo2copilot.analyze.ocr import Text
+from maavideo2copilot.analyze.ocr import Text, decode
 from maavideo2copilot.analyze.screen import DRONE, Card, RoleIcons, Screen, ScreenReader
 
 
@@ -39,7 +40,7 @@ class FakeOcr:
         }
         self.kills_reads = 0
 
-    def __call__(self, image):
+    def __call__(self, image, digits=False):
         text = self.answers.get(image.shape[:2], "")
         self.kills_reads += image.shape[:2] in (size(screen.KILLS_REGION), size(screen.KILLS_REGION, screen._KILLS_PAD))
         return Text(text, 0.95)
@@ -57,6 +58,77 @@ def test_kills_read_on_the_first_try_are_not_read_again():
     ocr = FakeOcr("3/7", "8/7")
     reading = ScreenReader(ocr, elite_icons=None, role_icons=NO_ICONS).read(FRAME)
     assert (reading.screen, reading.kills, ocr.kills_reads) == (Screen.BATTLE, 3, 1)
+
+
+# ---- 费用 ----
+
+
+def rows_frame():
+    """右下角费用一带每一行的灰度是行号减 400，假文字识别按裁图左上角的灰度认出裁的是哪个位置。"""
+    frame = FRAME.copy()
+    frame[480:570, 1180:1280] = np.arange(80, 170, dtype=np.uint8)[:, None, None]
+    return frame
+
+
+UPPER, LOWER = (screen.COST_REGIONS[k][1] - 400 for k in (0, 1))
+
+
+class CostOcr:
+    """击杀数读成 0/7；费用只在只认数字时作答。answers 依次是每一帧的 {裁图位置: (文字, 把握)}，读完低的位置换下一帧。"""
+
+    def __init__(self, *answers):
+        self.answers = list(answers)
+
+    def __call__(self, image, digits=False):
+        if image.shape[:2] == size(screen.KILLS_REGION):
+            return Text("0/7", 0.95)
+        if not digits or image.shape[:2] != size(screen.COST_REGION):
+            return Text("", 0.0)
+        where = int(image[0, 0, 0])
+        text, score = self.answers[0][where]
+        if where == LOWER:
+            self.answers.pop(0)
+        return Text(text, score)
+
+
+def test_a_single_zero_on_a_lower_cost_counter_is_read_as_a_battle_screen():
+    # 96961 开局：费用一带比常见位置低，常见位置上“0”只露出上半截，读不出；低一些的位置读得出
+    ocr = CostOcr({UPPER: ("0", 0.34), LOWER: ("0", 0.94)})
+    reading = ScreenReader(ocr, elite_icons=None, role_icons=NO_ICONS).read(rows_frame())
+    assert (reading.screen, reading.cost) == (Screen.BATTLE, 0)
+
+
+def test_cost_is_read_where_this_video_shows_it_so_eleven_is_not_taken_for_one():
+    # 86339：常见位置把“11”读成“1”，会被当成一次费用骤降；这个视频里低一些的位置一直更有把握
+    ocr = CostOcr(
+        {UPPER: ("12", 0.97), LOWER: ("12", 0.99)},
+        {UPPER: ("1", 0.92), LOWER: ("11", 0.99)},
+        {UPPER: ("12", 0.97), LOWER: ("12", 0.99)},
+    )
+    reader = ScreenReader(ocr, elite_icons=None, role_icons=NO_ICONS)
+    assert [reader.cost(rows_frame()) for _ in range(3)] == [12, 11, 12]
+
+
+def test_the_usual_cost_position_wins_on_videos_that_show_it_there():
+    # 常见位置的视频：低一些的位置裁掉数字上半截，偶尔读成别的数，也不用它；常见位置这一帧读不出时宁可读不出
+    ocr = CostOcr(
+        {UPPER: ("11", 0.95), LOWER: ("1", 0.90)},
+        {UPPER: ("8", 0.99), LOWER: ("89", 0.88)},
+        {UPPER: ("8", 0.40), LOWER: ("87", 0.94)},
+    )
+    reader = ScreenReader(ocr, elite_icons=None, role_icons=NO_ICONS)
+    assert [reader.cost(rows_frame()) for _ in range(3)] == [11, 8, None]
+
+
+def test_digit_only_decoding_reads_a_lone_zero_but_not_noise():
+    chars = ["", "0", "O", "。", "1"]
+    lone_zero = np.array([[0.9, 0.05, 0.05, 0, 0], [0.05, 0.4, 0.5, 0.05, 0], [0.9, 0.05, 0.05, 0, 0]])
+    assert decode(lone_zero, chars).text == "O"
+    zero = decode(lone_zero, chars, [1, 4])
+    assert zero.text == "0" and zero.score > 0.85
+    # 被遮住的费用：把握分散在各种字符上，只认数字也读不出有把握的数
+    noise = np.array([[0.9, 0.05, 0.05, 0, 0], [0.05, 0.3, 0.1, 0.25, 0.3], [0.9, 0.05, 0.05, 0, 0]])
+    assert decode(noise, chars, [1, 4]).score < 0.5
 
 
 def name_strip(*blocks, dot=None):
@@ -91,7 +163,7 @@ class ButtonOcr:
             size(screen.PRE_BATTLE_NAME_REGION): name,
         }
 
-    def __call__(self, image):
+    def __call__(self, image, digits=False):
         return Text(self.answers.get(image.shape[:2], ""), 0.95)
 
 
@@ -134,7 +206,7 @@ class BattleOcr:
             size(screen.REMAINING_REGION): remaining,
         }
 
-    def __call__(self, image):
+    def __call__(self, image, digits=False):
         return Text(self.answers.get(image.shape[:2], ""), 0.95)
 
 
@@ -193,7 +265,7 @@ def strip(icons, cards):
 class CardOcr:
     """费用位置读成 5，数量角标读成 X9，其他读不出。"""
 
-    def __call__(self, image):
+    def __call__(self, image, digits=False):
         shade = float(image.mean())
         return Text("5" if abs(shade - COST_SHADE) < 2 else "X9" if abs(shade - COUNT_SHADE) < 2 else "", 0.95)
 
