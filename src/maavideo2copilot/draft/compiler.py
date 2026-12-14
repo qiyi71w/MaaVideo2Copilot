@@ -12,7 +12,10 @@ from maavideo2copilot.draft.format import (
     FIELD,
     FORMAT_VERSION,
     GENERATED,
+    INSERTED,
     KEEP,
+    NONE_MISSING,
+    REVIEW,
     CandidateJSON,
     DraftJSON,
     EvidenceJSON,
@@ -27,6 +30,7 @@ from maavideo2copilot.observation import (
     Direction,
     Evidence,
     Flag,
+    PossibleCut,
     Source,
     UnitKind,
 )
@@ -63,6 +67,10 @@ CATEGORY_UNIT_DIRECTION_REASON = (
 CATEGORY_DEVICE_DIRECTION_REASON = '是攻击范围不随朝向变化的召唤物或关卡装置时填 "None"'
 OPENING_SPEED_REASON = "视频开局时已经是 2 倍速，切到 2 倍速的那次操作不在对局内；MAA 开局是 1 倍速，这里补一个倍速动作"
 SKILL_USAGE_REASON = "里程碑 1 不判断技能用法；可选 0 不自动使用、1 好了就用、2 使用 X 次、3 自动判断使用时机"
+CUT_REASON = (
+    "这里可能剪掉了一段视频，可能少了动作；技能和召唤物爆炸也会这样，工具还分不出来。对照前后画面和视频："
+    '没有漏掉动作时选 "none_missing"；漏掉了动作时，把它们按作业里动作的写法依次写进这一项的 actions，再选 "inserted"'
+)
 
 
 def _json_value(value: Any) -> Any:
@@ -174,6 +182,15 @@ class _Builder:
         candidates: list[CandidateJSON] = [{"value": KEEP, "confidence": None}, {"value": DELETE, "confidence": None}]
         self.add(pointer, ACTION, [reason], candidates, evidence)
 
+    def review(self, pointer: str, cut: PossibleCut) -> None:
+        """核对型待确认项：pointer 指向一个位置（/actions/N 是第 N 个动作之前），这里可能剪掉了一段、少了动作。"""
+        candidates: list[CandidateJSON] = [
+            {"value": NONE_MISSING, "confidence": None},
+            {"value": INSERTED, "confidence": None},
+        ]
+        self.add(pointer, REVIEW, [cut.reason, CUT_REASON], candidates, cut.evidence)
+        self.pending[-1]["actions"] = []
+
     def category(self, pointer: str, name: Any, event: DeployEvent) -> None:
         """类别型待确认项：同名的干员、召唤物、关卡装置分不开。"""
         kinds = _ranked(event.kind)
@@ -284,6 +301,10 @@ def compile_draft(
             first_deploy.setdefault(name, event)
             if Flag.UNCONFIRMED not in event.flags:
                 deployed.add(name)
+
+    for cut in obs.possible_cuts:
+        # 指向突变后的第一个动作之前：突变前（含突变前那一刻）的动作都排在它前面
+        b.review(f"/actions/{sum(1 for item in timeline if item[0] <= cut.start)}", cut)
 
     opers = []
     for i, (name, event) in enumerate(first_deploy.items()):

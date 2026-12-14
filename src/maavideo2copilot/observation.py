@@ -168,6 +168,21 @@ class TimeSpan:
 
 
 @dataclass(frozen=True)
+class PossibleCut:
+    """对局里可能剪掉了一段的位置：前后两张扫描画面之间画面整体突变、击杀数一下子多了好几个，又没有画面状态变化
+    可以解释。草稿在这里列一个核对型待确认项，问这里有没有少了动作。"""
+
+    start: float  # 突变前最后一张画面的视频时间
+    end: float  # 突变后第一张画面的视频时间
+    reason: str  # 给用户看的说明：读数怎样变化
+    evidence: tuple[Evidence, ...]  # 突变前后的画面
+
+    def __post_init__(self):
+        if not self.evidence:
+            raise ValueError(f"{self.start} 秒处可能剪掉了一段的位置没有证据")
+
+
+@dataclass(frozen=True)
 class Source:
     video: str  # 视频文件名
     bv: str | None = None
@@ -187,3 +202,4 @@ class DeploymentObservation:
     deployments: tuple[DeployEvent, ...]
     battle_end: Evidence  # 第一张结算画面
     units: tuple[Unit, ...] = ()  # 本局识别身份时用到的召唤物和关卡装置候选；名字和干员相同时是同名冲突
+    possible_cuts: tuple[PossibleCut, ...] = ()  # 可能剪掉了一段的位置

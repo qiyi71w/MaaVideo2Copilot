@@ -3,7 +3,8 @@
 检查分三段，前一段有问题时只报告这一段：
 1. 草稿结构；
 2. 待确认项：都已选定，指向的位置存在；干员表里生成的条目没有被插入、删除、挪动或改名；
-3. 作业：先应用选定值（含类别型待确认项）、删除选了删除的动作、清理干员表，再按作业协议和资源做检查。
+3. 作业：先按原始位置应用选定值（含类别型待确认项）、删除选了删除的动作，再把核对型待确认项里补上的动作插到
+   它指向的位置，清理干员表，最后按作业协议和资源做检查。
 """
 
 import json
@@ -11,7 +12,18 @@ import re
 from collections.abc import Callable
 from typing import Any
 
-from maavideo2copilot.draft.format import ACTION, CATEGORY, DELETE, FIELD, FORMAT_VERSION, GENERATED, KEEP
+from maavideo2copilot.draft.format import (
+    ACTION,
+    CATEGORY,
+    DELETE,
+    FIELD,
+    FORMAT_VERSION,
+    GENERATED,
+    INSERTED,
+    KEEP,
+    NONE_MISSING,
+    REVIEW,
+)
 from maavideo2copilot.draft.protocol import (
     ROLES,
     CopilotProtocol,
@@ -40,7 +52,7 @@ _RAID_SUFFIX = "#f#"
 _TILE_KIND = {1: "近战位", 2: "远程位", 3: "近战位和远程位"}
 _POSITION = {"MELEE": "近战", "RANGED": "远程"}
 _KIND_LABELS = {ACTION: "操作型", CATEGORY: "类别型"}
-_CHOICES = {ACTION: (KEEP, DELETE), CATEGORY: tuple(UnitKind)}
+_CHOICES = {ACTION: (KEEP, DELETE), CATEGORY: tuple(UnitKind), REVIEW: (NONE_MISSING, INSERTED)}
 
 
 class DraftRejected(Exception):
@@ -97,11 +109,11 @@ def _structure_issues(data: Any) -> list[str]:
                 isinstance(item, dict)
                 and isinstance(item.get("id"), str)
                 and isinstance(item.get("pointer"), str)
-                and item.get("kind") in (FIELD, ACTION, CATEGORY)
+                and item.get("kind") in (FIELD, ACTION, CATEGORY, REVIEW)
                 and "chosen" in item
             ):
                 issues.append(
-                    f"草稿 /pending/{i}：待确认项必须有 id、pointer、kind（field、action 或 category）和 chosen"
+                    f"草稿 /pending/{i}：待确认项必须有 id、pointer、kind（field、action、category 或 review）和 chosen"
                 )
     resources = data.get("resources")
     for key in ("maa", "gamedata"):
@@ -149,6 +161,8 @@ def _pending_issues(copilot: dict[str, Any], pending: list[dict[str, Any]], gene
                 issues.append(f"{label}：字段型待确认项必须指向某个动作或干员条目里的字段")
             elif locate(copilot, item["pointer"]) is None:
                 issues.append(f"{label}：指向的位置在作业里不存在")
+        elif item["kind"] == REVIEW:
+            issues += _review_issues(copilot, item, label)
         else:
             m = _ACTION_POINTER.fullmatch(item["pointer"])
             if m is None or int(m.group(1)) >= len(copilot["actions"]):
@@ -161,6 +175,32 @@ def _pending_issues(copilot: dict[str, Any], pending: list[dict[str, Any]], gene
         if chosen is None:
             issues.append(f"{label}：还没有选定值（chosen 为 null）")
     return issues
+
+
+def _review_issues(copilot: dict[str, Any], item: dict[str, Any], label: str) -> list[str]:
+    """核对型待确认项：指向一个位置（/actions/N 是第 N 个动作之前，N 可以等于动作数），选了已补上时 actions 里要有
+    补上的动作，选了没有漏掉时 actions 要是空的。"""
+    m = _ACTION_POINTER.fullmatch(item["pointer"])
+    if m is None or int(m.group(1)) > len(copilot["actions"]):
+        return [f"{label}：核对型待确认项必须指向作业里的一个位置，/actions/N 表示第 N 个动作之前"]
+    chosen, added = item["chosen"], item.get("actions")
+    if not isinstance(added, list):
+        return [f"{label}：核对型待确认项必须有 actions 数组，用来写补上的动作"]
+    if chosen is None:
+        return []
+    if chosen not in _CHOICES[REVIEW]:
+        allowed = "、".join(f'"{c}"' for c in _CHOICES[REVIEW])
+        return [f"{label}：chosen 只能是 {allowed} 之一，现在是 {chosen!r}"]
+    if chosen == INSERTED and not added:
+        return [f'{label}：选了 "inserted"，但 actions 是空的；把漏掉的动作按作业里动作的写法写进 actions']
+    if chosen == NONE_MISSING and added:
+        return [
+            (
+                f'{label}：选了 "none_missing"，但 actions 里写了 {len(added)} 个动作；'
+                '要补上这些动作就选 "inserted"，不补就清空 actions'
+            )
+        ]
+    return []
 
 
 def _duplicate_opers(opers: list[Any], oper_ids: list[int]) -> list[str]:
@@ -362,7 +402,7 @@ class _Semantics:
         if is_int(skill) and skill > count:
             self.issues.append(f"{where}：几技能 {skill} 超出干员 {name} 的技能数量 {count}")
 
-    def check(self, copilot: dict[str, Any], action_ids: list[int], oper_ids: list[int]) -> list[str]:
+    def check(self, copilot: dict[str, Any], action_where: list[str], oper_ids: list[int]) -> list[str]:
         for i, oper in zip(oper_ids, copilot.get("opers", [])):
             self.check_oper(f"/opers/{i}", oper)
         for g, group in _groups(copilot):
@@ -372,11 +412,10 @@ class _Semantics:
         entries = _entries(copilot)
         units = self.units(entries)
         # 占用检查只对干员做：召唤物和关卡装置（例如落地即爆的棋子）常在同一格连续部署，第一段还没有离场记录。
-        occupied: dict[tuple[int, int], tuple[int, str]] = {}
-        for i, action in zip(action_ids, copilot["actions"]):
+        occupied: dict[tuple[int, int], tuple[str, str]] = {}
+        for where, action in zip(action_where, copilot["actions"]):
             if not isinstance(action, dict) or action_type(action, self.protocol) != "Deploy":
                 continue
-            where = f"/actions/{i}"
             name = action.get("name")
             if not isinstance(name, str):
                 name = None
@@ -423,10 +462,10 @@ class _Semantics:
                 self.issues.append(f"{where}：干员 {name} 没有职业为 {action['role']} 的形态")
             self.check_tile(where, name, (x, y), candidates)
             if (x, y) in occupied:
-                j, other = occupied[(x, y)]
-                self.issues.append(f"{where}：格子 [{x}, {y}] 已经被 /actions/{j} 部署的 {other} 占用")
+                first, other = occupied[(x, y)]
+                self.issues.append(f"{where}：格子 [{x}, {y}] 已经被 {first} 部署的 {other} 占用")
             else:
-                occupied[(x, y)] = (i, str(name))
+                occupied[(x, y)] = (where, str(name))
         return self.issues
 
     def check_in_map(self, where: str, cell: tuple[int, int]) -> None:
@@ -501,9 +540,9 @@ def finalize_draft(text: str, open_res: Callable[..., Resources] = open_resource
     if issues:
         raise DraftRejected(issues)
 
-    # 从后往前删除选了删除的动作。
+    # 从后往前删除选了删除的动作。action_where 是各动作在报告问题时的位置。
     actions: list[Any] = copilot["actions"]
-    action_ids = list(range(len(actions)))
+    action_where = [f"/actions/{i}" for i in range(len(actions))]
     doomed = {
         int(item["pointer"].rsplit("/", 1)[1])
         for item in pending
@@ -511,7 +550,8 @@ def finalize_draft(text: str, open_res: Callable[..., Resources] = open_resource
     }
     for index in sorted(doomed, reverse=True):
         del actions[index]
-        del action_ids[index]
+        del action_where[index]
+    _insert_missing(actions, action_where, pending, doomed)
 
     # 干员表：只删除工具生成、已经没有部署动作把它当干员部署的条目；留下的条目去掉 generated 标记。
     entries = _entries(copilot)
@@ -536,8 +576,26 @@ def finalize_draft(text: str, open_res: Callable[..., Resources] = open_resource
         copilot["opers"] = kept
 
     issues = _duplicate_opers(copilot.get("opers", []), oper_ids)
-    issues += check_copilot(copilot, protocol, action_ids, oper_ids)
-    issues += semantics.check(copilot, action_ids, oper_ids)
+    issues += check_copilot(copilot, protocol, action_where, oper_ids)
+    issues += semantics.check(copilot, action_where, oper_ids)
     if issues:
         raise DraftRejected([f"作业 {m}" for m in issues])
     return copilot
+
+
+def _insert_missing(
+    actions: list[Any], action_where: list[str], pending: list[dict[str, Any]], doomed: set[int]
+) -> None:
+    """把核对型待确认项里补上的动作插到它指向的位置。指向的是原始下标，先减去它前面删掉的动作；同一个位置有几项时，
+    按待确认项的先后排。"""
+    inserts = []
+    for order, item in enumerate(pending):
+        if item["kind"] == REVIEW and item["chosen"] == INSERTED:
+            n = int(item["pointer"].rsplit("/", 1)[1])
+            inserts.append((n - sum(1 for d in doomed if d < n), order, n, item))
+    for position, _, n, item in sorted(inserts, key=lambda x: x[:2], reverse=True):
+        added = item["actions"]
+        actions[position:position] = added
+        action_where[position:position] = [
+            f"/actions/{n} 之前补上的第 {m} 个动作（待确认项 {item['id']}）" for m in range(1, len(added) + 1)
+        ]

@@ -13,8 +13,8 @@ from pathlib import Path
 from maavideo2copilot.analyze import evidence
 from maavideo2copilot.analyze.admission import (
     NO_TITLE,
-    TITLE_AFTER_START,
     AdmissionFrame,
+    SuspectedCut,
     admit,
     opening_titles,
     seconds,
@@ -27,6 +27,7 @@ from maavideo2copilot.analyze.projection import tile_centers
 from maavideo2copilot.analyze.report import write_report
 from maavideo2copilot.analyze.screen import (
     BATTLE_SCREENS,
+    KILLS_REGION,
     RAID_BUTTON,
     SPEED_BUTTON_REGION,
     START_BUTTON_REGION,
@@ -47,6 +48,7 @@ from maavideo2copilot.observation import (
     DifficultyDecision,
     Estimate,
     Evidence,
+    PossibleCut,
     Source,
     SpeedState,
     SpeedToggle,
@@ -83,20 +85,13 @@ def _progress(message: str) -> None:
 
 
 def scan(video: Video, reader: ScreenReader) -> list[Scanned]:
-    """低帧率扫描全片，判定每帧的画面状态并读出 HUD；每个对局开局前后读关卡标题。"""
+    """低帧率扫描全片，判定每帧的画面状态并读出 HUD 和关卡标题。战斗画面上也读标题：连续几关剪在一起时，
+    下一关的开场标题会直接叠在战斗画面上（见 admission.split_battles）。"""
     step = max(1, round(video.fps / SCAN_FPS))
     result = []
-    battle_start = None  # 当前这一段连续战斗画面的开始时间
     total = video.frame_count // step
     for n, (index, frame, change) in enumerate(video.scan(step)):
-        t = video.time(index)
-        want_title = battle_start is None or t - battle_start <= TITLE_AFTER_START
-        reading = reader.read(frame, want_title=want_title)
-        if reading.screen not in BATTLE_SCREENS:
-            battle_start = None
-        elif battle_start is None:
-            battle_start = t
-        result.append(Scanned(index, t, reading, change))
+        result.append(Scanned(index, video.time(index), reader.read(frame, want_title=True), change))
         if n % 100 == 0:
             _progress(f"扫描画面 {n}/{total}")
     return result
@@ -114,6 +109,8 @@ def admission_frames(samples: Sequence[Scanned]) -> list[AdmissionFrame]:
             level=s.reading.level,
             title=s.title,
             speed_active=s.reading.speed.active if s.reading.speed else None,
+            remaining=s.reading.remaining,
+            cards=s.reading.cards,
         )
         for s in samples
     ]
@@ -352,6 +349,7 @@ def analyze(
         deployments=tuple(deployments),
         battle_end=Evidence(_save_frame(video, out_dir, "battle-end.jpg", end), end_note, end.time),
         units=tuple(finder.units),
+        possible_cuts=tuple(_possible_cut(video, out_dir, samples, n, cut) for n, cut in enumerate(chosen.cuts, 1)),
     )
     draft = compile_draft(observation, resources.versions, load_protocol(resources).minimum_required)
     (out_dir / DRAFT_FILE).write_text(json.dumps(draft, ensure_ascii=False, indent=2) + "\n", "utf-8")
@@ -381,6 +379,24 @@ def summons_of(resources: Resources) -> Callable[[str], tuple[Unit, ...]]:
         return tuple(dict.fromkeys(units))
 
     return summons
+
+
+def _possible_cut(video: Video, out_dir: Path, samples: Sequence[Scanned], n: int, cut: SuspectedCut) -> PossibleCut:
+    """准入找到的可能剪掉了一段的位置，附上突变前后的画面，框出击杀数。"""
+    before, after = samples[cut.before], samples[cut.after]
+    evidence = (
+        Evidence(
+            _save_frame(video, out_dir, f"cut-{n:02d}-before.jpg", before, KILLS_REGION),
+            "突变前最后一张画面，框出击杀数",
+            before.time,
+        ),
+        Evidence(
+            _save_frame(video, out_dir, f"cut-{n:02d}-after.jpg", after, KILLS_REGION),
+            "突变后第一张画面，框出击杀数",
+            after.time,
+        ),
+    )
+    return PossibleCut(before.time, after.time, cut.note, evidence)
 
 
 def _save_frame(

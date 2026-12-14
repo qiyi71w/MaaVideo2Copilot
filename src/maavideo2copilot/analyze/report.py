@@ -15,7 +15,10 @@ from maavideo2copilot.draft.format import (
     ACTION,
     CATEGORY,
     DELETE,
+    INSERTED,
     KEEP,
+    NONE_MISSING,
+    REVIEW,
     DifficultyBasisJSON,
     DraftJSON,
     EvidenceJSON,
@@ -38,6 +41,7 @@ _DIRECTIONS = {"Up": "上", "Right": "右", "Down": "下", "Left": "左", "None"
 _DIFFICULTIES = {1: "普通", 2: "突袭", 3: "兼容"}
 _SKILL_USAGES = {0: "不自动使用", 1: "好了就用", 2: "使用 X 次", 3: "自动判断使用时机"}
 _OPERATIONS = {KEEP: "保留这个动作", DELETE: "删除这个动作"}
+_REVIEWS = {NONE_MISSING: "没有漏掉动作", INSERTED: "已在这里补上漏掉的动作"}
 _KINDS = {"operator": "干员", "summon": "召唤物", "device": "关卡装置"}
 
 
@@ -85,6 +89,7 @@ def _gloss(field: str | None, value: Any) -> str | None:
     table: dict[Any, str] = {
         None: _OPERATIONS,
         "category": _KINDS,
+        "review": _REVIEWS,
         "direction": _DIRECTIONS,
         "difficulty": _DIFFICULTIES,
         "skill_usage": _SKILL_USAGES,
@@ -124,6 +129,15 @@ def _action_label(actions: list[Any], kinds: list[Any], i: int) -> str:
     return f"第 {i + 1} 个动作（{detail}）"
 
 
+def _gap(count: int, i: int) -> str:
+    """核对型待确认项指向的位置（第 i 个动作之前，从 0 数），count 是动作数。"""
+    if i == 0:
+        return "第 1 个动作之前"
+    if i >= count:
+        return f"第 {count} 个动作之后"
+    return f"第 {i} 个动作和第 {i + 1} 个动作之间"
+
+
 def _target(copilot: dict[str, Any], kinds: list[Any], item: PendingJSON) -> str:
     """待确认项指向哪里，用户能看懂的说法。"""
     tokens = _tokens(item["pointer"])
@@ -131,6 +145,8 @@ def _target(copilot: dict[str, Any], kinds: list[Any], item: PendingJSON) -> str
         return "关卡"
     field = _FIELDS.get(tokens[2], tokens[2]) if len(tokens) == 3 else None
     i = _index(tokens, "actions")
+    if item["kind"] == REVIEW and i is not None:
+        return f"{_gap(len(copilot.get('actions', [])), i)}：可能剪掉了一段，有没有少了动作"
     if i is not None and len(tokens) in (2, 3):
         label = _action_label(copilot.get("actions", []), kinds, i)
         if field:
@@ -184,8 +200,8 @@ def _confidence(value: Any) -> str:
 def _pending_item(copilot: dict[str, Any], kinds: list[Any], item: PendingJSON) -> str:
     pid = _e(item["id"])
     tokens = _tokens(item["pointer"])
-    field = {ACTION: None, CATEGORY: "category"}.get(item["kind"], tokens[-1] if tokens else None)
-    href, link = _anchor(tokens)
+    field = {ACTION: None, CATEGORY: "category", REVIEW: "review"}.get(item["kind"], tokens[-1] if tokens else None)
+    href, link = (f"#cut-{pid}", "在时间线里看这个位置") if item["kind"] == REVIEW else _anchor(tokens)
     parts = [
         f'<section class="item" id="{pid}" aria-labelledby="{pid}-h">',
         f'<div class="item-head"><h3 id="{pid}-h"><span class="pid">{pid}</span>{_e(_target(copilot, kinds, item))}</h3>',
@@ -197,7 +213,7 @@ def _pending_item(copilot: dict[str, Any], kinds: list[Any], item: PendingJSON) 
         current = kinds[i] if i is not None and i < len(kinds) else None
         if current is not None:
             parts.append(f'<p class="current">草稿里现在按 {_value(field, current)} 写</p>')
-    elif item["kind"] != ACTION:
+    elif item["kind"] not in (ACTION, REVIEW):
         current = _resolve(copilot, tokens)
         shown = _value(field, current) if current is not None else '<span class="quiet">空（null）</span>'
         parts.append(f'<p class="current">草稿里现在填的是 {shown}</p>')
@@ -255,14 +271,27 @@ def _by_action(items: list[Any]) -> dict[int, list[Any]]:
     return groups
 
 
+def _cut_row(item: PendingJSON) -> str:
+    """时间线里核对型待确认项指向的位置。"""
+    pid = _e(item["id"])
+    times = [e["video_time"] for e in item["evidence"] if isinstance(e.get("video_time"), int | float)]
+    span = f'<span class="time">{_e(clock(min(times)))}–{_e(clock(max(times)))}</span> ' if times else ""
+    return (
+        f'<li class="cut" id="cut-{pid}"><div class="n">可能剪辑</div><div class="body">'
+        f'<p class="flags">{span}这里可能剪掉了一段。待确认：<a href="#{pid}">{pid} 有没有少了动作</a></p></div></li>'
+    )
+
+
 def _timeline(draft: DraftJSON) -> str:
     actions = draft["copilot"].get("actions", [])
     evidence = draft.get("evidence", [])
     kinds = draft.get("unit_kinds", [])
-    pending = _by_action(draft["pending"])
+    pending = _by_action([item for item in draft["pending"] if item["kind"] != REVIEW])
+    cuts = _by_action([item for item in draft["pending"] if item["kind"] == REVIEW])
     hints = _by_action(draft.get("hints", []))
     rows = []
     for i, action in enumerate(actions):
+        rows += [_cut_row(item) for item in cuts.get(i, [])]
         # 草稿里没有动作本身的时刻（部署时刻是费用骤降那一帧），只有各条证据的视频时间，写在每张证据图下面。
         items = evidence[i] if i < len(evidence) else []
         fields = _deploy_fields(action) if isinstance(action, dict) and action.get("type") == "Deploy" else ""
@@ -273,6 +302,7 @@ def _timeline(draft: DraftJSON) -> str:
             f'<div class="body"><h3>{_e(title)}</h3>{fields}'
             f"{flags}{_hint_links(hints.get(i, []))}{_evidence(items)}</div></li>"
         )
+    rows += [_cut_row(item) for i, group in sorted(cuts.items()) if i >= len(actions) for item in group]
     return f'<ol class="timeline">{"".join(rows)}</ol>'
 
 
@@ -366,10 +396,16 @@ def render_report(draft: DraftJSON) -> str:
             if any(item["kind"] == CATEGORY for item in pending)
             else ""
         )
+        reviews = (
+            '核对型的项填 <code>"none_missing"</code>（没有漏掉动作）或 <code>"inserted"</code>（已补上），'
+            "补上的动作按作业里动作的写法写进这一项的 <code>actions</code>；"
+            if any(item["kind"] == REVIEW for item in pending)
+            else ""
+        )
         guide = (
             "逐项对照证据图选定取值：在同一目录的 <code>draft.json</code> 里，找到 <code>pending</code> 中同一 id 的项，"
             '把取值按候选里的写法填进 <code>chosen</code>；操作型的项填 <code>"keep"</code>（保留）或 '
-            f'<code>"delete"</code>（删除）；{categories}全部填完后，{finalize}'
+            f'<code>"delete"</code>（删除）；{categories}{reviews}全部填完后，{finalize}'
         )
         items = "".join(_pending_item(copilot, kinds, item) for item in pending)
     else:
@@ -435,7 +471,7 @@ main > section { padding-top: 40px; scroll-margin-top: 48px; }
 h2 { font-size: 1.25rem; margin: 0 0 16px; font-weight: 650; }
 h3 { font-size: 1.05rem; margin: 0; font-weight: 600; line-height: 1.45; }
 .item, .hint { padding: 20px 0 28px; border-top: 1px solid var(--line); scroll-margin-top: 48px; }
-.item:target, .hint:target, .action:target { background: var(--attention-soft); margin: 0 -12px; padding-left: 12px; padding-right: 12px; }
+.item:target, .hint:target, .action:target, .cut:target { background: var(--attention-soft); margin: 0 -12px; padding-left: 12px; padding-right: 12px; }
 .item-head { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: baseline; gap: 4px 16px; }
 .pid { color: var(--attention); font-weight: 700; margin-right: 10px; font-variant-numeric: tabular-nums; }
 .hid { color: var(--muted); font-weight: 700; margin-right: 10px; font-variant-numeric: tabular-nums; }
@@ -465,6 +501,11 @@ figcaption .time { color: var(--ink); font-weight: 600; margin-right: 4px; }
 .action { display: grid; grid-template-columns: 112px 1fr; gap: 16px; padding: 20px 0 28px;
   border-top: 1px solid var(--line); scroll-margin-top: 48px; }
 .action .n { font-weight: 600; line-height: 1.45; }
+.cut { display: grid; grid-template-columns: 112px 1fr; gap: 16px; padding: 12px 0 14px;
+  border-top: 1px dashed var(--attention); scroll-margin-top: 48px; }
+.cut .n { font-weight: 600; line-height: 1.45; color: var(--attention); }
+.cut .flags { margin: 0; }
+.cut .time { color: var(--ink); margin-right: 4px; }
 .fields { display: flex; flex-wrap: wrap; gap: 4px 32px; margin: 8px 0 0; }
 .fields > div, .info > div { display: flex; gap: 8px; }
 dt { color: var(--muted); }
@@ -481,7 +522,7 @@ dd { margin: 0; }
 @media (max-width: 640px) {
   header.page, main { padding-left: 16px; padding-right: 16px; }
   nav { gap: 16px; padding-left: 16px; }
-  .action { grid-template-columns: 1fr; gap: 4px; }
+  .action, .cut { grid-template-columns: 1fr; gap: 4px; }
   .candidates { min-width: 0; width: 100%; }
 }
 """

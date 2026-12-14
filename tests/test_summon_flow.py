@@ -5,6 +5,7 @@ import copy
 import json
 from dataclasses import dataclass
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -12,12 +13,14 @@ from fake_upstream import LEVEL_FILE, gamedata_files
 from test_deploy_direction import SIDE, canvas, with_arrow, with_diamond
 from test_summon_identity import UP, event
 
+from maavideo2copilot.analyze import pipeline
 from maavideo2copilot.analyze.deploy import DeployFinder, Sample, StageGeometry
 from maavideo2copilot.analyze.detector import Box
 from maavideo2copilot.analyze.identity import Identifier
 from maavideo2copilot.analyze.ocr import Text
 from maavideo2copilot.analyze.pipeline import stage_devices, summons_of
-from maavideo2copilot.analyze.screen import PanelText, Screen
+from maavideo2copilot.analyze.screen import Card, PanelText, Reading, Screen
+from maavideo2copilot.analyze.video import UnsupportedVideo
 from maavideo2copilot.draft import DraftRejected, compile_draft, finalize_draft, load_protocol
 from maavideo2copilot.draft.finalize import copilot_units
 from maavideo2copilot.draft.format import ACTION, CATEGORY, FIELD
@@ -479,3 +482,92 @@ def test_unresolved_category_does_not_make_the_next_operator_a_redeploy(res, tmp
     assert not [p for p in draft["pending"] if p["kind"] == ACTION]
     (entry,) = [o for o in draft["copilot"]["opers"] if o["name"] == "Mon3tr"]
     assert entry["skill"] == 2  # 几技能来自确定是干员的那次部署
+
+
+# ---- 完整的 analyze 路径：合成读数序列 → 准入 → 部署识别 → 草稿 ----
+#
+# 10 帧/秒，扫描每 2 帧取一帧。帧 0–19 是开场转场（标题 DS-EX-4），20–119 是战斗，120 起是结算。拖障碍物很快，
+# 拖卡界面只出现在没扫描的第 65 帧；第 66 帧放下，镜头切回常规机位，画面整体突变，费用 20 → 15（障碍物 5 费）。
+# 扫描帧里看不到拖卡界面，准入只能靠待部署区那张卡的数量 ×3 → ×2 认出这是部署。
+
+FAST_DRAG, DROPPED, BATTLE_END, VIDEO_END = 65, 66, 120, 130
+
+
+class AnalyzedVideo:
+    fps = FPS
+    frame_count = VIDEO_END
+
+    def time(self, index):
+        return round(index / FPS, 3)
+
+    def frame(self, index):
+        img = canvas()
+        img[0, 0] = (index % 256, index // 256, 0)
+        return img
+
+    def frames(self, start, stop):
+        for i in range(max(0, start), min(stop, self.frame_count)):
+            yield i, self.frame(i)
+
+    def scan(self, step):
+        for i in range(0, self.frame_count, step):
+            yield i, self.frame(i), 12.0 if i == DROPPED else (1.5, 2.5, 2.0)[i // step % 3]
+
+
+class AnalyzedReader:
+    """按帧号给出读数。placed 是放下后待部署区那张障碍物卡的样子。"""
+
+    def __init__(self, placed: Card):
+        self.placed = placed
+
+    @staticmethod
+    def index(img):
+        return int(img[0, 0, 0]) + 256 * int(img[0, 0, 1])
+
+    def read(self, img, want_title=False):
+        i = self.index(img)
+        if i < 20:
+            return Reading(Screen.TRANSITION, title="DS-EX-4" if want_title else None)
+        if i >= BATTLE_END:
+            return Reading(Screen.SETTLEMENT)
+        if i == FAST_DRAG:
+            return Reading(Screen.BATTLE_SIDE, cost=20, kills=0)
+        cards = (Card("drone", 5, 3, False) if i < DROPPED else self.placed,)
+        return Reading(Screen.BATTLE, cost=self.cost(img), kills=0, level=100.0, cards=cards)
+
+    def cost(self, img):
+        return 20 if self.index(img) < DROPPED else 15
+
+    def side_panel(self, img):
+        return self.index(img) == FAST_DRAG
+
+    def summon_panel(self, img):
+        return True
+
+    def panel(self, img):
+        return PanelText(Text("障碍物", 0.99), None, None, ())
+
+
+def analyze_device_deploy(res, tmp_path, monkeypatch, placed):
+    # 识别模型和图标模板都由假的读数代替
+    for name in ("elite_icons", "role_icons", "detector_model"):
+        monkeypatch.setattr(res, name, lambda: None)
+    monkeypatch.setattr(res, "ocr_models", lambda: SimpleNamespace(rec=None, keys=None))
+    monkeypatch.setattr(pipeline, "TextRecognizer", lambda *args: None)
+    monkeypatch.setattr(pipeline, "EliteIcons", lambda *args: None)
+    monkeypatch.setattr(pipeline, "RoleIcons", lambda *args: None)
+    monkeypatch.setattr(pipeline, "ScreenReader", lambda *args: AnalyzedReader(placed))
+    monkeypatch.setattr(pipeline, "OperatorDetector", lambda *args: lambda img: [])
+    tmp_path.mkdir(exist_ok=True)
+    return pipeline.analyze(AnalyzedVideo(), tmp_path, Source("device.mp4"), res)
+
+
+def test_fast_device_drag_is_not_rejected_by_admission_before_deploys_are_found(res, tmp_path, monkeypatch):
+    draft = analyze_device_deploy(res, tmp_path, monkeypatch, Card("drone", 5, 2, False))
+    deploys = [a for a in draft["copilot"]["actions"] if a["type"] == "Deploy"]
+    assert [(a["name"], a["direction"]) for a in deploys] == [("障碍物", "None")]
+    assert "device" in draft["unit_kinds"]
+    assert not [p for p in draft["pending"] if p["kind"] == "review"]
+    # 同样的画面，待部署区看不出变化：读数里没有任何部署的迹象，费用变少加画面突变按跳剪拒收
+    with pytest.raises(UnsupportedVideo, match="费用从 20 变成 15，读数里却没有拖卡界面"):
+        analyze_device_deploy(res, tmp_path / "unconfirmed", monkeypatch, Card("drone", 5, 3, False))

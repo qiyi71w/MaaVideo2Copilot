@@ -181,10 +181,11 @@ def _check_action(where: str, action: Any, protocol: CopilotProtocol) -> list[st
 def check_copilot(
     copilot: dict[str, Any],
     protocol: CopilotProtocol,
-    action_ids: list[int],
+    action_where: list[str],
     oper_ids: list[int],
 ) -> list[str]:
-    """按作业协议检查作业。action_ids、oper_ids 是各条目在草稿里的原始下标，用于报告位置。"""
+    """按作业协议检查作业。action_where 是各动作报告问题时的位置（草稿里的原始位置，补上的动作另有写法），
+    oper_ids 是干员条目在草稿里的原始下标。"""
     issues = []
     if not _is_name(copilot.get("stage_name")):
         issues.append("/stage_name：必填，必须是非空字符串")
@@ -210,6 +211,6 @@ def check_copilot(
             issues.append(f"/groups/{g}：群组里至少要有一名干员")
         for j, oper in enumerate(group["opers"]):
             issues += _check_oper(f"/groups/{g}/opers/{j}", oper)
-    for i, action in zip(action_ids, copilot["actions"]):
-        issues += _check_action(f"/actions/{i}", action, protocol)
+    for where, action in zip(action_where, copilot["actions"]):
+        issues += _check_action(where, action, protocol)
     return issues
