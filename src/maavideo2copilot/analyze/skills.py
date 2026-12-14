@@ -107,16 +107,21 @@ Reading = tuple[float, str | None]  # (视频时间, READY / IDLE / ACTIVE；读
 @dataclass(frozen=True)
 class Span:
     """一段技能就绪：第一次、最后一次读到就绪标记的时刻，标记消失以后第一次读到别的读数的时刻（到观察结束都没有
-    消失时为 None）。"""
+    消失时为 None），以及这段里读到就绪的次数。"""
 
     start: float
     last: float
     end: float | None
+    reads: int
+
+    @property
+    def certain(self) -> bool:
+        """读到就绪的次数够多，不是误读。只读到一次的，要有这名单位的点选佐证（作者一看到标记就点开放了技能）。"""
+        return self.reads >= _READY_MIN
 
 
-def ready_spans(readings: Sequence[Reading]) -> list[Span]:
-    """就绪读数连成的各段，按时间排列。相隔不超过 _READY_GAP 秒的就绪读数算同一段（标记会闪），少于 _READY_MIN 次
-    就绪读数的段是误读，不算。"""
+def ready_groups(readings: Sequence[Reading]) -> list[Span]:
+    """就绪读数连成的各段，按时间排列，含只读到一次的段。相隔不超过 _READY_GAP 秒的就绪读数算同一段（标记会闪）。"""
     groups: list[list[float]] = []
     for t, c in readings:
         if c != READY:
@@ -127,14 +132,17 @@ def ready_spans(readings: Sequence[Reading]) -> list[Span]:
             groups.append([t])
     spans = []
     for times in groups:
-        if len(times) < _READY_MIN:
-            continue
         later = [t for t, c in readings if t > times[-1] and c is not None]
         ready_again = any(t > times[-1] and c == READY for t, c in readings)
         gone = ready_again or (later and later[-1] - times[-1] > _READY_GAP)
         end = next((t for t, c in readings if t > times[-1] and c not in (None, READY)), None)
-        spans.append(Span(times[0], times[-1], end if gone else None))
+        spans.append(Span(times[0], times[-1], end if gone else None, len(times)))
     return spans
+
+
+def ready_spans(readings: Sequence[Reading]) -> list[Span]:
+    """确实出现过的就绪段：至少读到 _READY_MIN 次就绪（只读到一次的段可能是误读，见 Span.certain）。"""
+    return [s for s in ready_groups(readings) if s.certain]
 
 
 def readable(readings: Sequence[Reading]) -> bool:
@@ -182,13 +190,11 @@ def skill_events(
         manual = _possible(event, SkillTrigger.MANUAL)
         gives = _agreed(s.gives_cost for s in manual)
         mine = [(k, s) for k, s in enumerate(selects) if s.deploy == d]
-        for span in ready_spans(readings.get(d, ())):
+        for span in ready_groups(readings.get(d, ())):
             near = [
                 (k, s) for k, s in mine if s.end >= span.start - _SELECT_LEAD and s.start <= span.last + _RELEASE_LAG
             ]
             near = [(k, s) for k, s in near if not left(k)]
-            items = ready_evidence(d, span)
-            released = None
             if span.end is not None and near:
                 released = near[-1]
             else:
@@ -200,6 +206,9 @@ def skill_events(
                     ),
                     None,
                 )
+            if not span.certain and released is None:
+                continue  # 只读到一次就绪、又没有点开放技能佐证的，按误读处理
+            items = ready_evidence(d, span)
             if released is not None:
                 k, s = released
                 events.append(
@@ -260,7 +269,8 @@ def revise(
     - 几技能：点选面板上的技能名读得准，换成它；就绪标记出现过（manual_seen，只有手动技能有）时，去掉自动触发
       和被动的候选；
     - 格子：部署后常规机位的检测框持续框到一个候选格（seen：各候选格被框到的画面比例）、别的候选格几乎没有；
-    - 朝向：点选时攻击范围高亮给出了朝向，并且是部署的候选之一（部署没有候选时直接用）。
+    - 朝向：点选时攻击范围高亮给出的朝向和部署时最可能的朝向一致，就定下这个朝向。不一致时不改：评估视频上高亮
+      偶尔会和箭头给出不同的方向，两边各错过一次，分不出谁对，仍由用户确认。
     读得准的字段不改。用到的点选面板写进证据。"""
     notes: list[Evidence] = []
     if uncertainty(event.name, thresholds.name) or Flag.NOT_IN_ROSTER in event.flags:
@@ -294,14 +304,11 @@ def revise(
         others = [v for t, v in seen.items() if t != best]
         if seen[best] >= _SEEN_SHARE and all(v <= _SEEN_OTHER for v in others):
             event = replace(event, location=(Candidate(best, _FOLLOW_UP),))
-    if not event.direction_free and uncertainty(event.direction, thresholds.direction):
-        options = {c.value for c in event.direction}
-        faced = next(
-            (r for r in reads if r.select.direction is not None and (not options or r.select.direction in options)),
-            None,
-        )
+    if not event.direction_free and event.direction and uncertainty(event.direction, thresholds.direction):
+        top = max(event.direction, key=lambda c: c.confidence).value
+        faced = next((r for r in reads if r.select.direction == top), None)
         if faced is not None:
-            event = replace(event, direction=(Candidate(faced.select.direction, _FOLLOW_UP),))
+            event = replace(event, direction=(Candidate(top, _FOLLOW_UP),))
             notes += faced.select.evidence
     extra = tuple(dict.fromkeys(e for e in notes if e not in event.evidence))
     return replace(event, evidence=event.evidence + extra) if extra else event

@@ -102,6 +102,7 @@ _DROP_CANDIDATES = 5
 _DROP_ONLY = 0.85  # 只有放下时刻的画面变化时，格子候选的把握合计；低于草稿的待确认阈值，格子列为待确认项
 _PATCH = 0.3  # 比较格子变化的范围：格心左右各取相邻格心间距的这么多倍，向上取两倍（单位立在格子上方）
 _SELECT_PANELS = 6  # 一次点选最多读几帧信息面板
+_SELECT_NAME = 0.5  # 点选面板上最可能的名字至少有这么大的把握，才拿它对场上的部署
 _SEEN_SPAN = 20.0  # 部署的格子拿不准时，往后最多看多长时间的检测框（秒）
 _SEEN_FRAMES = 8  # 往后看的检测框最多取几张画面
 _READY_SETTLE = 1.0  # 放下以后过这么久才开始看头顶的就绪标记（秒）
@@ -904,11 +905,9 @@ class DeployFinder:
         panels = [(i, self.reader.panel(f)) for i, f in frames[::step]]
         identity = self.identifier.identify([p for _, p in panels], True, self.units, roster=self.roster)
         when = self.video.time(frames[0][0])
-        named = (
-            identity.name[0].value
-            if identity.name and not uncertainty(identity.name, DEFAULT_THRESHOLDS.name)
-            else None
-        )
+        # 对场上的部署只看最可能的名字：点开时面板淡入淡出，几帧读不全会拉低把握，名字又只在这时场上的部署里找，
+        # 不会对到不在场上的单位。修正部署的名字时（skills.revise）才要求读得准。
+        named = identity.name[0].value if identity.name and identity.name[0].confidence >= _SELECT_NAME else None
         deploy = associate(events, when, named)
         if deploy is None:
             print(f"  {when:.1f} 秒：侧视机位的面板对不上场上的部署，不算点选", file=sys.stderr)

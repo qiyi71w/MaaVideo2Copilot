@@ -97,9 +97,18 @@ def operator(skills=MANUAL):
 def test_blinking_marker_is_one_ready_span_and_a_single_read_is_noise():
     rs = readings(idle(20.0, 24.0), blinking(24.0, 28.0), idle(28.0, 30.0), [(30.0, READY)], idle(30.4, 34.0))
     # 最后一次读到就绪是 27.2 秒，之后第一张别的读数（27.6 秒）算标记消失
-    assert ready_spans(rs) == [Span(24.0, 27.2, 27.6)]
+    assert ready_spans(rs) == [Span(24.0, 27.2, 27.6, 5)]
     # 到观察结束一直在：没有消失时刻
-    assert ready_spans(readings(idle(20.0, 22.0), blinking(22.0, 26.0))) == [Span(22.0, 25.2, None)]
+    assert ready_spans(readings(idle(20.0, 22.0), blinking(22.0, 26.0))) == [Span(22.0, 25.2, None, 5)]
+
+
+def test_marker_read_once_counts_only_when_the_unit_was_opened_right_then():
+    # 作者一看到标记就点开放了技能：标记只在一张扫描帧上读到
+    rs = readings(idle(20.0, 24.0), [(24.0, READY)], idle(24.4, 30.0))
+    (event,) = skill_events([operator()], [select_at(24.2, 24.4)], {0: rs})
+    assert (event.ready_start, event.released) == (24.0, 24.4)
+    # 没有点开：只读到一次的就绪是误读
+    assert skill_events([operator()], [], {0: rs}) == []
 
 
 def test_select_inside_a_ready_span_followed_by_the_marker_vanishing_is_a_release():
@@ -191,8 +200,11 @@ def test_unsure_tile_is_settled_by_detector_boxes_after_the_deploy():
 
 
 def test_unsure_direction_is_settled_by_the_range_highlight_of_a_later_select():
-    event = deploy(18.0, "塔露拉", direction=cands((Direction.UP, 0.5), (Direction.RIGHT, 0.45)))
-    revised = revise(event, [read_of(direction=Direction.RIGHT)], {}, infos, ())
-    assert revised.direction == (Candidate(Direction.RIGHT, 0.95),)
-    # 高亮给的方向不在候选里：不改
-    assert revise(event, [read_of(direction=Direction.DOWN)], {}, infos, ()).direction == event.direction
+    # 箭头拿不准（两个方向差得不多），之后点开时攻击范围高亮也指向最可能的方向：定下来
+    event = deploy(18.0, "塔露拉", direction=cands((Direction.UP, 0.6), (Direction.RIGHT, 0.45)))
+    revised = revise(event, [read_of(direction=Direction.UP)], {}, infos, ())
+    assert revised.direction == (Candidate(Direction.UP, 0.95),)
+    assert revised.evidence[-1].image == "select-01.jpg"
+    # 高亮指向别的方向：分不出谁对，不改
+    for other in (Direction.RIGHT, Direction.DOWN):
+        assert revise(event, [read_of(direction=other)], {}, infos, ()).direction == event.direction

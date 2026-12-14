@@ -45,6 +45,7 @@ from maavideo2copilot.analyze.skills import (
     SkillReadyClassifier,
     Span,
     readable,
+    ready_groups,
     ready_spans,
     revise,
     skill_events,
@@ -406,8 +407,9 @@ def follow_up(
 ) -> tuple[list[DeployEvent], list[UnitSelect], list[SkillEvent], list[int]]:
     """部署识别之后的后续证据和技能（见 skills.py）：
     1. 扫描帧里的点选场上单位，对到场上的部署；
-    2. 用点选面板、点选时的菱形和攻击范围高亮、部署后的检测框修正部署时拿不准的读数；
-    3. 在修正后的格子上读头顶的技能就绪标记；就绪标记消失、附近又没有扫描到点选时，逐帧补找没扫描到的点选；
+    2. 用点选面板、点选时的攻击范围高亮、部署后的检测框修正部署时拿不准的读数；
+    3. 在修正后的格子上读头顶的技能就绪标记；就绪标记消失、附近又没有扫描到点选时，逐帧补找没扫描到的点选（作者
+       一看到标记就放技能时，标记可能只在一张扫描帧上读到）；
     4. 出现过就绪标记的干员去掉自动触发和被动的几技能候选，再给出技能就绪和释放的事件。
     返回修正后的部署、点选（按时间排列）、技能事件和就绪标记大半时间读不到的部署下标。"""
     events = list(deployments)
@@ -420,7 +422,7 @@ def follow_up(
     readings = finder.ready_readings(samples, events, classify)
     fps = finder.video.fps
     for d, rs in readings.items():
-        for span in ready_spans(rs):
+        for span in ready_groups(rs):
             if span.end is None or any(
                 r.select.deploy == d and r.select.end >= span.start - 0.3 and r.select.start <= span.last + 0.6
                 for r in reads
