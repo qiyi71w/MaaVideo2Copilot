@@ -317,7 +317,7 @@ class BattleOcr:
             size(screen.COST_REGION): "10",
             size(screen.KILLS_REGION): "0/7",
             size(screen.PANEL_TABS_REGION): tabs,
-            size(screen.REMAINING_REGION): remaining,
+            size(screen.REMAINING_REGIONS[0]): remaining,
         }
 
     def __call__(self, image, digits=False):
@@ -337,6 +337,40 @@ def test_remaining_deployable_count_is_read_on_battle_screens(text, remaining):
     for tabs in ("", "特性"):
         reading = ScreenReader(BattleOcr(tabs, text), elite_icons=None, role_icons=NO_ICONS).read(FRAME)
         assert reading.remaining == remaining
+
+
+class RemainingOcr:
+    """“剩余可放置角色”按裁图的上沿作答：画面右下角每一行的灰度是行号减 400，裁图左上角的灰度就是上沿减 400。"""
+
+    def __init__(self, answers):
+        self.answers = {top - 400: answer for top, answer in answers.items()}
+
+    def __call__(self, image, digits=False):
+        return Text(*self.answers.get(int(image[0, 0, 0]), ("", 0.0)))
+
+
+def remaining_frame():
+    frame = FRAME.copy()
+    frame[500:620, 1040:1280] = np.arange(100, 220, dtype=np.uint8)[:, None, None]
+    return frame
+
+
+TOPS = [region[1] for region in screen.REMAINING_REGIONS]
+
+
+@pytest.mark.parametrize(
+    ("answers", "remaining"),
+    [
+        # 字的下沿在 570：最下面的位置只裁到字的下半截，“6”读成“8”，把握低一些（111915 的 4K 版本）
+        ({TOPS[0]: ("剩余可放置角色：6", 0.97), TOPS[2]: ("剩余可放置角色.8", 0.86)}, 6),
+        # 字的下沿在 585（费用低 16 像素的布局）：上面的位置裁到别的东西，读不出数字
+        ({TOPS[0]: ("剩余可放置角", 0.90), TOPS[2]: ("剩余可放置角色：4", 0.95)}, 4),
+        ({TOPS[1]: ("剩余可放置角色：3", 0.55)}, None),
+    ],
+)
+def test_remaining_count_is_read_where_the_line_actually_is(answers, remaining):
+    reader = ScreenReader(RemainingOcr(answers), elite_icons=None, role_icons=NO_ICONS)
+    assert reader.remaining(remaining_frame()) == remaining
 
 
 # ---- 职业图标：待部署区卡片和信息面板 ----

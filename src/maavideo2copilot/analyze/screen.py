@@ -81,7 +81,11 @@ _SKILL_SPAN = (22, 8)
 _LINE_GAP = 2  # 一行文字里最多隔着这么多行没有文字像素（例如“二”“三”的笔画之间）
 _LINE_HEIGHT = (10, 26)  # 一行文字的高度范围；名字约 17–20 行，技能名约 13–15 行
 PANEL_ICON_REGION = (0, 90, 110, 220)  # 信息面板左上角的图标：干员是职业图标，召唤物和关卡装置是召唤物图标
-REMAINING_REGION = (1060, 560, 1280, 594)  # 费用下方的“剩余可放置角色：N”
+# 费用下方的“剩余可放置角色：N”。这一行在不同视频里上下差十几个像素：评估视频里，字的下沿多数在 y≈570，也有在 581
+# 和 585 的（后者就是费用低 16 像素的那种布局）。只裁一个位置时，下沿在 570 的行只裁到字的下半截，数字常读不出，
+# 也会把“6”读成“8”。所以三个位置各裁一行（字的下沿往上 25、往下 9 行）读一次，取读出数字、把握最高的那个。
+REMAINING_REGIONS = tuple((1060, bottom - 25, 1280, bottom + 9) for bottom in (570, 581, 585))
+REMAINING_REGION = (1060, 545, 1280, 594)  # 上面几个位置合起来，证据图上框出它
 # 编队界面每张干员卡底部的干员名：上排 7 张（最后一张是助战），下排 6 张（右边是“开始行动”）。
 _CARD_LEFTS = (108, 262, 417, 572, 727, 881, 1031)
 ROSTER_REGIONS = tuple((x + 5, 325, x + 125, 352) for x in _CARD_LEFTS) + tuple(
@@ -491,10 +495,14 @@ class ScreenReader:
         return self._roles.panel(frame)
 
     def remaining(self, frame: np.ndarray) -> int | None:
-        """费用下方的“剩余可放置角色：N”。"""
-        text = self._ocr(_crop(frame, REMAINING_REGION))
-        found = _REMAINING.search(text.text)
-        return int(found[1]) if found and text.score >= _REMAINING_SCORE else None
+        """费用下方的“剩余可放置角色：N”。REMAINING_REGIONS 的每个位置都读一次，取读出数字、把握最高的那个。"""
+        best: tuple[float, int] | None = None
+        for region in REMAINING_REGIONS:
+            text = self._ocr(_crop(frame, region))
+            found = _REMAINING.search(text.text)
+            if found and text.score >= _REMAINING_SCORE and (best is None or text.score > best[0]):
+                best = (text.score, int(found[1]))
+        return best[1] if best else None
 
     def cards(self, frame: np.ndarray) -> tuple[Card, ...]:
         """待部署区的卡片，从左到右。各项相对卡片左上角职业图标的位置按图标的缩放换算。费用的裁图被画面边缘截掉
