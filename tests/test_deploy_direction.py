@@ -286,8 +286,12 @@ def test_darkening_away_from_the_left_corner_or_only_for_a_moment_does_not_start
     [
         ((340, 280), True),  # 原型视频上的常见尺寸
         ((434, 432), True),  # 离镜头近的格子、选定方向以后（99560 蓝毒放在 [7,7]）
-        ((290, 438), False),  # 一样高但窄得多：不是菱形
-        ((434, 460), False),  # 超出上限
+        ((500, 460), True),  # 离镜头更近的格子：高过 440、宽过 480，形状仍是菱形
+        ((560, 480), True),
+        ((290, 438), False),  # 一样高但窄得多：竖直线条拟合出来的，不是菱形
+        ((434, 470), False),  # 高过 _TALL、比真菱形窄
+        ((560, 380), False),  # 宽过 _WIDE、扁得多：横向的特效和格子边线
+        ((690, 600), False),  # 形状像菱形，但超出上限
     ],
 )
 def test_direction_ui_size_limits(size, found):
