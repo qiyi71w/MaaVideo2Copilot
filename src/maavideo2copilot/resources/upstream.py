@@ -32,6 +32,8 @@ TILE_DIR = "resource/Arknights-Tile-Pos/"
 STAGE_INDEX = TILE_DIR + "overview.json"
 BATTLE_DATA = "resource/battle_data.json"
 DETECTOR_MODEL = "resource/onnx/operators_det.onnx"
+# 技能就绪分类器：MAA 判断场上单位头顶有没有技能就绪标记用的模型（BattlefieldClassifier 的 skill_ready）。
+SKILL_READY_MODEL = "resource/onnx/skill_ready_cls.onnx"
 OCR_DET_MODEL = "resource/PaddleOCR/det/inference.onnx"
 OCR_REC_MODEL = "resource/PaddleOCR/rec/inference.onnx"
 OCR_KEYS = "resource/PaddleOCR/rec/keys.txt"
@@ -60,6 +62,7 @@ MAA = Upstream(
         (STAGE_INDEX, validate.stage_index),
         (BATTLE_DATA, validate.battle_data),
         (DETECTOR_MODEL, validate.onnx_model),
+        (SKILL_READY_MODEL, validate.onnx_model),
         (OCR_DET_MODEL, validate.onnx_model),
         (OCR_REC_MODEL, validate.onnx_model),
         (OCR_KEYS, validate.ocr_keys),

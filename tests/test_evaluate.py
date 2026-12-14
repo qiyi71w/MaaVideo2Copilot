@@ -622,7 +622,9 @@ def facing_res(fake):
     for i, (name, (phases, levels, talents)) in enumerate(FACING_CASES.items()):
         char_id, skill_id = f"char_8{i:02d}_facing", f"sk_facing_{i}"
         battle["chars"][char_id] = {"name": name, "position": "MELEE", "profession": "TANK", "rangeId": phases}
-        skills[skill_id] = {"levels": [{"name": f"技能{i}", "rangeId": r, "description": d} for r, d in levels]}
+        skills[skill_id] = {
+            "levels": [{"name": f"技能{i}", "skillType": "MANUAL", "rangeId": r, "description": d} for r, d in levels]
+        }
         chars[char_id] = {
             "name": name,
             "skills": [{"skillId": skill_id}],

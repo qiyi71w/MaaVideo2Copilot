@@ -4,6 +4,7 @@ from dataclasses import replace
 import pytest
 
 from maavideo2copilot.draft import Threshold, Thresholds, compile_draft
+from maavideo2copilot.draft.compiler import DOUBT_REASONS, SKILL_UNREAD_REASON, SKILL_UNSURE_REASON, UNCONFIRMED_TAIL
 from maavideo2copilot.observation import (
     Candidate,
     DeployEvent,
@@ -12,15 +13,20 @@ from maavideo2copilot.observation import (
     DifficultyBasis,
     DifficultyDecision,
     Direction,
+    Doubt,
     Estimate,
     Evidence,
     Flag,
     PossibleCut,
+    SkillEvent,
+    SkillInfo,
+    SkillTrigger,
     Source,
     SpeedState,
     SpeedToggle,
     TimeSpan,
     UnitKind,
+    UnitSelect,
 )
 
 RESOURCES = {"maa": "a" * 40, "gamedata": "b" * 40}
@@ -297,12 +303,102 @@ def test_elite_never_reaches_the_draft():
     assert all(set(o) == {"name", "skill", "skill_usage", "generated"} for o in draft["copilot"]["opers"])
 
 
-def test_skill_usage_is_always_pending_and_skill_takes_top_candidate():
-    draft = compile_(observe([deploy(18.0, "塔露拉")]))
-    assert draft["copilot"]["opers"] == [{"name": "塔露拉", "skill": 2, "skill_usage": None, "generated": True}]
-    [usage] = items_at(draft, "/opers/0/skill_usage")
-    assert usage["kind"] == "field" and usage["candidates"] == []
+MANUAL_SKILLS = (
+    SkillInfo(1, SkillTrigger.MANUAL),
+    SkillInfo(2, SkillTrigger.MANUAL),
+    SkillInfo(3, SkillTrigger.MANUAL),
+)
+
+
+def released(d: int, t: float, *, trigger=SkillTrigger.MANUAL, unsure=False, gives_cost=False) -> SkillEvent:
+    if trigger == SkillTrigger.AUTO:
+        return SkillEvent(d, trigger, t, None, None, gives_cost)
+    return SkillEvent(
+        d, trigger, t - 3.0, t, None if unsure else t, gives_cost, unsure=unsure, evidence=evidence(t, "释放技能")
+    )
+
+
+def with_skills(obs, *events, unread=()) -> DeploymentObservation:
+    return replace(obs, skill_events=tuple(events), skill_unread=tuple(unread))
+
+
+@pytest.mark.parametrize(
+    ("events", "usage", "times"),
+    [
+        ((released(0, 30.0), released(0, 60.0)), 1, None),  # 多次即时释放：好了就用
+        ((released(0, 30.0),), 2, 1),  # 一次：好了就用，仅一次
+        ((), 0, None),  # 没释放：不自动
+        ((released(0, 18.0, trigger=SkillTrigger.AUTO),), 0, None),  # 自动触发：不写技能动作，也不用 MAA 去点
+    ],
+)
+def test_skill_usage_follows_releases_seen_and_is_not_pending(events, usage, times):
+    draft = compile_(with_skills(observe([deploy(18.0, "塔露拉")]), *events))
+    (oper,) = draft["copilot"]["opers"]
+    assert (oper["skill_usage"], oper.get("skill_times")) == (usage, times)
+    assert not items_at(draft, "/opers/0/skill_usage")
+    assert all(a["type"] in ("Deploy", "SkillDaemon") for a in draft["copilot"]["actions"])
+
+
+def test_unclear_releases_keep_the_guess_and_ask_with_the_reason():
+    obs = observe([deploy(18.0, "塔露拉"), deploy(20.0, "冻河", location=(2, 2))])
+    draft = compile_(with_skills(obs, released(0, 30.0, unsure=True), unread=(1,)))
+    assert [o["skill_usage"] for o in draft["copilot"]["opers"]] == [0, 0]
+    [unsure] = items_at(draft, "/opers/0/skill_usage")
+    assert SKILL_UNSURE_REASON in unsure["reason"]
+    assert [c["value"] for c in unsure["candidates"]] == [0, 1, 2]
+    [unread] = items_at(draft, "/opers/1/skill_usage")
+    assert SKILL_UNREAD_REASON in unread["reason"]
+
+
+def test_skill_number_is_not_asked_when_it_cannot_change_execution():
+    unsure = cands((2, 0.5), (3, 0.4))
+    manual = replace(deploy(18.0, "塔露拉"), skill=unsure, skills=MANUAL_SKILLS)
+    draft = compile_(observe([manual]))
+    assert draft["copilot"]["opers"][0]["skill"] == 2
     assert not items_at(draft, "/opers/0/skill")
+    # 放过技能：带哪个技能会影响执行，照问
+    draft = compile_(with_skills(observe([manual]), released(0, 30.0)))
+    assert items_at(draft, "/opers/0/skill")
+    # 可能的技能里有自动触发的（或被动），照问
+    auto = replace(manual, skills=(*MANUAL_SKILLS[:2], SkillInfo(3, SkillTrigger.AUTO)))
+    assert items_at(compile_(observe([auto])), "/opers/0/skill")
+    passive = replace(manual, skills=(*MANUAL_SKILLS[:2], SkillInfo(3, SkillTrigger.PASSIVE)))
+    assert items_at(compile_(observe([passive])), "/opers/0/skill")
+
+
+def test_select_and_skill_events_sit_on_the_timeline_with_every_field():
+    select = UnitSelect(25.0, 26.0, 0, cands(("塔露拉", 0.9)), cands((2, 0.9)), None, evidence(25.0))
+    obs = replace(
+        observe([deploy(18.0, "塔露拉"), deploy(40.0, "冻河", location=(2, 2))]),
+        selects=(select,),
+        skill_events=(released(0, 30.0, gives_cost=True), released(1, 40.0, trigger=SkillTrigger.AUTO)),
+    )
+    events = compile_(obs)["unit_events"]
+    assert [(e["id"], e["kind"], e["pointer"], e["unit"], e["video_time"]) for e in events] == [
+        ("e1", "select", "/actions/1", "/actions/0", 25.0),
+        ("e2", "skill", "/actions/1", "/actions/0", 30.0),
+        ("e3", "skill", "/actions/2", "/actions/1", 40.0),
+    ]
+    assert [(e["ready"], e["released"], e["trigger"], e["gives_cost"]) for e in events] == [
+        (None, None, None, None),
+        ([27.0, 30.0], 30.0, "manual", True),
+        (None, None, "auto", False),
+    ]
+    assert all(e["message"] and e["evidence"] for e in events[:2])
+
+
+def test_unconfirmed_reason_names_the_actual_negative_clue():
+    event = replace(deploy(18.0, "塔露拉", flags={Flag.UNCONFIRMED}), doubts=frozenset({Doubt.REMAINING_UP}))
+    [item] = items_at(compile_(observe([event])), "/actions/0")
+    assert item["reason"] == f"{DOUBT_REASONS[Doubt.REMAINING_UP]}；{UNCONFIRMED_TAIL}"
+    assert "检测器没有在格子上看到单位" not in item["reason"]
+
+
+def test_operator_without_skills_still_gets_zero_and_no_items():
+    event = replace(deploy(18.0, "塔露拉"), skill=cands((0, 0.99)))
+    draft = compile_(observe([event]))
+    assert draft["copilot"]["opers"] == [{"name": "塔露拉", "skill": 0, "skill_usage": 0, "generated": True}]
+    assert not items_at(draft, "/opers/0/skill_usage")
 
 
 def possible_cut(start: float) -> PossibleCut:

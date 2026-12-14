@@ -38,7 +38,12 @@ import numpy as np
 
 from maavideo2copilot.analyze import evidence
 from maavideo2copilot.analyze.detector import Box, OperatorDetector, occupied_tiles
-from maavideo2copilot.analyze.direction import DEFAULT_DIRECTION_THRESHOLDS, DirectionJudgement, judge_direction
+from maavideo2copilot.analyze.direction import (
+    DEFAULT_DIRECTION_THRESHOLDS,
+    DirectionJudgement,
+    highlight_direction,
+    judge_direction,
+)
 from maavideo2copilot.analyze.direction_ui import DirectionUi, find_direction_ui
 from maavideo2copilot.analyze.identity import COST_ABOVE, COST_BELOW, Identifier, Identity
 from maavideo2copilot.analyze.ocr import Text
@@ -52,6 +57,7 @@ from maavideo2copilot.analyze.screen import (
     Screen,
     ScreenReader,
 )
+from maavideo2copilot.analyze.skills import SelectRead, associate, marker_box, operator_deploy, overlaps
 from maavideo2copilot.analyze.video import Video
 from maavideo2copilot.draft import DEFAULT_THRESHOLDS
 from maavideo2copilot.draft.compiler import uncertainty
@@ -60,10 +66,12 @@ from maavideo2copilot.observation import (
     DeployEvent,
     DeploySignals,
     Direction,
+    Doubt,
     Evidence,
     Flag,
     Unit,
     UnitKind,
+    UnitSelect,
 )
 from maavideo2copilot.resources import BUILDABLE_POSITIONS
 
@@ -93,6 +101,13 @@ _DROP_SPREAD = 10.0  # 两个格子的变化相差这么多，把握相差 e 倍
 _DROP_CANDIDATES = 5
 _DROP_ONLY = 0.85  # 只有放下时刻的画面变化时，格子候选的把握合计；低于草稿的待确认阈值，格子列为待确认项
 _PATCH = 0.3  # 比较格子变化的范围：格心左右各取相邻格心间距的这么多倍，向上取两倍（单位立在格子上方）
+_SELECT_PANELS = 6  # 一次点选最多读几帧信息面板
+_SEEN_SPAN = 20.0  # 部署的格子拿不准时，往后最多看多长时间的检测框（秒）
+_SEEN_FRAMES = 8  # 往后看的检测框最多取几张画面
+_READY_SETTLE = 1.0  # 放下以后过这么久才开始看头顶的就绪标记（秒）
+_LEAVE_AFTER = 2.0  # 点选以后这么多秒内看单位还在不在（秒）
+# 常规机位上挡住就绪标记的界面：顶部击杀数一栏、右上角的倍速和暂停按钮、右下角的费用和剩余可放置角色
+_HUD = ((440, 0, 840, 75), (1040, 0, 1280, 100), (1150, 480, 1280, 600))
 NO_DIRECTION_UI_NOTE = "没找到朝向选择 UI：这是部署前最后一张侧视机位画面，朝向需要对照视频确认"
 NO_DIRECTION_UI_FREE_NOTE = "没找到朝向选择 UI：这是部署前最后一张侧视机位画面"
 NO_DIRECTION_UI_UNIT_NOTE = (
@@ -416,6 +431,7 @@ class _Window:
 class Deployment:
     event: DeployEvent
     tile: Tile | None  # 把握最高的格子
+    drag: tuple[int, int]  # 这次拖卡从侧视机位出现到放下的帧号（含两端），点选不从这段里找
 
 
 class DeployFinder:
@@ -445,6 +461,7 @@ class DeployFinder:
         self.summons = summons
         self.preplaced = dict(preplaced)
         self.units: list[Unit] = []  # find 用到的全部召唤物和关卡装置候选
+        self.drags: list[tuple[int, int]] = []  # find 找到的各次部署的拖卡帧号范围（见 Deployment.drag）
         self._starts: dict[tuple[int, int], Sample | None] = {}  # _drag_start 的结果，按 (骤降前, 骤降后) 的帧号
         # 已经算给某次部署的卡片变化：(拖卡前读卡片的帧号, 变化前的那张卡)。没有骤降的部署不再用它们
         self._claimed: set[tuple[int, Card]] = set()
@@ -462,40 +479,79 @@ class DeployFinder:
         干员的召唤物（召唤物的卡在主人部署以后才出现在待部署区），全部部署识别完以后 units 再补上这一局识别出的
         全部干员的召唤物，草稿按这个完整的集合判断同名冲突。识别出的干员含没有确认信号的部署：用户可能保留它，
         这时它的召唤物仍然要参与同名判断。
-        预填的干员名和这一局里更早部署的干员相同时，干员离场后又部署了一次：这次部署加上“再部署”标记。
-        召唤物和关卡装置可以反复部署，不加这个标记；类别还没定下来的部署、没有确认信号的部署也不算已部署的干员。
+        预填的干员名和这一局里更早确认部署过的干员相同、这次也有确认信号时，干员离场后又部署了一次：这次部署加上
+        “再部署”标记。没有确认信号的同名候选不加，草稿按它没有确认的原因问保留还是删除。召唤物和关卡装置可以反复部署，
+        不加这个标记；类别还没定下来的部署、没有确认信号的部署也不算已部署的干员。
+
+        放下以后的读数用到下一个成立的部署为止：一次卡片变化、剩余可放置角色的变化只确认一次部署。下一个候选是没有
+        骤降的拖卡、后来又被否决（例如其实是点开了场上单位）时，它不截断前一次部署：前一次部署没有确认信号的，
+        退回提交前的状态，读数放宽到再下一个候选，重新确认一次。
         """
         by_index = {s.index: s for s in samples}
         deployed: list[Tile] = []
         names: dict[str, None] = {}  # 这一局已部署、确定是干员的名字，按部署顺序
         owners: dict[str, None] = {}  # 这一局识别出的干员（含没有确认信号的部署），取召唤物用
-        events = []
+        events: list[DeployEvent] = []
+        self.drags = []
         self._starts = {}
         drops = find_cost_drops([s for s in samples if s.screen in (Screen.BATTLE, Screen.BATTLE_SIDE)])
         dragged = {start.index for d in drops if (start := self._drag_start(d, samples)) is not None}
         self._claimed = self._drop_claims(drops, samples)
         drops = sorted([*drops, *self._no_drop_deploys(samples, dragged)], key=lambda d: d.after.index)
-        for n, drop in enumerate(drops, 1):
-            what = "没有费用骤降的拖卡" if drop.no_drop else "费用骤降"
-            print(f"分析{what} {n}/{len(drops)}（{drop.after.time:.1f} 秒）", file=sys.stderr, flush=True)
-            units = self._units(self.roster or list(owners))
-            # 放下以后的读数用到下一次骤降为止：一次卡片变化、剩余可放置角色的变化只确认一次部署。放下后马上点开别的
-            # 卡或场上单位（又切到侧视机位）不改变待部署区，不截断。
-            cut = drops[n].after.index if n < len(drops) else None
-            result = self._examine(drop, samples, by_index, deployed, len(events) + 1, units, cut)
-            if result is None:
-                continue
+
+        def cut(k: int) -> int | None:
+            return drops[k].after.index if k < len(drops) else None
+
+        def commit(result: Deployment) -> None:
             event = result.event
             if event.name and [c.value for c in event.kind] == [UnitKind.OPERATOR]:
                 name = event.name[0].value
-                if name in names:
-                    event = replace(event, flags=event.flags | {Flag.REDEPLOY})
                 if Flag.UNCONFIRMED not in event.flags:
+                    if name in names:
+                        event = replace(event, flags=event.flags | {Flag.REDEPLOY})
                     names[name] = None
                 owners[name] = None
             events.append(event)
+            self.drags.append(result.drag)
             if result.tile is not None:
                 deployed.append(result.tile)
+
+        def snapshot() -> tuple[list, dict, dict, list, list]:
+            return list(deployed), dict(names), dict(owners), list(events), list(self.drags)
+
+        def restore(state: tuple[list, dict, dict, list, list]) -> None:
+            deployed[:], events[:], self.drags[:] = state[0], state[3], state[4]
+            names.clear()
+            names.update(state[1])
+            owners.clear()
+            owners.update(state[2])
+
+        last = None  # 上一个成立的有骤降部署：(drops 下标, 截止它读数的候选下标, 提交前的状态)
+        for n, drop in enumerate(drops):
+            what = "没有费用骤降的拖卡" if drop.no_drop else "费用骤降"
+            print(f"分析{what} {n + 1}/{len(drops)}（{drop.after.time:.1f} 秒）", file=sys.stderr, flush=True)
+            state = snapshot()
+            units = self._units(self.roster or list(owners))
+            # 放下后马上点开别的卡或场上单位（又切到侧视机位）不改变待部署区，不截断。
+            result = self._examine(drop, samples, by_index, deployed, len(events) + 1, units, cut(n + 1))
+            if result is not None:
+                commit(result)
+                last = None if drop.no_drop else (n, n + 1, state)
+                continue
+            if last is None or last[1] != n or Flag.UNCONFIRMED not in events[-1].flags:
+                continue
+            # 被否决的候选不截断前一次部署：读数放宽到下一个候选，重新确认一次
+            k, _, before = last
+            kept = snapshot()
+            restore(before)
+            print(f"  被否决的候选不截断前一次部署的读数，重新确认 {drops[k].after.time:.1f} 秒的部署", file=sys.stderr)
+            units = self._units(self.roster or list(owners))
+            redone = self._examine(drops[k], samples, by_index, deployed, len(events) + 1, units, cut(n + 1))
+            if redone is None:
+                restore(kept)
+                continue
+            commit(redone)
+            last = (k, n + 1, before)
         self._units(self.roster or list(owners))
         return events
 
@@ -754,8 +810,12 @@ class DeployFinder:
             *([f"待部署区那张卡{change.note}"] if change else []),
             *(["剩余可放置角色减 1"] if signals.remaining_change == -1 else []),
         ]
-        unsure = verdict == _UNSURE or not confirmations
-        flags = identity.flags(self.roster) | ({Flag.UNCONFIRMED} if unsure else set())
+        doubts = set()
+        if verdict == _UNSURE:
+            doubts.add(Doubt.PREPLACED_NAME if identity.name else Doubt.PREPLACED_TILE)
+        if not confirmations:
+            doubts.add(Doubt.REMAINING_UP if signals.remaining_change == 1 else Doubt.NO_SIGNAL)
+        flags = identity.flags(self.roster) | ({Flag.UNCONFIRMED} if doubts else set())
 
         panel = self._panel_evidence(panels, identity, number)
         items = [panel] if panel else []
@@ -795,6 +855,8 @@ class DeployFinder:
             direction_ui=bool(run),
             signals=signals,
             direction_free=free,
+            skills=self.identifier.skill_infos(identity),
+            doubts=frozenset(doubts),
         )
         name = identity.name[0].value if identity.name else "未定"
         what = "/".join(_KIND_NAMES[c.value] for c in identity.kind)
@@ -804,7 +866,172 @@ class DeployFinder:
             f"  {when:.2f} 秒：部署，{what} {name}，格子 {list(top) if top else '未定'}，朝向 {facing}（{confirmed_by}）",
             file=sys.stderr,
         )
-        return Deployment(event, top)
+        first = min([(drag_start or drop.before).index, *(i for i, _ in w.panels)])
+        return Deployment(event, top, (first, drop_index))
+
+    def selects(self, samples: Sequence[Sample], events: Sequence[DeployEvent]) -> list[SelectRead]:
+        """扫描帧里的点选场上单位：不属于任何一次部署拖卡（find 记下的 drags）的连续侧视机位扫描帧，面板名字对得上
+        这时场上的一次部署（见 skills.associate）。对不上的（例如拖了卡又放回去）不算。"""
+        reads: list[SelectRead] = []
+        for run in side_runs(samples):
+            if any(a <= s.index <= b for a, b in self.drags for s in run):
+                continue
+            frames = self.video.frames(run[0].index, run[-1].index + 1)
+            read = self._read_select(list(frames), events, len(reads) + 1)
+            if read is not None:
+                reads.append(read)
+        return reads
+
+    def hidden_select(self, start: int, stop: int, events: Sequence[DeployEvent], number: int) -> SelectRead | None:
+        """视频第 start 到 stop 帧（含两端）之间、没扫描到的点选：逐帧找侧视机位的信息面板。很快的点选（点开就放技能）
+        常常整段落在两张扫描帧之间。属于部署拖卡的帧不算。"""
+        frames = [
+            (i, f)
+            for i, f in self.video.frames(start, stop + 1)
+            if not any(a <= i <= b for a, b in self.drags) and self.reader.side_panel(f)
+        ]
+        return self._read_select(frames, events, number) if frames else None
+
+    def _read_select(
+        self, frames: Sequence[tuple[int, np.ndarray]], events: Sequence[DeployEvent], number: int
+    ) -> SelectRead | None:
+        """一段点选画面（帧号, 画面）：读面板上的名字和技能名，对到场上的部署，看攻击范围高亮定朝向。
+        点选时镜头移到被点开的单位上，侧视机位的格心整体平移：按这次部署的格子，把同一份 StageGeometry 的侧视格心
+        平移到菱形中心上再看高亮，不另建投影。"""
+        if not frames:
+            return None
+        step = max(1, len(frames) // _SELECT_PANELS)
+        panels = [(i, self.reader.panel(f)) for i, f in frames[::step]]
+        identity = self.identifier.identify([p for _, p in panels], True, self.units, roster=self.roster)
+        when = self.video.time(frames[0][0])
+        named = (
+            identity.name[0].value
+            if identity.name and not uncertainty(identity.name, DEFAULT_THRESHOLDS.name)
+            else None
+        )
+        deploy = associate(events, when, named)
+        if deploy is None:
+            print(f"  {when:.1f} 秒：侧视机位的面板对不上场上的部署，不算点选", file=sys.stderr)
+            return None
+        where = events[deploy].location[0].value if events[deploy].location else None
+        uis = [(i, ui, f) for i, f in frames[::2] if (ui := find_direction_ui(f)) is not None]
+        facing, moved = None, None
+        if where is not None and where in self.geo.side and uis:
+            (cx, cy), (x0, y0) = uis[-1][1].center, self.geo.side[where]
+            moved = {t: (x + cx - x0, y + cy - y0) for t, (x, y) in self.geo.side.items()}
+            ranges = self.identifier.attack_ranges(identity, self.roster)
+            facing = highlight_direction([f for _, _, f in uis], where, moved, ranges) if ranges else None
+
+        shown_at = identity.shown if identity.shown is not None else 0
+        index, text = panels[shown_at]
+        img = self.video.frame(index)
+        for region in (text.name_region, text.skill_region):
+            img = evidence.mark_region(img, region)
+        if moved is not None:
+            img = evidence.draw_grid(img, moved, self.geo.tiles, where, (), ui=uis[-1][1])
+        path = evidence.save(self.out_dir, f"select-{number:02d}.jpg", img)
+
+        def shown(t: Text | None) -> str:
+            return f"「{t.text}」" if t else "没读出"
+
+        note = f"点开场上单位：信息面板上的名字{shown(text.name)}，技能名{shown(text.skill)}"
+        if where is not None:
+            note += f"，这名单位部署在格子 [{where[0]}, {where[1]}]"
+        if facing is not None:
+            note += f"，攻击范围高亮朝 {facing.value}"
+        select = UnitSelect(
+            start=round(when, 3),
+            end=round(self.video.time(frames[-1][0]), 3),
+            deploy=deploy,
+            name=identity.name,
+            skill=identity.skill,
+            direction=facing,
+            evidence=(Evidence(path, note, self.video.time(index)),),
+        )
+        print(f"  {when:.1f} 秒：点开场上单位，对应第 {deploy + 1} 次部署（{note}）", file=sys.stderr)
+        return SelectRead(select, identity)
+
+    def seen_tiles(self, samples: Sequence[Sample], events: Sequence[DeployEvent], d: int) -> dict[Tile, float]:
+        """第 d 次部署的格子拿不准时，部署后常规机位的检测框框到各候选格的画面比例：从放下 _AFTER 秒以后（部署识别
+        已经看过这之前的画面）到下一次部署之前、最多 _SEEN_SPAN 秒，均匀取至少 3 张、最多 _SEEN_FRAMES 张。换算格子
+        用和部署识别同一份 StageGeometry。只看干员：检测器常常框不出召唤物和关卡装置。"""
+        event = events[d]
+        if len(event.location) < 2 or [c.value for c in event.kind] != [UnitKind.OPERATOR]:
+            return {}
+        until = min([e.video_time for e in events[d + 1 :]] + [event.video_time + _SEEN_SPAN])
+        picks = [s for s in samples if s.screen == Screen.BATTLE and event.video_time + _AFTER <= s.time < until]
+        picks = picks[:: max(1, -(-len(picks) // _SEEN_FRAMES))]
+        if len(picks) < 3:
+            return {}
+        options = {c.value for c in event.location}
+        seen = Counter()
+        for _, frame in self.video.pick(s.index for s in picks):
+            seen.update(occupied_tiles(self.detector(frame), self.geo.normal) & options)
+        return {t: seen[t] / len(picks) for t in options}
+
+    def ready_readings(
+        self,
+        samples: Sequence[Sample],
+        events: Sequence[DeployEvent],
+        classify: Callable[[np.ndarray, Sequence[tuple[int, int, int, int]]], list[str | None]],
+    ) -> dict[int, list[tuple[float, str | None]]]:
+        """确定是干员的各次部署在场时，常规机位扫描帧上头顶的技能就绪标记读数（视频时间, 分类），见 skills 模块说明。
+        在场：放下 _READY_SETTLE 秒以后，到同一格的下一次部署为止（同一格又部署了，前一个已经离场）或对局结束。
+        标记的裁图位置按部署识别用的同一份 StageGeometry 的格心换算；碰到费用、剩余可放置角色、击杀数、右上角按钮和
+        待部署区卡片的这一帧读不到（None）。"""
+        tiles = {d: e.location[0].value for d, e in enumerate(events) if operator_deploy(e) and e.location}
+        windows = {
+            d: (
+                events[d].video_time + _READY_SETTLE,
+                next((e.video_time for e in events[d + 1 :] if e.location and e.location[0].value == t), math.inf),
+            )
+            for d, t in tiles.items()
+        }
+        wanted = {
+            s.index: s
+            for s in samples
+            if s.screen == Screen.BATTLE and any(a <= s.time < b for a, b in windows.values())
+        }
+        readings: dict[int, list[tuple[float, str | None]]] = {d: [] for d in tiles}
+        for i, frame in self.video.pick(wanted):
+            s = wanted[i]
+            hud = [*_HUD, *(c.box for c in s.cards or ())]
+            live = [d for d, (a, b) in windows.items() if a <= s.time < b and tiles[d] in self.geo.normal]
+            boxes = [marker_box(self.geo.normal[tiles[d]]) for d in live]
+            clear = [k for k, box in enumerate(boxes) if not any(overlaps(box, h) for h in hud)]
+            classes = classify(frame, [boxes[k] for k in clear])
+            seen = dict(zip(clear, classes, strict=True))
+            for k, d in enumerate(live):
+                readings[d].append((s.time, seen.get(k)))
+        return readings
+
+    def left_after(self, samples: Sequence[Sample], select: UnitSelect, tile: Tile) -> bool:
+        """点选以前常规机位的检测框框到了 tile 上的单位，点选以后 _LEAVE_AFTER 秒内的两张常规机位画面上都没有：
+        这次点选把单位撤下了（撤退），不是放技能。看不出来时为 False。"""
+        before = [s for s in samples if s.screen == Screen.BATTLE and select.start - _AFTER <= s.time < select.start]
+        after = [
+            s
+            for s in samples
+            if s.screen == Screen.BATTLE and select.end + _SETTLE <= s.time <= select.end + _LEAVE_AFTER
+        ]
+        if not before or len(after) < 2:
+            return False
+        frames = dict(self.video.pick([before[-1].index, after[0].index, after[-1].index]))
+        present = {i: tile in occupied_tiles(self.detector(f), self.geo.normal) for i, f in frames.items()}
+        return (
+            present.get(before[-1].index, False)
+            and not present.get(after[0].index)
+            and not present.get(after[-1].index)
+        )
+
+    def ready_evidence(self, tile: Tile, when: float, name: str) -> tuple[Evidence, ...]:
+        """单位头顶出现技能就绪标记的画面（when 时刻），框出标记的位置。"""
+        if tile not in self.geo.normal:
+            return ()
+        index = round(when * self.video.fps)
+        img = evidence.mark_region(self.video.frame(index), marker_box(self.geo.normal[tile]))
+        path = evidence.save(self.out_dir, name, img)
+        return (Evidence(path, "技能就绪：单位头顶出现就绪标记（框出的位置）", self.video.time(index)),)
 
     def _card_fits(self, names: Sequence[str], units: Sequence[Unit]) -> Callable[[Card], bool]:
         """待部署区里可能是这些名字之一的单位的卡：职业图标对得上（干员按职业，召唤物和关卡装置是 DRONE），费用和

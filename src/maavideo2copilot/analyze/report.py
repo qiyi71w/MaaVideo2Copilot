@@ -24,6 +24,7 @@ from maavideo2copilot.draft.format import (
     EvidenceJSON,
     HintJSON,
     PendingJSON,
+    UnitEventJSON,
 )
 
 REPORT_FILE = "report.html"
@@ -39,7 +40,7 @@ _FIELDS = {
 }
 _DIRECTIONS = {"Up": "上", "Right": "右", "Down": "下", "Left": "左", "None": "无"}
 _DIFFICULTIES = {1: "普通", 2: "突袭", 3: "兼容"}
-_SKILL_USAGES = {0: "不自动使用", 1: "好了就用", 2: "使用 X 次", 3: "自动判断使用时机"}
+_SKILL_USAGES = {0: "不自动使用", 1: "好了就用", 2: "好了就用，有次数限制", 3: "自动判断使用时机"}
 _OPERATIONS = {KEEP: "保留这个动作", DELETE: "删除这个动作"}
 _REVIEWS = {NONE_MISSING: "没有漏掉动作", INSERTED: "已在这里补上漏掉的动作"}
 _KINDS = {"operator": "干员", "summon": "召唤物", "device": "关卡装置"}
@@ -282,6 +283,37 @@ def _cut_row(item: PendingJSON) -> str:
     )
 
 
+def _event_label(item: UnitEventJSON) -> str:
+    """时间线左栏的事件名。"""
+    if item["kind"] == "select":
+        return "点选单位"
+    if item.get("trigger") == "auto":
+        return "自动技能"
+    return "技能释放" if item.get("released") is not None else "技能就绪"
+
+
+def _event_row(item: UnitEventJSON, actions: list[Any], kinds: list[Any]) -> str:
+    """时间线里的点选场上单位和技能事件：时刻、发生了什么、是哪个单位（链接到它的部署动作），以及证据图。"""
+    eid = _e(item["id"])
+    time = item.get("video_time")
+    stamp = f'<span class="time">{_e(clock(time))}</span> ' if isinstance(time, int | float) else ""
+    unit = _index(_tokens(item["unit"]), "actions") if item.get("unit") else None
+    who = (
+        f'<p class="event-unit">单位：<a href="#a{unit + 1}">{_e(_action_label(actions, kinds, unit))}</a></p>'
+        if unit is not None
+        else ""
+    )
+    ready = item.get("ready")
+    span = ""
+    if isinstance(ready, list) and ready and isinstance(ready[0], int | float):
+        gone = f"，{clock(ready[1])} 消失" if len(ready) > 1 and isinstance(ready[1], int | float) else "，之后一直在"
+        span = f'<p class="event-unit">就绪标记 <span class="time">{_e(clock(ready[0]))}</span> 出现{_e(gone)}</p>'
+    return (
+        f'<li class="event" id="{eid}"><div class="n">{_e(_event_label(item))}</div><div class="body">'
+        f'<p class="event-line">{stamp}{_e(item["message"])}</p>{who}{span}{_evidence(item["evidence"])}</div></li>'
+    )
+
+
 def _timeline(draft: DraftJSON) -> str:
     actions = draft["copilot"].get("actions", [])
     evidence = draft.get("evidence", [])
@@ -289,9 +321,11 @@ def _timeline(draft: DraftJSON) -> str:
     pending = _by_action([item for item in draft["pending"] if item["kind"] != REVIEW])
     cuts = _by_action([item for item in draft["pending"] if item["kind"] == REVIEW])
     hints = _by_action(draft.get("hints", []))
+    events = _by_action(draft.get("unit_events", []))
     rows = []
     for i, action in enumerate(actions):
         rows += [_cut_row(item) for item in cuts.get(i, [])]
+        rows += [_event_row(item, actions, kinds) for item in events.get(i, [])]
         # 草稿里没有动作本身的时刻（部署时刻是费用骤降那一帧，没有骤降的部署是拖卡界面结束后的第一帧），只有各条证据的
         # 视频时间，写在每张证据图下面。
         items = evidence[i] if i < len(evidence) else []
@@ -304,6 +338,9 @@ def _timeline(draft: DraftJSON) -> str:
             f"{flags}{_hint_links(hints.get(i, []))}{_evidence(items)}</div></li>"
         )
     rows += [_cut_row(item) for i, group in sorted(cuts.items()) if i >= len(actions) for item in group]
+    rows += [
+        _event_row(item, actions, kinds) for i, group in sorted(events.items()) if i >= len(actions) for item in group
+    ]
     return f'<ol class="timeline">{"".join(rows)}</ol>'
 
 
@@ -364,6 +401,8 @@ def _battle_info(draft: DraftJSON) -> str:
         for key in ("skill", "skill_usage"):
             value = oper.get(key)
             shown = _value(key, value) if value is not None else '<span class="quiet">未定</span>'
+            if key == "skill_usage" and isinstance(oper.get("skill_times"), int):
+                shown += f'<span class="gloss">，{_e(oper["skill_times"])} 次</span>'
             pid = pending.get(f"/opers/{i}/{key}")
             if pid:
                 shown += f' <a href="#{_e(pid)}">{_e(pid)}</a>'
@@ -472,7 +511,7 @@ main > section { padding-top: 40px; scroll-margin-top: 48px; }
 h2 { font-size: 1.25rem; margin: 0 0 16px; font-weight: 650; }
 h3 { font-size: 1.05rem; margin: 0; font-weight: 600; line-height: 1.45; }
 .item, .hint { padding: 20px 0 28px; border-top: 1px solid var(--line); scroll-margin-top: 48px; }
-.item:target, .hint:target, .action:target, .cut:target { background: var(--attention-soft); margin: 0 -12px; padding-left: 12px; padding-right: 12px; }
+.item:target, .hint:target, .action:target, .cut:target, .event:target { background: var(--attention-soft); margin: 0 -12px; padding-left: 12px; padding-right: 12px; }
 .item-head { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: baseline; gap: 4px 16px; }
 .pid { color: var(--attention); font-weight: 700; margin-right: 10px; font-variant-numeric: tabular-nums; }
 .hid { color: var(--muted); font-weight: 700; margin-right: 10px; font-variant-numeric: tabular-nums; }
@@ -507,6 +546,13 @@ figcaption .time { color: var(--ink); font-weight: 600; margin-right: 4px; }
 .cut .n { font-weight: 600; line-height: 1.45; color: var(--attention); }
 .cut .flags { margin: 0; }
 .cut .time { color: var(--ink); margin-right: 4px; }
+.event { display: grid; grid-template-columns: 112px 1fr; gap: 16px; padding: 12px 0 16px;
+  border-top: 1px dotted var(--line); scroll-margin-top: 48px; }
+.event .n { font-weight: 600; line-height: 1.45; color: var(--muted); }
+.event-line { margin: 0; max-width: 75ch; }
+.event-line .time, .event-unit .time { color: var(--ink); font-weight: 600; margin-right: 4px; }
+.event-unit { margin: 4px 0 0; color: var(--muted); }
+.event .evidence { margin-top: 10px; }
 .fields { display: flex; flex-wrap: wrap; gap: 4px 32px; margin: 8px 0 0; }
 .fields > div, .info > div { display: flex; gap: 8px; }
 dt { color: var(--muted); }
@@ -523,7 +569,7 @@ dd { margin: 0; }
 @media (max-width: 640px) {
   header.page, main { padding-left: 16px; padding-right: 16px; }
   nav { gap: 16px; padding-left: 16px; }
-  .action, .cut { grid-template-columns: 1fr; gap: 4px; }
+  .action, .cut, .event { grid-template-columns: 1fr; gap: 4px; }
   .candidates { min-width: 0; width: 100%; }
 }
 """

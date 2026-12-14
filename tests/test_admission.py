@@ -114,6 +114,26 @@ def test_sudden_change_in_battle_is_a_jump_cut():
     assert "费用从 10 变成 16" in str(e.value)
 
 
+def test_select_panel_between_scan_frames_explains_the_sudden_change():
+    # 点开场上单位放技能，整段落在两张扫描帧之间，扫描只拍到面板淡出：逐帧补看到侧视机位，不算跳剪
+    seq = cut(frames((T, 10), (B, 60), (S, 5)), 40)
+    asked = []
+
+    def hidden_side(a, b):
+        asked.append((a, b))
+        return a <= 237 <= b
+
+    assert admit(seq, no_operators, hidden_side=hidden_side) == Battle(10, 70)
+    # 补看的是突变前后半秒内的帧（第 39、40 张扫描帧是视频第 234、240 帧）
+    assert asked == [(222, 252)]
+
+
+def test_jump_cut_without_a_side_panel_between_scan_frames_is_still_rejected():
+    seq = cut(frames((T, 10), (B, 60), (S, 5)), 40)
+    with pytest.raises(UnsupportedVideo, match="有跳剪"):
+        admit(seq, no_operators, hidden_side=lambda a, b: False)
+
+
 def test_sudden_change_with_several_kills_at_once_is_a_possible_cut_not_a_jump_cut():
     # 连杀加画面突变：可能是剪掉了一段，也可能是技能或召唤物爆炸。不拒收，在那个位置列一个核对型待确认项。
     seq = at(frames((T, 10), (B, 30), (B, 30, {"kills": 3}), (S, 5)), 40, change=12.0)
@@ -167,6 +187,9 @@ def test_kills_going_back_is_a_jump_cut():
     seq = frames((T, 10), (B, 20), (B, 20, {"kills": 9}), (B, 20, {"kills": 4}), (S, 5))
     with pytest.raises(UnsupportedVideo, match="击杀数从 9 回退到 4"):
         admit(seq, no_operators)
+    # 击杀数回退是强依据，扫描帧之间有侧视机位也照样拒收
+    with pytest.raises(UnsupportedVideo, match="击杀数从 9 回退到 4"):
+        admit(seq, no_operators, hidden_side=lambda a, b: True)
 
 
 def test_single_misread_of_kills_is_not_a_jump_cut():
