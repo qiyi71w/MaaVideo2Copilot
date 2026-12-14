@@ -120,6 +120,61 @@ def test_the_usual_cost_position_wins_on_videos_that_show_it_there():
     assert [reader.cost(rows_frame()) for _ in range(3)] == [11, 8, None]
 
 
+class ScriptOcr:
+    """按 now（这一帧的剧本）作答：标题区读成 now["title"]，击杀数读成 now["kills"]，只认数字时两个费用位置读成
+    now[UPPER]、now[LOWER]（文字, 把握）；剧本里没有的读不出。"""
+
+    def __init__(self):
+        self.now = {}
+
+    def __call__(self, image, digits=False):
+        shape = image.shape[:2]
+        if shape == size(screen.TITLE_REGION):
+            return Text(self.now.get("title", ""), 0.95)
+        if shape == size(screen.KILLS_REGION):
+            return Text(self.now.get("kills", ""), 0.95)
+        if digits and shape == size(screen.COST_REGION):
+            return Text(*self.now.get(int(image[0, 0, 0]), ("", 0.0)))
+        return Text("", 0.0)
+
+
+def costs(reader, ocr, script):
+    readings = []
+    for now in script:
+        ocr.now = now
+        readings.append(reader.read(rows_frame(), want_title=True).cost)
+    return readings
+
+
+# 前一局费用在低一些的位置：常见位置把“11”读成“1”
+LOW_LAYOUT = [{UPPER: ("1", 0.90), LOWER: ("11", 0.99), "kills": "3/7"}] * 6
+# 后一局：开场转场上的标题，然后是费用在常见位置的战斗画面；低一些的位置裁掉数字上半截，“8”读成“87”“89”
+HIGH_LAYOUT = [
+    {"title": "1-7"},
+    {"title": "1-7", UPPER: ("8", 0.99), LOWER: ("87", 0.94), "kills": "0/7"},
+    {UPPER: ("8", 0.97), LOWER: ("87", 0.95), "kills": "0/7"},
+    {UPPER: ("8", 0.40), LOWER: ("89", 0.94), "kills": "0/7"},
+    {UPPER: ("9", 0.98), LOWER: ("89", 0.90), "kills": "0/7"},
+]
+
+
+def test_cost_position_votes_start_over_at_the_next_battle_opening():
+    # 一个文件里拼着两种录屏布局的对局：后一局按自己的票读费用，和单独读后一局一样
+    alone = costs(ScreenReader(ocr := ScriptOcr(), elite_icons=None, role_icons=NO_ICONS), ocr, HIGH_LAYOUT)
+    assert alone == [None, 8, 8, None, 9]
+    reader = ScreenReader(ocr := ScriptOcr(), elite_icons=None, role_icons=NO_ICONS)
+    assert costs(reader, ocr, LOW_LAYOUT) == [11] * 6
+    assert costs(reader, ocr, HIGH_LAYOUT) == alone
+
+
+def test_a_title_read_in_mid_battle_keeps_the_votes():
+    # 战斗中途（击杀数不是 0）偶尔把画面上的字读成关卡代号，不算新对局的开场
+    reader = ScreenReader(ocr := ScriptOcr(), elite_icons=None, role_icons=NO_ICONS)
+    costs(reader, ocr, LOW_LAYOUT)
+    mid = [{"title": "1-7", UPPER: ("1", 0.95), LOWER: ("11", 0.94), "kills": "3/7"}]
+    assert costs(reader, ocr, mid) == [11]
+
+
 def test_digit_only_decoding_reads_a_lone_zero_but_not_noise():
     chars = ["", "0", "O", "。", "1"]
     lone_zero = np.array([[0.9, 0.05, 0.05, 0, 0], [0.05, 0.4, 0.5, 0.05, 0], [0.9, 0.05, 0.05, 0, 0]])

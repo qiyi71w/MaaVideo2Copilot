@@ -74,6 +74,7 @@ class Scanned:
     time: float
     reading: Reading
     change: float = 0.0  # 整体差异分数（见 Video.scan）
+    cost_votes: tuple[int, ...] = ()  # 读完这一帧时各费用位置在这个对局里的票数（见 ScreenReader.cost_votes）
 
     @property
     def title(self) -> str | None:
@@ -91,7 +92,8 @@ def scan(video: Video, reader: ScreenReader) -> list[Scanned]:
     result = []
     total = video.frame_count // step
     for n, (index, frame, change) in enumerate(video.scan(step)):
-        result.append(Scanned(index, video.time(index), reader.read(frame, want_title=True), change))
+        reading = reader.read(frame, want_title=True)
+        result.append(Scanned(index, video.time(index), reading, change, tuple(reader.cost_votes)))
         if n % 100 == 0:
             _progress(f"扫描画面 {n}/{total}")
     return result
@@ -281,6 +283,8 @@ def analyze(
     # 对局的画面和准入的口径一样：Battle.end 是结算画面时不算进对局，没有结算画面时它是最后一个战斗帧，算进对局
     stop = chosen.end if end.reading.screen == Screen.SETTLEMENT else chosen.end + 1
     battle_samples = samples[chosen.first : stop]
+    # 部署前后逐帧读费用时，按选中的对局读费用的位置，不用扫描到文件末尾时（可能是后面别的对局）的票数
+    reader.cost_votes = list(battle_samples[-1].cost_votes)
 
     guess = guess_stage(samples, start, resources)
     title_image = evidence.mark_region(video.frame(guess.title.index), TITLE_REGION)
