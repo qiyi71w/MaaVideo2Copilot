@@ -306,8 +306,12 @@ def _event_row(item: UnitEventJSON, actions: list[Any], kinds: list[Any]) -> str
     ready = item.get("ready")
     span = ""
     if isinstance(ready, list) and ready and isinstance(ready[0], int | float):
-        gone = f"，{clock(ready[1])} 消失" if len(ready) > 1 and isinstance(ready[1], int | float) else "，之后一直在"
-        span = f'<p class="event-unit">就绪标记 <span class="time">{_e(clock(ready[0]))}</span> 出现{_e(gone)}</p>'
+        gone = (
+            f'，<span class="time">{_e(clock(ready[1]))}</span> 消失'
+            if len(ready) > 1 and isinstance(ready[1], int | float)
+            else "，之后一直在"
+        )
+        span = f'<p class="event-unit">就绪标记 <span class="time">{_e(clock(ready[0]))}</span> 出现{gone}</p>'
     return (
         f'<li class="event" id="{eid}"><div class="n">{_e(_event_label(item))}</div><div class="body">'
         f'<p class="event-line">{stamp}{_e(item["message"])}</p>{who}{span}{_evidence(item["evidence"])}</div></li>'
