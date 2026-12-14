@@ -3,6 +3,7 @@
 import http.client
 import io
 import json
+import time
 from pathlib import Path
 from typing import Any
 
@@ -139,12 +140,95 @@ def test_unique_deletion_counts_deletable_actions_as_pending_hit():
     assert counts(result, "location") == {"correct": 2}
 
 
-def test_several_possible_deletions_is_a_silent_order_error():
-    # 两次一模一样的塔露拉都能删，删哪个都一致。
-    draft = Draft(A, A, B).deletable(0).deletable(1)
+def test_deletions_leaving_the_same_names_count_as_one():
+    # 两次一模一样的塔露拉都带删除候选，删哪一次留下的名字序列都是 [塔露拉, 德克萨斯]：算一种删法。
+    result = compare(Draft(A, A, B).deletable(0).deletable(1).data, reference(A, B), PROTOCOL)
+    assert counts(result, "order") == {"pending_hit": 2}
+    assert result["compared"] is True
+    # 两种删法的格子不同时，按格子也对得上的那一种比较：删掉格子不对的第 1 次。
+    draft = Draft(("塔露拉", [9, 9], "Up"), A, B).deletable(0).deletable(1)
     result = compare(draft.data, reference(A, B), PROTOCOL)
+    assert [p["tool_action"] for p in result["positions"]] == [2, 3]
+    assert counts(result, "location") == {"correct": 2}
+
+
+def test_different_names_left_by_different_deletions_is_a_silent_order_error():
+    # 第 1 次部署的名字是待确认项，候选里有塔露拉；删第 1 次或第 2 次留下的名字序列不同（德克萨斯 / 塔露拉）。
+    draft = Draft(B, A, C).field("/actions/1/name", B[0], A[0]).deletable(0).deletable(1)
+    result = compare(draft.data, reference(A, C), PROTOCOL)
     assert counts(result, "order") == {"silent_error": 1}
     assert result["compared"] is False
+
+
+def test_wrong_tile_only_counts_in_the_tile_field():
+    # 名字和先后都对，第 2 次部署的格子错了，候选里也没有正确的格子；它还带删除候选。
+    draft = Draft(A, ("德克萨斯", [1, 1], "Right")).field("/actions/2/location", [1, 1], [1, 2]).deletable(1)
+    result = compare(draft.data, reference(A, B), PROTOCOL)
+    assert counts(result, "order") == {"pending_hit": 1}
+    assert counts(result, "location") == {"correct": 1, "pending_miss": 1}
+    silent = Draft(A, ("德克萨斯", [1, 1], "Right")).deletable(1)
+    result = compare(silent.data, reference(A, B), PROTOCOL)
+    assert counts(result, "order") == {"pending_hit": 1}
+    assert counts(result, "location") == {"correct": 1, "silent_error": 1}
+
+
+def unread(draft: Draft, deploy: int) -> Draft:
+    """第 deploy 次部署（从 0 数）的名字没有读出来：名字是 null，待确认项没有候选；类别仍是默认的干员。"""
+    draft.data["copilot"]["actions"][deploy + 1]["name"] = None
+    return draft.field(f"/actions/{deploy + 1}/name")
+
+
+@pytest.mark.parametrize("deletable", [False, True], ids=["无删除候选", "有删除候选"])
+def test_unread_name_is_pending_for_operator_and_order(deletable):
+    # 人写作业第 2 次部署的是召唤物 Mon3tr（不在干员表里）；工具没读出名字，类别是默认的干员。
+    truth = reference(A, ("Mon3tr", [4, 4], "Right"))
+    truth["opers"] = truth["opers"][:1]
+    draft = unread(Draft(A, ("Mon3tr", [4, 4], "Right")), 1)
+    if deletable:
+        draft.deletable(1)
+    result = compare(draft.data, truth, PROTOCOL)
+    assert result["compared"] is True
+    assert counts(result, "operator") == {"correct": 1, "pending_miss": 1}
+    # 这次部署带删除候选时也只计一次：名字没读出来，候选里没有正确值。
+    assert counts(result, "order") == {"pending_miss": 1}
+    assert counts(result, "location") == {"correct": 2}
+
+
+def test_swap_around_an_unread_name_is_still_a_silent_order_error():
+    # 人写 [A, B, C]，工具 [B, ?, A]：读出来的 B、A 先后颠倒，中间那次读不出名字不能把它掩盖掉。
+    result = compare(unread(Draft(B, C, A), 1).data, reference(A, B, C), PROTOCOL)
+    assert counts(result, "order") == {"silent_error": 1}
+    assert result["compared"] is True
+    # 读出来的名字先后没错时（[A, ?, C]），只因为读不出名字计待确认。
+    result = compare(unread(Draft(A, B, C), 1).data, reference(A, B, C), PROTOCOL)
+    assert counts(result, "order") == {"pending_miss": 1}
+
+
+def test_ambiguous_deletion_is_not_blamed_on_an_unread_name():
+    # 人写两次塔露拉。工具 [德克萨斯（候选有塔露拉，可删）, ?, 塔露拉（可删）]：就算 ? 是塔露拉，删第 1 次或第 3 次
+    # 都行，留下的名字不同（[?, 塔露拉] / [德克萨斯, ?]），歧义不是读不出名字造成的。
+    a_x, a_y = ("塔露拉", [5, 3], "Up"), ("塔露拉", [5, 5], "Up")
+    draft = Draft(("德克萨斯", [5, 3], "Right"), a_y, a_y).field("/actions/1/name", B[0], A[0])
+    draft = unread(draft.deletable(0).deletable(2), 1)
+    result = compare(draft.data, reference(a_x, a_y), PROTOCOL)
+    assert counts(result, "order") == {"silent_error": 1}
+    assert result["compared"] is False
+    # 歧义只来自读不出的名字时（[?, 塔露拉] 删哪一次都只留下塔露拉），两个带删除候选的部署都计待确认。
+    result = compare(unread(Draft(A, A).deletable(0).deletable(1), 0).data, reference(A), PROTOCOL)
+    assert counts(result, "order") == {"pending_miss": 2}
+    assert result["compared"] is True
+
+
+def test_deletion_search_stays_small_with_many_unread_names():
+    # 人写 24 次塔露拉；工具 16 组 [塔露拉（可删）, ?]：可行的删法很多，名字序列只有一种，应当很快算完。
+    draft = Draft(*[A] * 32)
+    for k in range(16):
+        unread(draft.deletable(2 * k), 2 * k + 1)
+    start = time.monotonic()
+    result = compare(draft.data, reference(*[A] * 24), PROTOCOL)
+    assert time.monotonic() - start < 5
+    assert result["compared"] is True
+    assert counts(result, "order") == {"pending_miss": 32}
 
 
 def test_no_possible_deletion_is_a_silent_order_error_and_skips_other_fields():
@@ -176,6 +260,9 @@ def test_swap_is_a_silent_order_error_even_with_a_deletion_candidate():
 def test_swapped_deploys_are_a_silent_order_error():
     result = compare(Draft(B, A).data, reference(A, B), PROTOCOL)
     assert counts(result, "order") == {"silent_error": 1}
+    # 格子也不同时，两个确定的名字先后颠倒仍是顺序错误。
+    moved = Draft(("德克萨斯", [1, 1], "Right"), ("塔露拉", [2, 2], "Up"))
+    assert counts(compare(moved.data, reference(A, B), PROTOCOL), "order") == {"silent_error": 1}
 
 
 def test_operator_with_correct_candidate_is_pending_hit_not_an_order_error():
@@ -189,18 +276,26 @@ def test_operator_with_correct_candidate_is_pending_hit_not_an_order_error():
         assert counts(result, field) == {"correct": 1}
 
 
-def test_missing_skill_without_its_own_pending_item_is_a_silent_error(tmp_path):
-    # 干员名没有候选：草稿的干员表里没有这次部署的条目，也就没有几技能的待确认项。
-    draft = Draft(A).field("/actions/1/name")
-    draft.data["copilot"]["actions"][1]["name"] = None
+def test_unread_name_leaves_skill_pending_without_the_right_value(tmp_path):
+    # 干员名没有候选：草稿的干员表里没有这次部署的条目，几技能由用户定稿时补上，算待确认、候选里没有正确值。
+    draft = unread(Draft(A), 0)
     draft.data["copilot"]["opers"] = []
     draft.data["generated_opers"] = []
     result = compare(draft.data, reference(A, skills={"塔露拉": 2}), PROTOCOL)
-    assert counts(result, "operator") == {"pending_miss": 1}
-    assert counts(result, "skill") == {"silent_error": 1}
+    assert counts(result, "operator") == counts(result, "skill") == {"pending_miss": 1}
     case = Case(sample("s1"), tmp_path / "s1.mp4", reference(A, skills={"塔露拉": 2}))
     summary = evaluate([case], PROTOCOL, tmp_path / "out", fake_analyze({"s1": draft.data}), RESOURCES)
-    assert summary["zero_silent_errors"] is False
+    assert summary["silent_errors"] == 0
+
+
+def test_missing_skill_of_a_named_deploy_is_still_a_silent_error():
+    # 名字有候选（只是列为待确认项），干员表里却没有这名干员的条目：几技能仍是静默错误。
+    draft = Draft(A).field("/actions/1/name", "塔露拉")
+    draft.data["copilot"]["opers"] = []
+    draft.data["generated_opers"] = []
+    result = compare(draft.data, reference(A, skills={"塔露拉": 2}), PROTOCOL)
+    assert counts(result, "operator") == {"pending_hit": 1}
+    assert counts(result, "skill") == {"silent_error": 1}
 
 
 def fake_analyze(drafts: dict[str, dict[str, Any] | int]):
