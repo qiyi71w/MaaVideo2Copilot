@@ -22,7 +22,7 @@ from maavideo2copilot.analyze.pipeline import stage_devices, summons_of
 from maavideo2copilot.analyze.screen import Card, PanelText, Reading, Screen
 from maavideo2copilot.analyze.video import UnsupportedVideo
 from maavideo2copilot.draft import DraftRejected, compile_draft, finalize_draft, load_protocol
-from maavideo2copilot.draft.finalize import copilot_units
+from maavideo2copilot.draft.finalize import copilot_units, skill_less_operators
 from maavideo2copilot.draft.format import ACTION, CATEGORY, FIELD
 from maavideo2copilot.evaluate.compare import NOT_COMPARED, compare, reference_deploys
 from maavideo2copilot.observation import (
@@ -470,6 +470,27 @@ def test_reference_same_named_operator_and_summon_are_told_apart_by_role(res):
     assert operator["operator"]["result"] == summon["operator"]["result"] == "correct"
     assert operator["skill"]["result"] == "correct"
     assert summon["skill"]["result"] == NOT_COMPARED
+
+
+def test_reference_skill_less_operator_is_found_from_game_data(res):
+    # 人写作业对没有技能的 Lancet-2 不写 skill；凯尔希写了技能，照常比较。
+    reference = {
+        "stage_name": "act56side_ex04",
+        "difficulty": 2,
+        "opers": [{"name": "凯尔希", "skill": 1, "skill_usage": 0}, {"name": "Lancet-2", "skill_usage": 0}],
+        "actions": [
+            {"type": "Deploy", "name": "凯尔希", "location": [2, 0], "direction": "Up"},
+            {"type": "Deploy", "name": "Lancet-2", "location": [2, 1], "direction": "Up"},
+        ],
+    }
+    protocol = load_protocol(res)
+    assert skill_less_operators(res, reference) == {"Lancet-2"}
+    events = [deploy_event("凯尔希", (2, 0)), deploy_event("Lancet-2", (2, 1), t=30.0)]
+    units = copilot_units(res, protocol, reference)
+    result = compare(draft_of(res, events), reference, protocol, units, skill_less_operators(res, reference))
+    kaltsit, lancet = result["positions"]
+    assert kaltsit["skill"]["result"] == "correct"
+    assert lancet["skill"]["result"] == NOT_COMPARED and lancet["operator"]["result"] == "correct"
 
 
 def test_unresolved_category_does_not_make_the_next_operator_a_redeploy(res, tmp_path):

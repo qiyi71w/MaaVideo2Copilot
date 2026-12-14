@@ -4,7 +4,8 @@
 - 类别：名字只对应一种单位时就是它；干员和召唤物、关卡装置同名（如 Mon3tr）时是跨类别同名，依次用编队名单、
   召唤物面板、剩余可放置角色的变化和费用降幅排除不可能的类别（见 _kinds），仍剩几种时类别列为待确认项。
 - 技能名：只在这名干员自己的技能列表里取最接近的，换算成几技能。同名干员有几种形态（如阿米娅）时，
-  技能名能区分形态就只用对得上的形态。召唤物和关卡装置不读几技能。
+  技能名能区分形态就只用对得上的形态。没有技能的干员（如 Lancet-2）几技能是 0，不读技能名。
+  召唤物和关卡装置不读几技能。
 - 精英化：面板上的精英化是图标。和 MAA 的精英化图标模板比对，认得出就取那个阶段；
   认不出时读图标旁边的等级，按各精英阶段的等级上限排除不可能的阶段。精英化只用来查攻击范围，供朝向交叉验证。
 - 把握程度 = OCR 置信度 × 文字相似度，再在读到的各帧之间取平均。
@@ -79,7 +80,7 @@ class Identity:
     """一次部署的名字、类别、几技能和精英化候选。几技能、精英化、形态和职业只对干员有意义。"""
 
     name: tuple[Candidate[str], ...]
-    skill: tuple[Candidate[int], ...]  # 几技能，从 1 开始
+    skill: tuple[Candidate[int], ...]  # 几技能，从 1 开始；没有技能的干员只有一个把握 1.0 的 0
     elite: tuple[Candidate[int], ...]
     forms: tuple[Operator, ...]  # 把握最高的名字的干员形态；技能名能区分形态时只有对得上的形态
     shown: int | None  # 用作证据的那一帧在 panels 里的下标：名字读得最有把握的一帧，同样有把握时取靠后的
@@ -220,7 +221,10 @@ class Identifier:
                     result[number] = max(result.get(number, 0.0), s)
             return result
 
-        skill = _ranked(_average((p.skill for p in panels), match_skill))
+        if self._skill_less(forms):
+            skill: tuple[Candidate[int], ...] = (Candidate(0, 1.0),)
+        else:
+            skill = _ranked(_average((p.skill for p in panels), match_skill))
         elite = self._elite(panels, forms)
         roles = list(dict.fromkeys(r for f in forms if (r := f.profession.lower()) in ROLES))
         role = tuple(Candidate(r, round(1 / len(roles), 3)) for r in roles)
@@ -306,6 +310,13 @@ class Identifier:
             if s >= _MIN_SIMILARITY:
                 result[number] = s
         return result
+
+    def _skill_less(self, forms: list[Operator]) -> bool:
+        """各形态在游戏数据里都没有技能。MAA 有、游戏数据里还没有的干员技能数量不明，不算。"""
+        try:
+            return bool(forms) and not any(self._catalog.skills(f.char_id) for f in forms)
+        except UnknownOperator:
+            return False
 
     def _forms(self, name: str, skills: Sequence[Text | None]) -> list[Operator]:
         """这个名字的各形态里，技能名有把握地对上的那些：每帧的 OCR 置信度 × 相似度取平均（和几技能一样，

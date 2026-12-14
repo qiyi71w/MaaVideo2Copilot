@@ -153,6 +153,12 @@ def _deploy_amiya(index: int, skill: int, role: str | None = None):
     return _all(_set(lambda d: action(d, index), name="阿米娅"), lambda d: d["copilot"]["opers"].append(entry))
 
 
+def _deploy_lancet(**skill):
+    """把 /actions/3 换成没有技能的 Lancet-2（远程干员，仍在远程位 [2, 0]），干员表末尾补上它的条目。"""
+    entry = {"name": "Lancet-2", "skill_usage": 0, **skill}
+    return _all(_set(lambda d: action(d, 3), name="Lancet-2"), lambda d: d["copilot"]["opers"].append(entry))
+
+
 REJECTIONS = {
     "unresolved-item": (_set(lambda d: pending(d, "p2"), chosen=None), "待确认项 p2（/actions/2/direction）：还没有选定值"),
     "action-type": (_set(lambda d: action(d, 3), type="Jump"), "/actions/3：动作类型 'Jump' 不在作业协议里"),
@@ -165,7 +171,10 @@ REJECTIONS = {
     "swipe-end": (_insert_action({"type": "Swipe", "begin": [0, 0, 10, 10], "end": "x"}), "/actions/5：end 必须是四个整数"),
     "camera-distance": (_insert_action({"type": "MoveCamera", "distance": [1]}), "/actions/5：distance 必须是两个数"),
     "minimum-required": (_set(lambda d: d["copilot"], minimum_required="not-a-version"), "/minimum_required：必填，必须是 MAA 版本号"),
-    "skill-range": (_set(lambda d: d["copilot"]["opers"][2], skill=4), "/opers/2：几技能（skill）必须是 1–3 的整数"),
+    "skill-range": (_set(lambda d: d["copilot"]["opers"][2], skill=4), "/opers/2：几技能（skill）必须是 0–3 的整数，现在是 4"),
+    "skill-zero": (_set(lambda d: d["copilot"]["opers"][2], skill=0), "/opers/2：干员 冻河 有 2 个技能，几技能（skill）要写 1–2，现在是 0"),
+    "skill-missing": (lambda d: d["copilot"]["opers"][2].pop("skill"), "/opers/2：干员 冻河 有 2 个技能，几技能（skill）要写 1–2，现在没有写"),
+    "skill-less-skill": (_deploy_lancet(skill=1), "/opers/3：几技能 1 超出干员 Lancet-2 的技能数量 0"),
     "skill-usage": (_set(lambda d: pending(d, "p4"), chosen=7), "/opers/0：技能用法（skill_usage）必须是 0–3 的整数"),
     "skill-usage-missing": (lambda d: d["copilot"]["opers"][2].pop("skill_usage"), "/opers/2：技能用法（skill_usage）必须是 0–3 的整数，现在是 None"),
     "required-field": (lambda d: action(d, 3).pop("direction"), "/actions/3：Deploy 动作缺少必填字段 direction"),
@@ -263,6 +272,16 @@ def test_multi_form_operator_passes_when_one_form_fits(tmp_path, draft, index, s
     proc, out = finalize(tmp_path, draft)
     assert proc.returncode == 0, proc.stdout
     assert json.loads(out.read_text("utf-8"))["actions"][index - 1]["name"] == "阿米娅"
+
+
+@pytest.mark.parametrize("skill", [{"skill": 0}, {}], ids=["zero", "omitted"])
+def test_skill_less_operator_passes_with_skill_zero_or_omitted(tmp_path, draft, skill):
+    _deploy_lancet(**skill)(draft)
+    proc, out = finalize(tmp_path, draft)
+    assert proc.returncode == 0, proc.stdout
+    copilot = json.loads(out.read_text("utf-8"))
+    assert copilot["opers"][-1] == {"name": "Lancet-2", "skill_usage": 0, **skill}
+    assert copilot["actions"][2]["name"] == "Lancet-2"
 
 
 @pytest.mark.parametrize(

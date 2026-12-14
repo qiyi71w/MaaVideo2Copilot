@@ -27,7 +27,7 @@ from maavideo2copilot.observation import (
 from maavideo2copilot.resources import GAMEDATA, Operator, ResourceCache, Skill, UnknownOperator, open_resources
 from maavideo2copilot.resources import upstream as up
 
-# 名字 -> [(char_id, position, 技能名, 各精英阶段的等级上限)]。阿米娅有近战、远程两种形态。
+# 名字 -> [(char_id, position, 技能名, 各精英阶段的等级上限)]。阿米娅有近战、远程两种形态；Lancet-2 没有技能。
 OPERATORS = {
     "冻河": [("char_a", "RANGED", ["冰河之息", "寒潮"], (50, 80, 90))],
     "塔露拉": [("char_b", "MELEE", ["焚烬", "灼痕", "寒潮"], (50, 80, 90))],
@@ -38,6 +38,7 @@ OPERATORS = {
         ("char_f", "MELEE", ["影霄", "铳影"], (50, 80, 90)),
     ],
     "歌蕾蒂娅": [("char_g", "MELEE", ["攻防一体", "潮涌", "怒潮凛冬"], (50, 80, 90))],
+    "Lancet-2": [("char_h", "RANGED", [], (30,))],
 }
 # 职业特性额外允许放置的位置：歌蕾蒂娅是钩索师，特性“可以放置于远程位”。
 TRAITS = {"char_g": frozenset({"RANGED"})}
@@ -132,6 +133,15 @@ def test_misread_skill_name_becomes_pending_with_the_right_number_among_candidat
     draft = compile_one(identity)
     [item] = pending_at(draft, "/opers/0/skill")
     assert 1 in [c["value"] for c in item["candidates"]]
+
+
+def test_skill_less_operator_gets_skill_zero_and_no_skill_items():
+    # 面板上没有技能名可读：几技能直接是 0，草稿里技能用法也写 0，两项都不列待确认项。
+    identity = identify("Lancet-2", "")
+    assert identity.skill == (Candidate(0, 1.0),)
+    draft = compile_one(identity)
+    assert draft["copilot"]["opers"] == [{"name": "Lancet-2", "skill": 0, "skill_usage": 0, "generated": True}]
+    assert not pending_at(draft, "/opers/0/skill") and not pending_at(draft, "/opers/0/skill_usage")
 
 
 def test_operator_not_in_roster_is_pending_with_roster_names_as_candidates():

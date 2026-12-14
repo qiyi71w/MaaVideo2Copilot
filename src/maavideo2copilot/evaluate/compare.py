@@ -2,7 +2,7 @@
 
 只看两边的部署动作，按部署顺序一一对应；比较的字段本身不用来决定对应关系，只在部署数量对不上、
 需要从带删除候选的部署里挑出多出来的那几个时，用干员和格子判断剩下的部署是否与人写作业一致。
-部署的可以是干员，也可以是召唤物或关卡装置，判断规则与定稿相同（见 reference_deploys）。
+部署的可以是干员，也可以是召唤物或关卡装置，判断规则见 reference_deploys。
 """
 
 from collections import Counter
@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from maavideo2copilot.draft.format import ACTION, CATEGORY, DELETE, FIELD
-from maavideo2copilot.draft.protocol import CopilotProtocol, action_type, is_int, is_location
+from maavideo2copilot.draft.protocol import CopilotProtocol, action_type, is_int, is_location, role_profession
 from maavideo2copilot.observation import UnitKind
 
 DEPLOY = "Deploy"
@@ -26,8 +26,11 @@ PENDING_HIT = "pending_hit"  # 待确认且候选中有正确值
 PENDING_MISS = "pending_miss"  # 待确认但候选中没有正确值
 SILENT_ERROR = "silent_error"  # 静默错误：没有列为待确认项，而且是错的
 CATEGORIES = (CORRECT, PENDING_HIT, PENDING_MISS, SILENT_ERROR)
-# 逐位对照里不参加比较的字段：召唤物和关卡装置的几技能，以及工具有“没有朝向选择界面”证据的部署的朝向。
+# 逐位对照里不参加比较的字段：召唤物和关卡装置以及没有技能的干员的几技能，工具有“没有朝向选择界面”证据的部署的朝向，
+# 以及参照无法核对（标签更正写了 null）的格子和朝向。
 NOT_COMPARED = "not_compared"
+# 标签更正可以写 null、表示参照无法核对的字段。
+UNVERIFIABLE_FIELDS = ("location", "direction")
 
 
 class InvalidReference(Exception):
@@ -38,20 +41,30 @@ class InvalidReference(Exception):
 class _RefDeploy:
     action: int  # 在人写作业 actions 里的下标
     operator: str  # 部署名：干员、召唤物或关卡装置的名字
-    skill: int | None  # 召唤物和关卡装置没有几技能
-    location: list[int]
-    direction: str  # 协议里的英文写法；没写或写 null 时是 "None"
+    skill: int | None  # 召唤物和关卡装置没有几技能（None）；没有技能的干员是 0
+    location: list[int] | None  # None：参照无法核对
+    direction: str | None  # 协议里的英文写法；召唤物和关卡装置没写或写 null 时是 "None"；None：参照无法核对
 
     @property
     def is_operator(self) -> bool:
         return self.skill is not None
 
 
-def reference_deploys(copilot: Any, protocol: CopilotProtocol, units: Collection[str] = ()) -> list[_RefDeploy]:
+def reference_deploys(
+    copilot: Any,
+    protocol: CopilotProtocol,
+    units: Collection[str] = (),
+    skill_less: Collection[str] = (),
+    unverifiable: Collection[str] = (),
+) -> list[_RefDeploy]:
     """人写作业里的部署动作，几技能取自干员表。units 是这份作业里可以部署的召唤物和关卡装置的名字
-    （draft.finalize.copilot_units）。部署的类别和定稿的规则相同：写了职业 role 的是干员；没写 role 时，
-    名字是召唤物或关卡装置的按召唤物或装置，否则名字在干员表里的是干员，不在的也按召唤物或装置。
-    召唤物和关卡装置可以不写朝向或写 null（当作“无”）；干员必须写朝向。"""
+    （draft.finalize.copilot_units）。部署的类别：role 写的是 MAA 认识的职业名的是干员；没写 role 或写了别的值
+    （例如 "Token"，MAA 当作没写）时，名字是召唤物或关卡装置的按召唤物或装置，否则名字在干员表里的是干员，
+    不在的也按召唤物或装置。召唤物和关卡装置可以不写朝向或写 null（当作“无”）；干员必须写朝向。
+
+    skill_less 是干员表里没有技能的干员（draft.finalize.skill_less_operators）：几技能写 0 或不写，记为 0。
+    unverifiable 是标签更正写了 null 的位置（JSON Pointer）：这些部署的格子或朝向是 null 时，记为参照无法核对；
+    其他部署照常要求写了格子。"""
     if not isinstance(copilot, dict) or not isinstance(copilot.get("actions"), list):
         raise InvalidReference("不是作业：没有动作列表 actions")
     opers: dict[str, dict[str, Any]] = {}
@@ -76,25 +89,33 @@ def reference_deploys(copilot: Any, protocol: CopilotProtocol, units: Collection
         if not isinstance(name, str) or not name.strip():
             raise InvalidReference(f"{where} 没有写部署的名字 name：{name!r}")
         oper = opers.get(name)
-        is_operator = "role" in action or (name not in units and oper is not None)
+        is_operator = role_profession(action.get("role")) is not None or (name not in units and oper is not None)
         skill = None
         if is_operator:
             if oper is None:
                 raise InvalidReference(f"{where} 写了职业 role，部署的是干员，但干员 {name!r} 不在干员表 opers 里")
             skill = oper.get("skill")
-            if not (is_int(skill) and 1 <= skill <= 3):
+            if name in skill_less:
+                if not (skill is None or is_int(skill) and skill == 0):
+                    raise InvalidReference(f"干员表里 {name} 没有技能，几技能 skill 只能写 0 或不写：{skill!r}")
+                skill = 0
+            elif not (is_int(skill) and 1 <= skill <= 3):
                 raise InvalidReference(f"干员表里 {name} 的几技能 skill 不是 1–3：{skill!r}")
         location = action.get("location")
-        if not is_location(location):
+        if not (location is None and f"{where}/location" in unverifiable or is_location(location)):
             raise InvalidReference(f"{where} 的格子 location 不是两个整数：{location!r}")
         direction = action.get("direction")
-        if direction is None:
+        if direction is None and f"{where}/direction" in unverifiable:
+            pass
+        elif direction is None:
             if is_operator:
                 raise InvalidReference(f"{where} 部署的是干员 {name}，没有写朝向 direction")
             direction = NO_DIRECTION  # 召唤物和关卡装置的部署常常不写朝向，按“无”比较
         elif not isinstance(direction, str) or direction not in protocol.directions:
             raise InvalidReference(f"{where} 的朝向 direction 不认识：{direction!r}")
-        deploys.append(_RefDeploy(i, name, skill, location, protocol.directions.get(direction, direction)))
+        else:
+            direction = protocol.directions[direction]
+        deploys.append(_RefDeploy(i, name, skill, location, direction))
     return deploys
 
 
@@ -120,8 +141,10 @@ class _ToolDeploy:
     deletable: bool  # 有操作型待确认项，候选里有删除
 
     def consistent(self, ref: _RefDeploy) -> bool:
-        """干员和格子的最高候选或待确认候选里，包含人写作业的值。"""
-        return ref.operator in self.operator.options() and ref.location in self.location.options()
+        """干员和格子的最高候选或待确认候选里，包含人写作业的值；参照无法核对的格子只看干员。"""
+        return ref.operator in self.operator.options() and (
+            ref.location is None or ref.location in self.location.options()
+        )
 
     def no_direction_ui(self, protocol: CopilotProtocol) -> bool:
         """工具有“没有朝向选择界面”的画面证据：召唤物或关卡装置的部署，朝向直接写了“无”、没有待确认项。"""
@@ -214,11 +237,15 @@ def _deletions(tool: list[_ToolDeploy], ref: list[_RefDeploy]) -> tuple[int, lis
     return 1, deleted[::-1]
 
 
-def _key(deploy: _ToolDeploy | _RefDeploy) -> tuple[Any, Any]:
+def _key(deploy: _ToolDeploy | _RefDeploy, by_name: Collection[str]) -> tuple[Any, Any]:
+    """配对用的（名字, 格子）。by_name 里的名字在参照里有格子无法核对的部署，这些名字只按名字配对。"""
     if isinstance(deploy, _RefDeploy):
-        return deploy.operator, tuple(deploy.location)
-    location = deploy.location.value
-    return deploy.operator.value, tuple(location) if isinstance(location, list) else location
+        name, location = deploy.operator, deploy.location
+    else:
+        name, location = deploy.operator.value, deploy.location.value
+    if name in by_name:
+        return name, None
+    return name, tuple(location) if isinstance(location, list) else location
 
 
 def _order(tool: list[_ToolDeploy], ref: list[_RefDeploy]) -> tuple[list[str], str, list[_ToolDeploy] | None]:
@@ -231,7 +258,8 @@ def _order(tool: list[_ToolDeploy], ref: list[_RefDeploy]) -> tuple[list[str], s
             note += f"，工具里带删除候选的只有 {len(deletable)} 个"
         return [SILENT_ERROR], note, None
     if n == m:
-        tops, truths = [_key(t) for t in tool], [_key(r) for r in ref]
+        by_name = {r.operator for r in ref if r.location is None}
+        tops, truths = [_key(t, by_name) for t in tool], [_key(r, by_name) for r in ref]
         if tops != truths and Counter(tops) == Counter(truths):
             return [SILENT_ERROR], "按干员和格子的最高候选能一一配对，但顺序与人写作业不同", tool
         if not deletable:
@@ -248,11 +276,16 @@ def _order(tool: list[_ToolDeploy], ref: list[_RefDeploy]) -> tuple[list[str], s
 
 
 def compare(
-    draft: dict[str, Any], reference: dict[str, Any], protocol: CopilotProtocol, units: Collection[str] = ()
+    draft: dict[str, Any],
+    reference: dict[str, Any],
+    protocol: CopilotProtocol,
+    units: Collection[str] = (),
+    skill_less: Collection[str] = (),
+    unverifiable: Collection[str] = (),
 ) -> dict[str, Any]:
-    """返回 JSON 结构的比较结果：各字段四类计数，以及逐位的对照。units 见 reference_deploys。"""
+    """返回 JSON 结构的比较结果：各字段四类计数，以及逐位的对照。units、skill_less、unverifiable 见 reference_deploys。"""
     tool = _tool_deploys(draft, protocol)
-    ref = reference_deploys(reference, protocol, units)
+    ref = reference_deploys(reference, protocol, units, skill_less, unverifiable)
     counts = {f: dict.fromkeys(CATEGORIES, 0) for f in FIELDS}
     order, note, aligned = _order(tool, ref)
     for category in order:
@@ -271,20 +304,25 @@ def compare(
         operator = _worst(_judge(t.operator, r.operator), _judge(t.kind, r.is_operator, is_operator))
         if not r.is_operator:
             skill = NOT_COMPARED  # 召唤物和关卡装置没有几技能
+        elif r.skill == 0:
+            skill = NOT_COMPARED  # 没有技能的干员
         elif t.skill is None:
             # 草稿的干员表里没有这个名字（名字没有候选，或认成了召唤物、关卡装置）时，也就没有几技能的值和待确认项。
             skill = SILENT_ERROR
         else:
             skill = _judge(t.skill, r.skill)
-        if t.no_direction_ui(protocol):
+        if r.direction is None:
+            facing = NOT_COMPARED  # 参照无法核对，单列数量
+        elif t.no_direction_ui(protocol):
             facing = NOT_COMPARED  # 工具有“没有朝向选择界面”的证据，朝向不比较，单列数量
             no_direction_ui += 1
         else:
             facing = _judge(t.direction, r.direction, direction)
+        place = NOT_COMPARED if r.location is None else _judge(t.location, r.location)
         results = {
             "operator": (t.operator.value, r.operator, operator),
             "skill": (t.skill.value if t.skill else None, r.skill, skill),
-            "location": (t.location.value, r.location, _judge(t.location, r.location)),
+            "location": (t.location.value, r.location, place),
             "direction": (t.direction.value, r.direction, facing),
         }
         entry: dict[str, Any] = {"tool_action": t.action, "reference_action": r.action}
@@ -301,5 +339,7 @@ def compare(
         "order_note": note,
         "fields": counts,
         "direction_not_compared": no_direction_ui,
+        # 参照无法核对的字段：按人写作业的全部部署计，部署对应不上时这些字段同样没有比较。
+        "reference_unverifiable": {f: sum(getattr(r, f) is None for r in ref) for f in UNVERIFIABLE_FIELDS},
         "positions": positions,
     }

@@ -25,7 +25,7 @@ from maavideo2copilot.analyze import (
     battle_list,
 )
 from maavideo2copilot.draft import DraftRejected, finalize_draft, load_protocol
-from maavideo2copilot.draft.finalize import copilot_units
+from maavideo2copilot.draft.finalize import copilot_units, skill_less_operators
 from maavideo2copilot.evaluate import (
     RESULT_FILE,
     ManifestError,
@@ -279,6 +279,7 @@ def _evaluate(args: argparse.Namespace) -> int:
             Path(root) if root else None,
             protocol,
             units=functools.partial(copilot_units, res, protocol),
+            skill_less=functools.partial(skill_less_operators, res),
         )
     except ManifestError as e:
         print(f"错误：{e}")
