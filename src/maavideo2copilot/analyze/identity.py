@@ -229,12 +229,14 @@ class Identifier:
     def _kinds(
         self, name: str, units: Sequence[Unit], signals: DeploySignals, roster: Sequence[str]
     ) -> tuple[Candidate[UnitKind], ...]:
-        """名字对应的单位类别。名字只对应一种类别时就是它；跨类别同名时依次排除不可能的类别，每一步都至少留下一种
-        （读数和剩下的类别都对不上时不用这个读数）：
+        """名字对应的单位类别。名字只对应一种类别时就是它；跨类别同名时依次排除不可能的类别：
         1. 召唤物面板（召唤物和关卡装置共用的图标）：不是干员；面板上是职业图标：是干员；
         2. 剩余可放置角色不变：不是干员（干员都占位）；减 1：不是关卡装置（装置都不占位）；
         3. 费用降幅只和一部分类别的数据费用对得上：只留这些类别；
         4. 拍到了编队界面、干员不在编队名单里：不是干员。
+        前三项是部署这一刻的画面读数。某项读数和前面留下的类别都对不上、却和别的类别对得上时，画面读数互相矛盾
+        （例如面板图标说召唤物，费用降幅和剩余可放置角色说干员），哪一项都不采信，类别列为待确认项；和哪个类别都
+        对不上的读数（读错了）不用。
         编队名单放在最后：画面读数以部署这一刻的画面为准，编队名单可能漏读；画面读数已经定下是干员时，
         不因为编队名单里没有就改判成召唤物或装置（干员名会因为不在编队名单里列为待确认项）。
         仍剩几种时平分把握，类别列为待确认项。"""
@@ -246,12 +248,16 @@ class Identifier:
             if unit.name == name:
                 options.setdefault(unit.kind, set()).update(unit.costs)
         if len(options) > 1:
+            every = dict(options)
+            conflict = False
 
-            def narrow(keep: Callable[[UnitKind], bool]) -> None:
-                nonlocal options
+            def narrow(keep: Callable[[UnitKind], bool], screen: bool = True) -> None:
+                nonlocal options, conflict
                 kept = {k: v for k, v in options.items() if keep(k)}
                 if kept:
                     options = kept
+                elif screen and any(keep(k) for k in every):
+                    conflict = True
 
             if signals.summon_panel is not None:
                 narrow(lambda k: (k != UnitKind.OPERATOR) == signals.summon_panel)
@@ -261,11 +267,13 @@ class Identifier:
                 narrow(lambda k: k != UnitKind.DEVICE)
             if signals.cost_drop is not None:
                 drop = signals.cost_drop
-                if UnitKind.OPERATOR in options:
-                    options[UnitKind.OPERATOR] = {c for f in forms for c in self._costs(f)}
-                narrow(lambda k: any(c - COST_BELOW <= drop <= c + COST_ABOVE for c in options[k]))
+                if UnitKind.OPERATOR in every:
+                    every[UnitKind.OPERATOR] = {c for f in forms for c in self._costs(f)}
+                narrow(lambda k: any(c - COST_BELOW <= drop <= c + COST_ABOVE for c in every[k]))
+            if conflict:
+                options = every
             if roster and name not in roster:
-                narrow(lambda k: k != UnitKind.OPERATOR)
+                narrow(lambda k: k != UnitKind.OPERATOR, screen=False)
         return tuple(Candidate(k, round(1 / len(options), 3)) for k in options) or (Candidate(UnitKind.OPERATOR, 1.0),)
 
     def _costs(self, operator: Operator) -> tuple[int, ...]:

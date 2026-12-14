@@ -57,6 +57,10 @@ CATEGORY_DIRECTION_REASON = '没有找到朝向选择界面：部署的是召唤
 UNIT_DIRECTION_REASON = (
     "没有找到朝向选择界面，但这个单位的攻击范围随朝向变化，部署时应该出现过朝向选择界面：按视频填朝向"
 )
+CATEGORY_UNIT_DIRECTION_REASON = (
+    "没有找到朝向选择界面；同名的召唤物攻击范围随朝向变化，部署时应该出现过朝向选择界面：部署的是它或干员时按视频填朝向"
+)
+CATEGORY_DEVICE_DIRECTION_REASON = '是攻击范围不随朝向变化的召唤物或关卡装置时填 "None"'
 OPENING_SPEED_REASON = "视频开局时已经是 2 倍速，切到 2 倍速的那次操作不在对局内；MAA 开局是 1 倍速，这里补一个倍速动作"
 SKILL_USAGE_REASON = "里程碑 1 不判断技能用法；可选 0 不自动使用、1 好了就用、2 使用 X 次、3 自动判断使用时机"
 
@@ -243,12 +247,17 @@ def compile_draft(
         if event.direction_ui or kind == UnitKind.OPERATOR and not unsure:
             action["direction"] = b.field(f"{where}/direction", event.direction, event.evidence)
         elif unsure:
+            kinds = {c.value for c in event.kind}
+            same_name = [u for u in obs.units if u.name == name and u.kind in kinds]
+            if any(u.directional for u in same_name):
+                # 有方向的召唤物和干员都要朝向；只有候选里还有没方向的召唤物或装置时才可以填 "None"
+                still_none = any(not u.directional for u in same_name)
+                reasons = (CATEGORY_UNIT_DIRECTION_REASON, *([CATEGORY_DEVICE_DIRECTION_REASON] if still_none else []))
+                values = (*Direction, *([NO_DIRECTION] if still_none else []))
+            else:
+                reasons, values = (CATEGORY_DIRECTION_REASON,), (NO_DIRECTION,)
             action["direction"] = b.field(
-                f"{where}/direction",
-                event.direction,
-                event.evidence,
-                extra_reasons=(CATEGORY_DIRECTION_REASON,),
-                extra_values=(NO_DIRECTION,),
+                f"{where}/direction", event.direction, event.evidence, extra_reasons=reasons, extra_values=values
             )
         elif any(u.directional for u in obs.units if u.name == name and u.kind == kind):
             action["direction"] = b.field(
@@ -268,11 +277,13 @@ def compile_draft(
             b.operation(where, "；".join(operations), event.evidence)
         maybe_operator = kind == UnitKind.OPERATOR or unsure and any(c.value == UnitKind.OPERATOR for c in event.kind)
         if name is not None and maybe_operator:
-            if not unsure and name not in certain:
+            # 类别未定、没有确认信号的部署不占“确定的首次部署”：几技能的证据换成之后确定的那一次
+            if not unsure and Flag.UNCONFIRMED not in event.flags and name not in certain:
                 certain.add(name)
                 first_deploy[name] = event  # 保留首次出现的位置，几技能的证据换成这次确定是干员的部署
             first_deploy.setdefault(name, event)
-            deployed.add(name)
+            if Flag.UNCONFIRMED not in event.flags:
+                deployed.add(name)
 
     opers = []
     for i, (name, event) in enumerate(first_deploy.items()):

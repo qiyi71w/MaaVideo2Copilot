@@ -2,7 +2,7 @@
 再编译成草稿、定稿。资源来自本地假上游（tests/fake_upstream.py）：凯尔希带召唤物 Mon3tr，另有同名干员 Mon3tr；
 本关 tokenCards 有障碍物；突袭地图 3 列 2 行，(0, 0) 不可部署。"""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import pytest
 from test_deploy_direction import SIDE, canvas
@@ -16,7 +16,7 @@ from maavideo2copilot.analyze.pipeline import stage_devices, summons_of
 from maavideo2copilot.analyze.screen import DRONE, Card, PanelText, Screen
 from maavideo2copilot.draft.compiler import UNCONFIRMED_REASON, UNIT_DIRECTION_REASON
 from maavideo2copilot.draft.format import ACTION, FIELD
-from maavideo2copilot.observation import Flag, Unit, UnitKind
+from maavideo2copilot.observation import Candidate, DeploySignals, Flag, Unit, UnitKind
 from maavideo2copilot.resources import open_resources
 
 
@@ -33,6 +33,7 @@ def crate(count, cooldown=False):
 
 
 KALTSIT_CARD = Card("medic", 16, None, False)
+BOX = (1150, 590, 1250, 710)
 
 
 @pytest.mark.parametrize(
@@ -62,6 +63,11 @@ def test_the_dragged_card_changes(before, after, amount, note):
         ((crate(10),), (crate(10), Card(DRONE, 10, 1, False)), 5),  # 只是多了一张卡
         ((crate(3),), (crate(2, True),), 0),  # 0 费部署只看 0 费的卡
         (None, (crate(9),), 5),  # 没读到卡片
+        # 同一张卡只是费用读不出或者费用被机制改变：不是卡片消失
+        ((Card(DRONE, 0, 3, False, BOX),), (Card(DRONE, None, 3, False, BOX),), 0),
+        ((Card(DRONE, 0, 3, False, BOX),), (Card(DRONE, 2, 3, False, BOX),), 0),
+        ((Card(DRONE, 5, 3, False, BOX),), (Card(DRONE, None, 3, False, BOX),), 5),
+        ((crate(5),), (crate(3),), 5),  # 数量只认减 1：×5 → ×3 是读错了
     ],
 )
 def test_other_card_changes_do_not_count(before, after, amount):
@@ -212,9 +218,12 @@ def test_zero_cost_device_is_deployed_when_its_card_changes(res, tmp_path):
 
 def test_tile_comes_from_the_drop_moment_without_direction_ui_or_detector(res, tmp_path):
     (event,) = find(res, [crate_step((1, 0), changed=((1, 0),), cards=COUNT_DOWN)], tmp_path)
-    assert event.location[0].value == (1, 0) and event.location[0].confidence >= 0.9
+    assert event.location[0].value == (1, 0)
     drop = next(e for e in event.evidence if e.image == "deploy-01-drop.jpg")
     assert "[1, 0]" in drop.note and (tmp_path / drop.image).is_file()
+    # 画面变化也可能是特效：只有这项证据时格子列为待确认项，候选排第一的是变了的格子
+    (item,) = [p for p in draft_of(res, [event])["pending"] if p["pointer"] == "/actions/0/location"]
+    assert item["candidates"][0]["value"] == [1, 0]
 
 
 def test_detector_box_on_an_unchanged_tile_loses_to_the_drop_moment_for_devices(res, tmp_path):
@@ -286,3 +295,261 @@ def test_directional_summon_without_a_found_direction_ui_lists_the_four_directio
     assert UNIT_DIRECTION_REASON in item["reason"]
     assert [c["value"] for c in item["candidates"]] == ["Up", "Right", "Down", "Left"]
     assert draft["copilot"]["actions"][2]["direction"] == "None"
+
+
+# ---- 逐帧时间线：拖卡、放下的时机不按固定的步长，扫描帧按 scan 抽取 ----
+
+
+@dataclass(frozen=True)
+class F:
+    """一帧的画面：机位、读数、面板，常规机位上变白的格子（white）和检测器框出的格子（boxes）。"""
+
+    screen: Screen = Screen.BATTLE
+    cost: int = 20
+    remaining: int | None = None
+    cards: tuple | None = None
+    name: str | None = None
+    icon: bool | None = None
+    white: tuple = ()
+    boxes: tuple = ()
+
+
+def side(cost, name, icon=True, **kw):
+    return F(Screen.BATTLE_SIDE, cost, name=name, icon=icon, **kw)
+
+
+def timeline(*parts):
+    """(帧数, F) 依次拼成时间线。"""
+    return [f for n, f in parts for _ in range(n)]
+
+
+class Timeline:
+    """时间线同时当视频、画面读数和检测器用：帧号写在画面左上角的像素里。"""
+
+    def __init__(self, frames, fps):
+        self.frames_, self.fps, self.frame_count = frames, fps, len(frames)
+
+    def time(self, index):
+        return round(index / self.fps, 3)
+
+    def frame(self, i):
+        f, img = self.frames_[i], canvas()
+        if f.screen == Screen.BATTLE:
+            for tile in f.white:
+                x, y = (round(v) for v in SCREEN[tile])
+                img[y - 40 : y + 10, x - 20 : x + 20] = 255
+        img[0, 0] = (i % 256, i // 256, 7)
+        return img
+
+    def frames(self, start, stop):
+        for i in range(max(0, start), min(stop, self.frame_count)):
+            yield i, self.frame(i)
+
+    def at(self, img):
+        return self.frames_[int(img[0, 0, 0]) + 256 * int(img[0, 0, 1])]
+
+    def cost(self, img):
+        return self.at(img).cost
+
+    def side_panel(self, img):
+        return self.at(img).screen == Screen.BATTLE_SIDE
+
+    def summon_panel(self, img):
+        return self.at(img).icon
+
+    def panel(self, img):
+        return PanelText(Text(self.at(img).name, 0.99), None, 60, ())
+
+    def detector(self, img):
+        f = self.at(img)
+        if f.screen != Screen.BATTLE:
+            return []
+        return [Box(round(SCREEN[t][0]) - 30, round(SCREEN[t][1]) + 20, 60, 60, 0.9) for t in f.boxes]
+
+
+BARRICADE = Unit("路障", UnitKind.DEVICE, (0,))  # 0 费关卡装置
+
+
+def run(res, frames, tmp_path, fps=10.0, scan=2, roster=()):
+    tl = Timeline(frames, fps)
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    stage_map = res.stage_map(res.find_stages("act56side_ex04#f#")[0])
+    finder = DeployFinder(
+        tl,
+        tl,
+        tl.detector,
+        StageGeometry(stage_map.tiles, SCREEN, SCREEN),
+        tmp_path,
+        Identifier(res),
+        tuple(roster),
+        [*stage_devices(res, stage_map.info), BARRICADE],
+        summons_of(res),
+    )
+    samples = [
+        Sample(i, i / fps, f.screen, f.cost, f.remaining, f.cards if f.screen == Screen.BATTLE else None)
+        for i, f in enumerate(frames)
+        if i % scan == 0
+    ]
+    return finder.find(samples)
+
+
+def names(events):
+    return [e.name[0].value for e in events]
+
+
+Z3, Z2 = (Card(DRONE, 0, 3, False),), (Card(DRONE, 0, 2, True),)
+
+
+def test_a_card_change_confirms_only_the_drag_it_follows(res, tmp_path):
+    # 先点看障碍物又取消（1.0–2.0 s），回到常规机位，再真拖路障（2.4–3.2 s）：之后 0 费卡的变化只属于第二段
+    frames = timeline(
+        (10, F(cost=12, cards=Z3)),
+        (11, side(12, "障碍物")),
+        (3, F(cost=12, cards=Z3)),
+        (9, side(12, "路障")),
+        (67, F(cost=12, cards=Z2)),
+    )
+    (event,) = run(res, frames, tmp_path)
+    assert names([event]) == ["路障"] and event.video_time >= 2.4
+
+
+def test_zero_cost_drop_just_before_the_battle_ends_is_confirmed_by_its_card(res, tmp_path):
+    # 放下以后只剩两张常规机位画面就结算：发现和确认用同一份卡片读数
+    frames = timeline(
+        (24, F(cost=12, cards=Z3, remaining=7)),
+        (15, side(12, "路障", remaining=7)),
+        (5, F(cost=12, cards=Z2, remaining=7)),
+    )
+    (event,) = run(res, frames, tmp_path)
+    assert Flag.UNCONFIRMED not in event.flags
+    assert not [p for p in draft_of(res, [event], units=(BARRICADE,))["pending"] if p["kind"] == ACTION]
+
+
+def test_card_whose_cost_was_not_read_does_not_confirm_a_deploy(res, tmp_path):
+    cards = ((Card(DRONE, 5, 3, False, BOX),), (Card(DRONE, None, 3, False, BOX),))
+    (event,) = find(res, [crate_step((1, 1), changed=((1, 1),), remaining=(8, 8), cards=cards)], tmp_path)
+    assert Flag.UNCONFIRMED in event.flags
+    zero = ((Card(DRONE, 0, 3, False, BOX),), (Card(DRONE, None, 3, False, BOX),))
+    assert find(res, [Step("路障", (12, 12), (1, 1), cards=zero)], tmp_path / "b", devices=[BARRICADE]) == []
+
+
+def test_unread_cost_of_the_same_named_operator_card_keeps_the_hint(res, tmp_path):
+    kaltsit = Step("凯尔希", (20, 4), (2, 0), changed=((2, 0),), detected=True)
+    strip = (Card("medic", None, None, False), Card(DRONE, 10, 1, False))
+    mon3tr = Step("Mon3tr", (20, 10), (1, 1), changed=((1, 1),), icon=True, cards=(strip, strip[:1]))
+    roster = ("凯尔希", "Mon3tr")
+    events = find(res, [kaltsit, mon3tr], tmp_path, roster=roster)
+    assert events[1].signals.operator_card_waiting is None
+    assert any("Mon3tr" in h["message"] for h in draft_of(res, events, roster=roster)["hints"])
+
+
+def test_drop_evidence_works_when_the_operator_has_few_free_tiles(res, tmp_path):
+    # 冻河只能放两个远程位；凯尔希占了其中一个以后只剩 (2, 1)
+    tocka = Step("冻河", (20, 4), (2, 1), changed=((2, 1),), remaining=(8, 7))
+    (event,) = find(res, [tocka], tmp_path)
+    assert event.location[0].value == (2, 1)
+    kaltsit = Step("凯尔希", (20, 4), (2, 0), changed=((2, 0),), detected=True)
+    assert find(res, [kaltsit, tocka], tmp_path / "b")[1].location[0].value == (2, 1)
+
+
+def test_short_drag_between_two_scan_frames_is_still_found(res, tmp_path):
+    # 30 fps、每 6 帧扫描一次：拖卡界面只在帧 37–40，两边的扫描帧（36、42）都是常规机位
+    frames = timeline(
+        (37, F(cost=20, cards=(crate(3),), remaining=8)),
+        (4, side(20, "障碍物", remaining=8)),
+        (200, F(cost=15, cards=(crate(2, True),), remaining=8, white=((1, 1),))),
+    )
+    (event,) = run(res, frames, tmp_path, fps=30.0, scan=6)
+    assert names([event]) == ["障碍物"] and Flag.UNCONFIRMED not in event.flags
+
+
+def test_effect_that_started_during_the_drag_is_not_written_as_the_tile(res, tmp_path):
+    # 落点 a 上的棋子刚放下就消耗掉；b 的特效拖卡时就开始，一直留在比较的画面里
+    a, b = (1, 1), (2, 0)
+    frames = timeline(
+        (40, F(cost=20, cards=(crate(3),))),
+        (27, side(20, "障碍物")),
+        (2, F(cost=18, cards=(crate(2, True),), white=(a, b))),
+        (60, F(cost=18, cards=(crate(2, True),), white=(b,))),
+    )
+    (event,) = run(res, frames, tmp_path)
+    assert a in [c.value for c in event.location]
+    assert [p for p in draft_of(res, [event])["pending"] if p["pointer"] == "/actions/0/location"]
+
+
+def test_a_device_can_be_placed_again_on_the_tile_of_an_earlier_one(res, tmp_path):
+    # 第一枚放在不可部署的 (0, 0)，第二次拖卡前 1 秒还框得到它；第二枚只在 (0, 0) 有落地变化
+    tile = (0, 0)
+    frames = timeline(
+        (20, F(cost=20, cards=(crate(10),))),
+        (7, side(20, "障碍物")),
+        (34, F(cost=15, cards=(crate(9),), white=(tile,), boxes=(tile,))),
+        (9, F(cost=25, cards=(crate(9),))),
+        (7, side(25, "障碍物")),
+        (60, F(cost=20, cards=(crate(8),), white=(tile,))),
+    )
+    events = run(res, frames, tmp_path)
+    assert [e.location[0].value for e in events] == [tile, tile]
+
+
+def test_earlier_summon_panel_of_the_same_name_does_not_decide_the_operator(res, tmp_path):
+    # 先看了召唤物 Mon3tr 的面板（8 张扫描帧），再拖干员 Mon3tr（3 张）；没找到朝向选择 UI，降 18、剩余减 1
+    roster = ("凯尔希", "Mon3tr")
+    frames = timeline(
+        (40, F(cost=30, remaining=9)),
+        (27, side(30, "凯尔希", icon=False, remaining=9)),
+        (30, F(cost=14, remaining=8, white=((2, 0),), boxes=((2, 0),))),
+        (30, F(cost=30, remaining=8, white=((2, 0),), boxes=((2, 0),))),
+        (16, side(30, "Mon3tr", remaining=8)),
+        (6, side(30, "Mon3tr", icon=False, remaining=8)),
+        (60, F(cost=12, remaining=7, white=((2, 0), (2, 1)), boxes=((2, 0), (2, 1)))),
+    )
+    events = run(res, frames, tmp_path, roster=roster)
+    assert names(events) == ["凯尔希", "Mon3tr"]
+    assert [c.value for c in events[1].kind] == [UnitKind.OPERATOR]
+
+
+def test_screen_readings_that_contradict_each_other_leave_the_category_to_the_user(res):
+    # 面板图标说召唤物，费用降幅（18，干员 Mon3tr 的费用）和剩余可放置角色减 1 说干员：类别列为待确认项
+    signals = DeploySignals(summon_panel=True, cost_drop=18, remaining_change=-1)
+    panel = PanelText(Text("Mon3tr", 0.99), None, 60, ())
+    identity = Identifier(res).identify([panel], False, summons_of(res)("凯尔希"), signals)
+    assert {c.value for c in identity.kind} == {UnitKind.OPERATOR, UnitKind.SUMMON}
+
+
+@pytest.mark.parametrize(
+    ("kinds", "extra"),
+    [
+        ((UnitKind.OPERATOR, UnitKind.SUMMON), ()),
+        ((UnitKind.SUMMON, UnitKind.DEVICE), (Unit("Mon3tr", UnitKind.DEVICE, (10,)),)),  # 同名、没有朝向的装置
+    ],
+)
+def test_unsure_category_with_a_directional_summon_needs_a_real_direction(res, kinds, extra):
+    mon3tr = replace(
+        deploy_event("Mon3tr", (1, 1), direction=None, t=30.0, role=(Candidate("medic", 1.0),)),
+        kind=tuple(Candidate(k, 0.5) for k in kinds),
+    )
+    events = [deploy_event("凯尔希", (2, 0)), mon3tr, deploy_event("障碍物", (1, 0), UnitKind.DEVICE, None, t=40.0)]
+    units = (*summons_of(res)("凯尔希"), *stage_devices(res, res.find_stages("act56side_ex04#f#")[0]), *extra)
+    draft = draft_of(res, events, units=units)
+    (item,) = [p for p in draft["pending"] if p["pointer"] == "/actions/1/direction"]
+    values = [c["value"] for c in item["candidates"]]
+    assert values[:4] == ["Up", "Right", "Down", "Left"] and ("None" in values) == bool(extra)
+    assert draft["copilot"]["actions"][2]["direction"] == "None"
+    chosen = choose(draft, "summon")
+    direction = next(p for p in chosen["pending"] if p["pointer"] == "/actions/1/direction")
+    direction["chosen"] = "None"
+    assert any("朝向不能写 None" in issue for issue in rejected(chosen))
+    direction["chosen"] = "Left"
+    assert finalize(chosen)["actions"][1]["direction"] == "Left"
+
+
+def test_deleted_unconfirmed_deploy_does_not_decide_the_skill(res):
+    first = replace(
+        deploy_event("凯尔希", (2, 0), t=20.0), skill=(Candidate(1, 0.99),), flags=frozenset({Flag.UNCONFIRMED})
+    )
+    second = replace(deploy_event("凯尔希", (2, 1), t=40.0), skill=(Candidate(3, 0.99),))
+    chosen = choose(draft_of(res, [first, second]))
+    next(p for p in chosen["pending"] if p["pointer"] == "/actions/0")["chosen"] = "delete"
+    copilot = finalize(chosen)
+    assert copilot["opers"][0]["skill"] == 3 and len(copilot["actions"]) == 2

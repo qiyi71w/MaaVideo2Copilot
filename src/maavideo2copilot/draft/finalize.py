@@ -308,6 +308,7 @@ class _Semantics:
         self._operators: dict[str, list[Operator]] = {}
         self._skill_counts: dict[str, int] = {}
         self._summons: dict[str, set[str]] = {}
+        self.directional: set[str] = set()  # 攻击范围随朝向变化、部署时要选朝向的召唤物的名字
         maps = _stage_maps(res, copilot.get("stage_name"), copilot.get("difficulty"))
         if isinstance(maps, str):
             self.issues.append(f"/stage_name：{maps}")
@@ -333,9 +334,11 @@ class _Semantics:
                 for form in self.forms(entry["name"], None):
                     if form.char_id not in self._summons:
                         try:
-                            self._summons[form.char_id] = {t.name for t in self.res.summons(form.char_id)}
+                            tokens = self.res.summons(form.char_id)
                         except UnknownOperator:  # MAA 有、游戏数据里还没有的干员
-                            self._summons[form.char_id] = set()
+                            tokens = []
+                        self._summons[form.char_id] = {t.name for t in tokens}
+                        self.directional |= {t.name for t in tokens if t.directional}
                     names |= self._summons[form.char_id]
         return names
 
@@ -401,6 +404,11 @@ class _Semantics:
             x, y = action["location"]
             if not operator:
                 self.check_in_map(where, (x, y))
+                if action.get("direction") == "None" and name in self.directional and name not in self.devices:
+                    self.issues.append(
+                        f"{where}：召唤物 {name} 的攻击范围随朝向变化，部署时要选朝向，朝向不能写 None；"
+                        "请按视频填 Up、Right、Down 或 Left"
+                    )
                 continue
             candidates = [
                 (entry, form)
@@ -496,7 +504,11 @@ def finalize_draft(text: str, open_res: Callable[..., Resources] = open_resource
     # 从后往前删除选了删除的动作。
     actions: list[Any] = copilot["actions"]
     action_ids = list(range(len(actions)))
-    doomed = {int(item["pointer"].rsplit("/", 1)[1]) for item in pending if item["kind"] == ACTION and item["chosen"] == DELETE}
+    doomed = {
+        int(item["pointer"].rsplit("/", 1)[1])
+        for item in pending
+        if item["kind"] == ACTION and item["chosen"] == DELETE
+    }
     for index in sorted(doomed, reverse=True):
         del actions[index]
         del action_ids[index]
