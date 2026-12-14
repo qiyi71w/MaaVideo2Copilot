@@ -109,6 +109,7 @@ class Segment:
     drop: tuple[int, int]  # 骤降前、后的费用
     tile: tuple[int, int]
     diamond: bool = True
+    detected: bool = True  # 放下后检测器看得到单位
 
 
 def frame(segments: list[Segment], i: int) -> np.ndarray:
@@ -166,9 +167,10 @@ class Reader:
 
 def find(res, segments, tmp_path, roster=()):
     def detector(img):
-        if img[0, 2, 0] != 1:
+        seg = segments[int(img[0, 3, 0])]
+        if img[0, 2, 0] != 1 or not seg.detected:
             return []
-        x, y = SCREEN[segments[int(img[0, 3, 0])].tile]
+        x, y = SCREEN[seg.tile]
         return [Box(round(x) - 30, round(y) + 20, 60, 60, 0.9)]
 
     tmp_path.mkdir(exist_ok=True)
@@ -471,6 +473,20 @@ def test_without_roster_summons_of_owners_identified_later_still_decide_the_role
     # 没拍到编队：干员 Mon3tr 先部署、凯尔希后部署，召唤物候选取这一局识别出的全部干员的召唤物
     events, finder = find(res, [MON3TR_OPERATOR, KALTSIT, *tail], tmp_path)
     assert "Mon3tr" in {u.name for u in finder.units}
+    draft = draft_of(res, events, finder.units)
+    assert draft["copilot"]["actions"][0]["role"] == "medic"
+    copilot = finalize(choose(draft))
+    assert [o["name"] for o in copilot["opers"]] == ["Mon3tr", "凯尔希"]
+    moved = choose(draft)
+    moved["copilot"]["actions"][0]["location"] = [1, 1]  # 按干员检查格子类型
+    assert any("[1, 1] 是近战位，Mon3tr 是远程干员" in m for m in rejected(moved))
+
+
+def test_unconfirmed_owner_still_decides_the_role_of_the_same_named_operator(res, tmp_path):
+    # FR-5：没拍到编队，干员 Mon3tr 先部署；后部署的凯尔希没有任何确认信号，用户选择保留
+    kaltsit = Segment("凯尔希", "sk_char_9108_kalts_3", (20, 4), (2, 0), detected=False)
+    events, finder = find(res, [MON3TR_OPERATOR, kaltsit], tmp_path)
+    assert Flag.UNCONFIRMED in events[1].flags
     draft = draft_of(res, events, finder.units)
     assert draft["copilot"]["actions"][0]["role"] == "medic"
     copilot = finalize(choose(draft))

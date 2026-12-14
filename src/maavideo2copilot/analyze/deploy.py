@@ -460,13 +460,15 @@ class DeployFinder:
 
         召唤物的候选取编队名单里各干员的召唤物；没拍到编队界面时，识别每次部署时取这一局在这次部署之前识别出的
         干员的召唤物（召唤物的卡在主人部署以后才出现在待部署区），全部部署识别完以后 units 再补上这一局识别出的
-        全部干员的召唤物，草稿按这个完整的集合判断同名冲突。
+        全部干员的召唤物，草稿按这个完整的集合判断同名冲突。识别出的干员含没有确认信号的部署：用户可能保留它，
+        这时它的召唤物仍然要参与同名判断。
         预填的干员名和这一局里更早部署的干员相同时，干员离场后又部署了一次：这次部署加上“再部署”标记。
         召唤物和关卡装置可以反复部署，不加这个标记；类别还没定下来的部署、没有确认信号的部署也不算已部署的干员。
         """
         by_index = {s.index: s for s in samples}
         deployed: list[Tile] = []
         names: dict[str, None] = {}  # 这一局已部署、确定是干员的名字，按部署顺序
+        owners: dict[str, None] = {}  # 这一局识别出的干员（含没有确认信号的部署），取召唤物用
         events = []
         self._starts = {}
         drops = find_cost_drops([s for s in samples if s.screen in (Screen.BATTLE, Screen.BATTLE_SIDE)])
@@ -476,7 +478,7 @@ class DeployFinder:
         for n, drop in enumerate(drops, 1):
             what = "没有费用骤降的拖卡" if drop.no_drop else "费用骤降"
             print(f"分析{what} {n}/{len(drops)}（{drop.after.time:.1f} 秒）", file=sys.stderr, flush=True)
-            units = self._units(self.roster or list(names))
+            units = self._units(self.roster or list(owners))
             # 放下以后的读数用到下一次骤降为止：一次卡片变化、剩余可放置角色的变化只确认一次部署。放下后马上点开别的
             # 卡或场上单位（又切到侧视机位）不改变待部署区，不截断。
             cut = drops[n].after.index if n < len(drops) else None
@@ -490,10 +492,11 @@ class DeployFinder:
                     event = replace(event, flags=event.flags | {Flag.REDEPLOY})
                 if Flag.UNCONFIRMED not in event.flags:
                     names[name] = None
+                owners[name] = None
             events.append(event)
             if result.tile is not None:
                 deployed.append(result.tile)
-        self._units(self.roster or list(names))
+        self._units(self.roster or list(owners))
         return events
 
     def _drop_claims(self, drops: Sequence[CostDrop], samples: Sequence[Sample]) -> set[tuple[int, Card]]:
