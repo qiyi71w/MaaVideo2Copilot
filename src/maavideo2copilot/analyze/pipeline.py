@@ -397,6 +397,9 @@ def analyze(
 
 
 _HIDDEN_BACK = 0.8  # 就绪标记消失前、最后一次就绪读数以前这么多秒起补找没扫描到的点选（释放以后标记还会留一会儿）
+# 补找到标记消失以后第一次读到别的读数再往后这么多秒：标记可能在点开之前就读不到了（扫描帧之间只隔 0.2 秒，
+# 点开的面板可能只出现一两帧）
+_HIDDEN_AFTER = 0.4
 
 
 def follow_up(
@@ -428,7 +431,7 @@ def follow_up(
                 for r in reads
             ):
                 continue
-            a, b = round((span.last - _HIDDEN_BACK) * fps), round(span.end * fps)
+            a, b = round((span.last - _HIDDEN_BACK) * fps), round((span.end + _HIDDEN_AFTER) * fps)
             read = finder.hidden_select(a, b, events, len(reads) + 1, d)
             if read is not None:
                 reads.append(read)
