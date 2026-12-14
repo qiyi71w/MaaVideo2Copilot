@@ -22,6 +22,8 @@
 候选只取当时没有被占用的格子；干员认得准时还要求格子类型和干员能放置的位置对得上（见
 Operator.tile_positions），召唤物和关卡装置只要求在地图内（望的三技能能把棋子放到不可部署的地面上）。
 朝向看朝向选择 UI 最后一段出现的各帧（见 direction.py）。
+格子按部署时的视角换算（见 StageGeometry.at）：移镜以后用移动后的视角；移动后的视角估不出来时，按这段里各次部署的
+朝向选择 UI 推测几种可能的视角（见 camera.shift_hypotheses），各视角下的候选按可能性合并，格子一律列为待确认项。
 """
 
 import itertools
@@ -37,11 +39,13 @@ import cv2
 import numpy as np
 
 from maavideo2copilot.analyze import evidence
+from maavideo2copilot.analyze.camera import Placement, Shift, shift_hypotheses
 from maavideo2copilot.analyze.detector import Box, OperatorDetector, occupied_tiles
 from maavideo2copilot.analyze.direction import DEFAULT_DIRECTION_THRESHOLDS, DirectionJudgement, judge_direction
 from maavideo2copilot.analyze.direction_ui import DirectionUi, find_direction_ui
 from maavideo2copilot.analyze.identity import COST_ABOVE, COST_BELOW, Identifier, Identity
 from maavideo2copilot.analyze.ocr import Text
+from maavideo2copilot.analyze.projection import tile_centers
 from maavideo2copilot.analyze.screen import (
     COST_REGION,
     DRONE,
@@ -52,7 +56,7 @@ from maavideo2copilot.analyze.screen import (
     Screen,
     ScreenReader,
 )
-from maavideo2copilot.analyze.video import Video
+from maavideo2copilot.analyze.video import FRAME_HEIGHT, FRAME_WIDTH, UnsupportedVideo, Video
 from maavideo2copilot.draft import DEFAULT_THRESHOLDS
 from maavideo2copilot.draft.compiler import uncertainty
 from maavideo2copilot.observation import (
@@ -115,10 +119,56 @@ class Sample:
 
 
 @dataclass(frozen=True)
+class CameraSegment:
+    """移镜以后的一段视角：从帧 start 起，相机在地图平面上平移了 shift（见 camera.Shift）。移动后的视角估不出来时
+    shift 为 None，hypotheses 是推测的几种平移，由 DeployFinder 在识别这一段的部署之前补上（见 camera.shift_hypotheses）。"""
+
+    start: int
+    time: float  # 移镜前最后一张常规机位画面的视频时间
+    shift: Shift | None
+    hypotheses: tuple[Shift, ...] = ()
+
+
+@dataclass(frozen=True)
 class StageGeometry:
+    """屏幕坐标和格子之间的换算。normal、side 是开局视角下的投影格心；移镜以后的视角由 segments 描述，
+    按时间取当时的换算用 at。"""
+
     tiles: list[list[dict]]
     normal: dict[Tile, tuple[float, float]]  # 常规机位的投影格心
     side: dict[Tile, tuple[float, float]]  # 侧视机位的投影格心
+    view: Sequence[Sequence[float]] = ()  # 关卡地图的相机位置（StageMap.view），移镜以后重新投影时用
+    segments: tuple[CameraSegment, ...] = ()  # 移镜以后的各段视角，按 start 排列
+    weight: float = 1.0  # at 给出几种可能的视角时，这一种的可能性
+    known: bool = True  # False：移动后的视角估不出来，这是推测的视角之一，格子要列为待确认项
+    _cache: dict[Shift, tuple[dict, dict]] = field(default_factory=dict, init=False, repr=False, compare=False)
+
+    def segment(self, index: int) -> CameraSegment | None:
+        """帧 index 所在的那段移镜以后的视角；还没有移镜时为 None。"""
+        return next((s for s in reversed(self.segments) if s.start <= index), None)
+
+    def at(self, index: int) -> tuple["StageGeometry", ...]:
+        """帧 index 时的换算。还没有移镜、或者移动后的视角估出来了时只有一个；移动后的视角估不出来时是推测的几种
+        视角（known 为 False，weight 是各自的可能性），调用方按 weight 合并各视角下的结论；还没有推测时为空。"""
+        seg = self.segment(index)
+        if seg is None:
+            return (self,)
+        if seg.shift is not None:
+            return (self._shifted(seg.shift, 1.0, True),)
+        return tuple(self._shifted(s, 1 / len(seg.hypotheses), False) for s in seg.hypotheses)
+
+    def with_hypotheses(self, segment: CameraSegment, hypotheses: Sequence[Shift]) -> "StageGeometry":
+        """给估不出视角的那一段补上推测的平移。"""
+        changed = replace(segment, hypotheses=tuple(hypotheses))
+        return replace(self, segments=tuple(changed if s == segment else s for s in self.segments))
+
+    def _shifted(self, shift: Shift, weight: float, known: bool) -> "StageGeometry":
+        if shift not in self._cache:
+            self._cache[shift] = tuple(
+                tile_centers(self.tiles, self.view, side, FRAME_WIDTH, FRAME_HEIGHT, shift) for side in (False, True)
+            )
+        normal, side = self._cache[shift]
+        return StageGeometry(self.tiles, normal, side, self.view, (), weight, known)
 
     def deployable(self, positions: frozenset[str] = frozenset()) -> set[Tile]:
         """可部署的格子；给了 position 时，只取格子类型和其中某个 position 对得上的格子。"""
@@ -321,6 +371,16 @@ def _blurred(frame: np.ndarray) -> np.ndarray:
     return cv2.GaussianBlur(cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY), (5, 5), 0).astype(np.float32)
 
 
+def _patch(normal: Mapping[Tile, tuple[float, float]]) -> int:
+    """比较格子变化的半宽（像素）：相邻格心（常规机位的投影格心 normal）间距的 _PATCH 倍。"""
+    centers = np.array(list(normal.values()))
+    if len(centers) < 2:
+        return 10
+    gaps = np.sqrt(((centers[:, None] - centers[None]) ** 2).sum(-1))
+    np.fill_diagonal(gaps, np.inf)
+    return max(6, round(float(np.median(gaps.min(axis=1))) * _PATCH))
+
+
 def _card_name(card: Card) -> str:
     return f"{card.cost} 费" + (f"，×{card.count}" if card.count is not None else "")
 
@@ -404,12 +464,33 @@ class _Window:
     drop_index: int | None = None
     ui: list[tuple[int, DirectionUi]] = field(default_factory=list)
     ui_frames: dict[int, np.ndarray] = field(default_factory=dict)  # 找到朝向选择 UI 的各帧
-    before: list[set[Tile]] = field(default_factory=list)
-    after: list[tuple[int, set[Tile], list[Box], np.ndarray]] = field(default_factory=list)
+    # 检测框按画面记下，换算成格子要看部署时的视角（见 StageGeometry.at）
+    before: list[list[Box]] = field(default_factory=list)  # 拖卡前的常规机位画面上的检测框
+    after: list[tuple[int, list[Box], np.ndarray]] = field(default_factory=list)  # 骤降后：(帧号, 检测框, 画面)
     panels: list[tuple[int, PanelText]] = field(default_factory=list)  # (帧号, 信息面板读数)
     side_frame: tuple[int, np.ndarray] | None = None  # 骤降前最后一张侧视机位画面
     icons: list[tuple[int, bool | None]] = field(default_factory=list)  # (帧号, 信息面板上是不是召唤物图标)
     base: tuple[int, np.ndarray] | None = None  # 拖卡前的常规机位画面，和放下后的画面比较格子上的变化
+
+
+@dataclass(frozen=True)
+class _Seen:
+    """DeployFinder._observe 认定的一次部署：画面读数和身份，格子还没有换算。"""
+
+    drop_index: int  # 部署时刻的帧号
+    when: float  # 部署时刻的视频时间
+    w: _Window
+    run: list[tuple[int, DirectionUi]]  # 朝向选择 UI 最后一段出现的各帧
+    panels: list[tuple[int, PanelText]]  # 真正拖下去的那张卡的信息面板读数
+    readings: _Around
+    signals: DeploySignals
+    identity: Identity
+    change: CardChange | None
+    ui_center: tuple[float, float] | None  # 朝向选择 UI 的中心（侧视机位画面上的像素）
+    verdict: str | None  # _preplaced_verdict 的结果
+    early: list[tuple[int, list[Box], np.ndarray]]  # 刚放下、还不到 _SETTLE 秒的常规机位画面
+    landed: list[tuple[int, list[Box], np.ndarray]]  # 放下 _SETTLE 秒以后的几张常规机位画面
+    hud: list[tuple[int, int, int, int]]  # 比较格子变化时要避开的 HUD 区域
 
 
 @dataclass(frozen=True)
@@ -464,6 +545,7 @@ class DeployFinder:
         这时它的召唤物仍然要参与同名判断。
         预填的干员名和这一局里更早部署的干员相同时，干员离场后又部署了一次：这次部署加上“再部署”标记。
         召唤物和关卡装置可以反复部署，不加这个标记；类别还没定下来的部署、没有确认信号的部署也不算已部署的干员。
+        移镜后视角估不出来的一段，在识别它的第一次部署之前先推测视角（见 _guess_views）。
         """
         by_index = {s.index: s for s in samples}
         deployed: list[Tile] = []
@@ -482,6 +564,7 @@ class DeployFinder:
             # 放下以后的读数用到下一次骤降为止：一次卡片变化、剩余可放置角色的变化只确认一次部署。放下后马上点开别的
             # 卡或场上单位（又切到侧视机位）不改变待部署区，不截断。
             cut = drops[n].after.index if n < len(drops) else None
+            self._guess_views(drops, n - 1, samples, by_index, units)
             result = self._examine(drop, samples, by_index, deployed, len(events) + 1, units, cut)
             if result is None:
                 continue
@@ -498,6 +581,48 @@ class DeployFinder:
                 deployed.append(result.tile)
         self._units(self.roster or list(owners))
         return events
+
+    def _guess_views(
+        self,
+        drops: Sequence[CostDrop],
+        k: int,
+        samples: Sequence[Sample],
+        by_index: dict[int, Sample],
+        units: Sequence[Unit],
+    ) -> None:
+        """第 k 次骤降落在移动后视角估不出来、还没推测过视角的一段里时，先读一遍这段里的各次部署，按朝向选择 UI 的
+        位置推测几种可能的视角（camera.shift_hypotheses），补进 self.geo。这段里有部署、却推不出任何视角时（例如部署
+        都没有朝向选择界面），格子无从换算，这一局不受支持。"""
+        segment = self.geo.segment(drops[k].after.index)
+        if segment is None or segment.shift is not None or segment.hypotheses:
+            return
+        print(f"{segment.time:.1f} 秒移镜后的视角估不出来：先按这以后各次部署的朝向选择界面推测视角", file=sys.stderr)
+        claimed = set(self._claimed)
+        placements, deploys = [], 0
+        for j in range(k, len(drops)):
+            if self.geo.segment(drops[j].after.index) != segment:
+                break
+            cut = drops[j + 1].after.index if j + 1 < len(drops) else None
+            seen = self._observe(drops[j], samples, by_index, units, cut)
+            if seen is None:
+                continue
+            deploys += 1
+            if seen.ui_center is not None:
+                placements.append(Placement(seen.ui_center, frozenset(self._allowed(seen.identity, set()))))
+        self._claimed = claimed  # 正式识别时还要用这些卡片变化
+        hypotheses = shift_hypotheses(self.geo.tiles, self.geo.view, placements)
+        if deploys and not hypotheses:
+            raise UnsupportedVideo(
+                f"{segment.time:.1f} 秒前后镜头移动了，移动后的视角从画面上估不出来，移动后的部署又推不出视角"
+                "（没有朝向选择界面，或者几次部署对不上同一个视角），格子无从换算"
+            )
+        self.geo = self.geo.with_hypotheses(segment, hypotheses)
+
+    def _allowed(self, identity: Identity, occupied: set[Tile]) -> set[Tile]:
+        """这次部署能放的格子：干员要求格子类型对得上，召唤物和关卡装置只要求在地图内；去掉 occupied。"""
+        if all(c.value == UnitKind.OPERATOR for c in identity.kind):
+            return self.geo.deployable(identity.tile_positions(self.roster)) - occupied
+        return self.geo.in_map() - occupied
 
     def _drop_claims(self, drops: Sequence[CostDrop], samples: Sequence[Sample]) -> set[tuple[int, Card]]:
         """各次费用骤降各自的卡片变化（费用和降幅对得上的那张卡）。一次拖卡中间夹着读不出的画面时，前半段侧视机位
@@ -589,12 +714,11 @@ class DeployFinder:
             if sample is None or sample.screen != Screen.BATTLE:
                 continue
             if i < first:
-                w.before.append(occupied_tiles(self.detector(frame), self.geo.normal))
+                w.before.append(self.detector(frame))
                 if self.video.time(first) - self.video.time(i) >= _BASE_LEAD:
                     w.base = (i, frame)
             elif w.drop_index is not None and i > w.drop_index:
-                boxes = self.detector(frame)
-                w.after.append((i, occupied_tiles(boxes, self.geo.normal), boxes, frame))
+                w.after.append((i, self.detector(frame), frame))
         return w
 
     def _panel_evidence(self, panels: list[tuple[int, PanelText]], identity: Identity, number: int) -> Evidence | None:
@@ -625,6 +749,18 @@ class DeployFinder:
         cut: int | None,
     ) -> Deployment | None:
         """cut 是下一次骤降的帧号：放下以后的读数用到它之前。没有骤降的部署和发现它时一样截到下一段侧视机位。"""
+        seen = self._observe(drop, samples, by_index, units, cut)
+        return None if seen is None else self._place(seen, deployed, number, units)
+
+    def _observe(
+        self,
+        drop: CostDrop,
+        samples: Sequence[Sample],
+        by_index: dict[int, Sample],
+        units: Sequence[Unit],
+        cut: int | None,
+    ) -> "_Seen | None":
+        """读一次骤降前后的画面，判断是不是部署、部署的是什么；不是部署时返回 None。格子在 _place 里换算。"""
         if drop.no_drop:
             cut = next_drag(samples, drop.before.index)
         drag_start = self._drag_start(drop, samples)
@@ -641,17 +777,16 @@ class DeployFinder:
         # 没有骤降的部署从拖卡界面最后一帧算起，和发现它时（_no_drop_deploys）用同一份读数
         end = (drop.before.index, drop.before.time) if drop.no_drop else (drop_index, when)
         readings = around(samples, drag_start or drop.before, end, cut)
-        before, settled = readings.before, readings.settled
-        cards_before, cards_after = readings.cards_before, readings.cards_after
         icons = [v for i, v in w.icons if start is None or i >= start]
         signals = DeploySignals(
             summon_panel=_majority(icons) if run else _last_card_icon(icons),
             cost_drop=drop.amount,
-            remaining_change=remaining_change(before, settled),
+            remaining_change=remaining_change(readings.before, readings.settled),
         )
         preplaced = [u for u in dict.fromkeys(self.preplaced.values()) if u not in units]
         texts = [text for _, text in panels]
         identity = self.identifier.identify(texts, bool(run), [*units, *preplaced], signals, self.roster)
+        cards_before = readings.cards_before
         signals = replace(
             signals,
             operator_card_waiting=self._operator_card_waiting(identity, cards_before.cards if cards_before else None),
@@ -678,38 +813,61 @@ class DeployFinder:
         if run:
             xs, ys = zip(*(ui.center for _, ui in run), strict=True)
             ui_center = (float(np.median(xs)), float(np.median(ys)))
-        verdict = self._preplaced_verdict(identity, units, ui_center, signals, change)
+        views = self.geo.at(drop_index)
+        verdict = self._preplaced_verdict(identity, units, ui_center, views[0].side if views else {}, signals, change)
         if verdict == _NOT_DEPLOY:
             return None
         if drop.no_drop:
             self._claimed.add(claim)  # 算作部署以后才占用这次卡片变化：被否决的预置装置不占用
+        early = [a for a in w.after if self.video.time(a[0]) - when < _SETTLE]
+        landed = [a for a in w.after if self.video.time(a[0]) - when >= _SETTLE][:_LANDED_FRAMES]
+        cards_after = readings.cards_after
+        hud = [COST_REGION, REMAINING_REGION, *(c.box for s in (cards_before, cards_after) if s for c in s.cards)]
+        return _Seen(
+            drop_index,
+            when,
+            w,
+            run,
+            panels,
+            readings,
+            signals,
+            identity,
+            change,
+            ui_center,
+            verdict,
+            early,
+            landed,
+            hud,
+        )
 
+    def _locate(
+        self, geo: "StageGeometry", seen: "_Seen", deployed: list[Tile]
+    ) -> tuple[dict[Tile, float], dict[Tile, float], bool]:
+        """一种视角下的格子：（各格的把握，放下那一刻变了的格子 -> 把握，检测器是否确认了候选格）。"""
+        w, identity = seen.w, seen.identity
+        before = [occupied_tiles(boxes, geo.normal) for boxes in w.before]
         # 当时被占用的格子：之前部署过、拖卡前仍检测得到的格子（没有可用画面时按仍被占用处理）。干员按拖卡前
         # _BEFORE 秒内的检测框，不放在任何占着的格子上；召唤物和关卡装置（例如落地即爆、常在同一格连续部署的棋子）
-        # 只看拖卡前最后一张常规机位画面：那时格子上还有单位才算占着。
+        # 只看拖卡前最后一张常规机位画面：那时格子上还有单位才算占着。移动后的视角估不出来时，之前部署的格子也定不下来，
+        # 不按占用排除。
         operator = all(c.value == UnitKind.OPERATOR for c in identity.kind)
-        seen_before = set().union(*w.before) if w.before else None
-        still = (w.before[-1] if w.before else None) if not operator else seen_before
-        occupied = {t for t in deployed if still is None or t in still}
-        if operator:
-            allowed = self.geo.deployable(identity.tile_positions(self.roster)) - occupied
-        else:
-            allowed = self.geo.in_map() - occupied
+        seen_before = set().union(*before) if before else None
+        still = (before[-1] if before else None) if not operator else seen_before
+        occupied = {t for t in deployed if still is None or t in still} if geo.known else set()
+        allowed = self._allowed(identity, occupied)
 
-        primary = tile_candidates(ui_center, self.geo.side, allowed) if ui_center else []
+        primary = tile_candidates(seen.ui_center, geo.side, allowed) if seen.ui_center else []
 
-        after_sets = [occ for _, occ, _, _ in w.after]
+        after_sets = [occupied_tiles(boxes, geo.normal) for _, boxes, _ in w.after]
         need = 1 if len(after_sets) <= 2 else 2
         confirmed = {t for t in allowed if sum(t in occ for occ in after_sets) >= need}
         new_tiles = confirmed - (seen_before or set())
 
-        early = [a for a in w.after if self.video.time(a[0]) - when < _SETTLE]
-        landed = [a for a in w.after if self.video.time(a[0]) - when >= _SETTLE][:_LANDED_FRAMES]
-        hud = [COST_REGION, REMAINING_REGION, *(c.box for s in (cards_before, cards_after) if s for c in s.cards)]
+        early, landed = seen.early, seen.landed
         changes, dropped = (
             ({}, {})
             if primary
-            else self._drop_tiles(w.base, [a[3] for a in early], [a[3] for a in landed], allowed, hud)
+            else self._drop_tiles(geo, w.base, [a[2] for a in early], [a[2] for a in landed], allowed, seen.hud)
         )
         if (
             dropped
@@ -733,20 +891,40 @@ class DeployFinder:
                 if t not in confirmed:
                     scores[t] *= _UNCONFIRMED
         total = max(1.0, sum(scores.values()))
+        return {t: s / total for t, s in scores.items()}, dropped, detected
+
+    def _place(self, seen: "_Seen", deployed: list[Tile], number: int, units: Sequence[Unit]) -> Deployment:
+        """换算一次部署的格子（见 _locate；有几种可能的视角时按可能性合并），判断朝向，写出证据和部署事件。"""
+        w, identity, signals, change, run = seen.w, seen.identity, seen.signals, seen.change, seen.run
+        views = self.geo.at(seen.drop_index)
+        located = [(geo, *self._locate(geo, seen, deployed)) for geo in views]
+        merged: dict[Tile, float] = {}
+        for geo, scores, *_ in located:
+            for t, s in scores.items():
+                if s >= _MIN_CONFIDENCE:
+                    merged[t] = merged.get(t, 0.0) + geo.weight * s
         location = tuple(
             sorted(
-                (Candidate(t, round(s / total, 3)) for t, s in scores.items() if s / total >= _MIN_CONFIDENCE),
+                (Candidate(t, round(s, 3)) for t, s in merged.items() if round(s, 3) > 0),
                 key=lambda c: -c.confidence,
             )
         )
         top = location[0].value if location else None
         others = [c.value for c in location[1:]]
+        # 证据图按最看好所选格子的那种视角画
+        geo, _, dropped, _ = max(located, key=lambda item: item[1].get(top, 0.0) * item[0].weight)
+        detected = any(item[3] for item in located)
+        known = all(item[0].known for item in located)
+        grid_note = "" if known else "；移动镜头以后的视角估不出来，网格是推测的视角之一"
+
         kinds = {c.value for c in identity.kind}
         directional = bool(identity.name) and any(
             u.directional and u.name == identity.name[0].value and u.kind in kinds for u in units
         )
         free = self.identifier.direction_free(identity, self.roster)
-        direction, direction_evidence = self._direction(w, run, ui_center, top, identity, directional, free, number)
+        direction, direction_evidence = self._direction(
+            w, run, seen.ui_center, top, geo.side, identity, directional, free, number
+        )
 
         # 剩余可放置角色 +1 是否定信号：检测器看到的单位（例如启动后出现血条的预置装置）不再算确认
         confirmations = [
@@ -754,35 +932,41 @@ class DeployFinder:
             *([f"待部署区那张卡{change.note}"] if change else []),
             *(["剩余可放置角色减 1"] if signals.remaining_change == -1 else []),
         ]
-        unsure = verdict == _UNSURE or not confirmations
-        flags = identity.flags(self.roster) | ({Flag.UNCONFIRMED} if unsure else set())
+        unsure = seen.verdict == _UNSURE or not confirmations
+        flags = (
+            identity.flags(self.roster)
+            | ({Flag.UNCONFIRMED} if unsure else set())
+            | (set() if known else {Flag.VIEW_UNKNOWN})
+        )
 
-        panel = self._panel_evidence(panels, identity, number)
+        panel = self._panel_evidence(seen.panels, identity, number)
         items = [panel] if panel else []
         if w.ui:
             last = w.ui[-1]
-            img = evidence.draw_grid(w.ui_frames[last[0]], self.geo.side, self.geo.tiles, top, others, ui=last[1])
+            img = evidence.draw_grid(w.ui_frames[last[0]], geo.side, geo.tiles, top, others, ui=last[1])
             path = evidence.save(self.out_dir, f"deploy-{number:02d}-side.jpg", img)
-            items.append(
-                Evidence(path, "部署前：朝向选择 UI 与侧视机位的格子网格，突出所选格子", self.video.time(last[0]))
-            )
+            note = f"部署前：朝向选择 UI 与侧视机位的格子网格，突出所选格子{grid_note}"
+            items.append(Evidence(path, note, self.video.time(last[0])))
         if direction_evidence is not None:
             items.append(direction_evidence)
+        cards_before, cards_after = seen.readings.cards_before, seen.readings.cards_after
         if cards_before is not None and cards_after is not None:
             items.append(self._card_evidence(cards_before, cards_after, change, number))
         if dropped:
-            items.append(self._drop_evidence(w.base, (landed or early)[0], dropped, top, number))
+            landed = (seen.landed or seen.early)[0]
+            items.append(self._drop_evidence(geo, w.base, landed, dropped, top, number, grid_note))
         if w.after:
-            index, _, boxes, frame = next((a for a in w.after if top in a[1]), w.after[0])
-            img = evidence.draw_grid(frame, self.geo.normal, self.geo.tiles, top, others, boxes=boxes)
+            index, boxes, frame = next((a for a in w.after if top in occupied_tiles(a[1], geo.normal)), w.after[0])
+            img = evidence.draw_grid(frame, geo.normal, geo.tiles, top, others, boxes=boxes)
             path = evidence.save(self.out_dir, f"deploy-{number:02d}-grid.jpg", img)
-            items.append(Evidence(path, "部署后：常规机位的格子网格与检测框，突出所选格子", self.video.time(index)))
+            note = f"部署后：常规机位的格子网格与检测框，突出所选格子{grid_note}"
+            items.append(Evidence(path, note, self.video.time(index)))
         if not items:  # 没有信息面板、侧视机位和部署后的常规机位画面：至少留下部署那一帧
-            path = evidence.save(self.out_dir, f"deploy-{number:02d}-grid.jpg", self.video.frame(drop_index))
-            items.append(Evidence(path, "部署时刻的画面", when))
+            path = evidence.save(self.out_dir, f"deploy-{number:02d}-grid.jpg", self.video.frame(seen.drop_index))
+            items.append(Evidence(path, "部署时刻的画面", seen.when))
 
         event = DeployEvent(
-            video_time=round(when, 3),
+            video_time=round(seen.when, 3),
             name=identity.name,
             skill=identity.skill,
             elite=identity.elite,
@@ -801,7 +985,8 @@ class DeployFinder:
         facing = direction[0].value if direction else "未定"
         confirmed_by = "、".join(confirmations) or "没有确认信号，列为待确认"
         print(
-            f"  {when:.2f} 秒：部署，{what} {name}，格子 {list(top) if top else '未定'}，朝向 {facing}（{confirmed_by}）",
+            f"  {seen.when:.2f} 秒：部署，{what} {name}，格子 {list(top) if top else '未定'}，朝向 {facing}"
+            f"（{confirmed_by}）",
             file=sys.stderr,
         )
         return Deployment(event, top)
@@ -823,13 +1008,14 @@ class DeployFinder:
             and any(card.role == role and c - COST_BELOW <= card.cost <= c + COST_ABOVE for role, c in options)
         )
 
-    def _preplaced_at(self, center: tuple[float, float] | None) -> Unit | None:
-        """朝向选择 UI 的中心落在哪个预置装置的格子上：侧视机位下离中心最近、距离在 _FREE_DISTANCE 以内的格子。"""
+    def _preplaced_at(
+        self, center: tuple[float, float] | None, side: Mapping[Tile, tuple[float, float]]
+    ) -> Unit | None:
+        """朝向选择 UI 的中心落在哪个预置装置的格子上：侧视机位下（side 是投影格心）离中心最近、距离在 _FREE_DISTANCE
+        以内的格子。"""
         if center is None or not self.preplaced:
             return None
-        near = min(
-            ((math.dist(center, self.geo.side[t]), t) for t in self.geo.in_map() if t in self.geo.side), default=None
-        )
+        near = min(((math.dist(center, side[t]), t) for t in self.geo.in_map() if t in side), default=None)
         return self.preplaced.get(near[1]) if near and near[0] <= _FREE_DISTANCE else None
 
     def _preplaced_verdict(
@@ -837,6 +1023,7 @@ class DeployFinder:
         identity: Identity,
         units: Sequence[Unit],
         ui_center: tuple[float, float] | None,
+        side: Mapping[Tile, tuple[float, float]],
         signals: DeploySignals,
         change: CardChange | None,
     ) -> str | None:
@@ -851,7 +1038,7 @@ class DeployFinder:
           判定，两边都有或都没有时分不清；
         - 名字读不出、菱形中心落在预置装置的格子上：有卡片变化或剩余可放置角色减 1 时照常算部署；只有剩余可放置
           角色加 1 时不算部署；都没有时分不清。"""
-        on = self._preplaced_at(ui_center)
+        on = self._preplaced_at(ui_center, side)
         deploying = change is not None or signals.remaining_change == -1
         if not identity.name:
             if on is None or deploying:
@@ -904,6 +1091,7 @@ class DeployFinder:
 
     def _drop_tiles(
         self,
+        geo: StageGeometry,
         base: tuple[int, np.ndarray] | None,
         early: list[np.ndarray],
         landed: list[np.ndarray],
@@ -924,9 +1112,9 @@ class DeployFinder:
             return {}, {}
         reference = _blurred(base[1])
         height, width = reference.shape
-        r = self._patch()
+        r = _patch(geo.normal)
         boxes = {}
-        for t, (cx, cy) in self.geo.normal.items():
+        for t, (cx, cy) in geo.normal.items():
             x, y = round(cx), round(cy)
             x0, y0, x1, y1 = max(0, x - r), max(0, y - 2 * r), min(width, x + r), min(height, y + r // 2)
             if (
@@ -965,15 +1153,6 @@ class DeployFinder:
         total = sum(w for _, w in best)
         return values, {t: w / total * _DROP_ONLY for t, w in best}
 
-    def _patch(self) -> int:
-        """比较格子变化的半宽（像素）：相邻格心间距的 _PATCH 倍。"""
-        centers = np.array(list(self.geo.normal.values()))
-        if len(centers) < 2:
-            return 10
-        gaps = np.sqrt(((centers[:, None] - centers[None]) ** 2).sum(-1))
-        np.fill_diagonal(gaps, np.inf)
-        return max(6, round(float(np.median(gaps.min(axis=1))) * _PATCH))
-
     def _card_evidence(self, before: Sample, after: Sample, change: CardChange | None, number: int) -> Evidence:
         """待部署区卡片的前后对比：上面是拖卡前，下面是放下后，黄框标出那张卡。"""
         boxes = [c.box for c in (*before.cards, *after.cards)]
@@ -1003,17 +1182,24 @@ class DeployFinder:
         return Evidence(path, note, self.video.time(after.index))
 
     def _drop_evidence(
-        self, base: tuple[int, np.ndarray], landed: tuple, dropped: dict[Tile, float], top: Tile | None, number: int
+        self,
+        geo: StageGeometry,
+        base: tuple[int, np.ndarray],
+        landed: tuple,
+        dropped: dict[Tile, float],
+        top: Tile | None,
+        number: int,
+        grid_note: str,
     ) -> Evidence:
-        """放下那一刻的格子证据：放下后的常规机位画面，叠加格子网格，突出变化最大的格子。"""
-        index, _, _, frame = landed
+        """放下那一刻的格子证据：放下后的常规机位画面，叠加格子网格（geo 的视角），突出变化最大的格子。"""
+        index, _, frame = landed
         ranked = sorted(dropped, key=lambda t: -dropped[t])
-        img = evidence.draw_grid(frame, self.geo.normal, self.geo.tiles, top, ranked)
+        img = evidence.draw_grid(frame, geo.normal, geo.tiles, top, ranked)
         path = evidence.save(self.out_dir, f"deploy-{number:02d}-drop.jpg", img)
         tiles = "、".join(f"[{t[0]}, {t[1]}]" for t in ranked)
         note = (
             f"放下那一刻的格子证据：和 {self.video.time(base[0]):.1f} 秒拖卡前的常规机位画面相比，"
-            f"放下后变了的格子依次是 {tiles}；画面变化也可能是特效，格子需要对照视频确认"
+            f"放下后变了的格子依次是 {tiles}；画面变化也可能是特效，格子需要对照视频确认{grid_note}"
         )
         return Evidence(path, note, self.video.time(index))
 
@@ -1023,12 +1209,14 @@ class DeployFinder:
         run: list[tuple[int, DirectionUi]],
         ui_center: tuple[float, float] | None,
         tile: Tile | None,
+        side: Mapping[Tile, tuple[float, float]],
         identity: Identity,
         directional: bool,
         free: bool,
         number: int,
     ) -> tuple[tuple[Candidate[Direction], ...], Evidence | None]:
-        """朝向的候选和证据图。参考帧是朝向选择 UI 最后一段出现的第一帧，之后这一段里的各帧用来找选定的方向。
+        """朝向的候选和证据图。side 是部署时侧视机位的投影格心。参考帧是朝向选择 UI 最后一段出现的第一帧，之后这一段里的
+        各帧用来找选定的方向。
         箭头围绕格心统计；还没有格子时围绕菱形中心。没找到朝向选择 UI 时没有候选，证据图是骤降前最后一张侧视机位画面：
         确定是攻击范围不随朝向变化的召唤物或关卡装置时说明“没有朝向选择界面”，朝向不影响执行的干员（free）说明朝向
         不影响执行，其余（干员、类别未定、directional 即攻击范围随朝向变化的单位）说明“没找到”，朝向要对照视频确认。"""
@@ -1046,11 +1234,9 @@ class DeployFinder:
                 note = NO_DIRECTION_UI_NOTE
             return (), Evidence(path, note, self.video.time(index))
         indices = [i for i, _ in run[1:]]
-        center = self.geo.side.get(tile, ui_center)
+        center = side.get(tile, ui_center)
         ranges = self.identifier.attack_ranges(identity, self.roster) if tile is not None else ()
-        result = judge_direction(
-            w.ui_frames[run[0][0]], [w.ui_frames[i] for i in indices], center, tile, self.geo.side, ranges
-        )
+        result = judge_direction(w.ui_frames[run[0][0]], [w.ui_frames[i] for i in indices], center, tile, side, ranges)
         shown = indices[result.chosen[-1]] if result.chosen else run[-1][0]
         top = result.candidates[0].value if result.candidates else None
         img = evidence.draw_direction(w.ui_frames[shown], center, DEFAULT_DIRECTION_THRESHOLDS.ring, result, top)

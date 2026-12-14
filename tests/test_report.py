@@ -275,3 +275,26 @@ def test_review_item_shows_its_position_frames_and_choices(tmp_path):
     assert pid in page.anchors[cut] and cut in page.anchors[pid]
     assert pid not in page.anchors["a3"]
     assert '"inserted"（已补上）' in page.text["guide"] and "actions" in page.text["guide"]
+
+
+def test_camera_move_hint_shows_its_position_and_frames(tmp_path):
+    from test_draft_compiler import camera_move, compile_, deploy, observe
+
+    draft = compile_(
+        observe([deploy(18.0, "塔露拉"), deploy(30.0, "德克萨斯"), deploy(45.0, "冻河")], moves=(camera_move(25.0),))
+    )
+    write_report(tmp_path, draft)
+    html = (tmp_path / REPORT_FILE).read_text("utf-8")
+    page = Page(html)
+    (hint,) = draft["hints"]
+    hid = hint["id"]
+    # 提示区：写明位置和说明，附移动前后的画面
+    assert "第 1 个动作和第 2 个动作之间：镜头移动" in page.text[hid]
+    assert hint["message"] in page.text[hid]
+    assert [unquote(src) for src in page.images[hid]] == ["camera-025.0-before.jpg", "camera-025.0-after.jpg"]
+    # 时间线：这个位置在第 1、2 个动作之间，和提示互相链接；不算在第 2 个动作的提示里
+    row = f"camera-{hid}"
+    assert html.index('id="a1"') < html.index(f'id="{row}"') < html.index('id="a2"')
+    assert "0:25.0–0:27.0" in page.text[row] and "补移动镜头动作" in page.text[row]
+    assert hid in page.anchors[row] and row in page.anchors[hid]
+    assert hid not in page.anchors["a2"]
