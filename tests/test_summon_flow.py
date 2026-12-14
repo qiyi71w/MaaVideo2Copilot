@@ -632,16 +632,20 @@ class AnalyzedReader:
         return PanelText(Text("障碍物", 0.99), None, None, ())
 
 
-def analyze_device_deploy(res, tmp_path, monkeypatch, placed):
-    # 识别模型和图标模板都由假的读数代替
+def fake_models(res, monkeypatch, reader):
+    """识别模型和图标模板都由假的读数代替。"""
     for name in ("elite_icons", "role_icons", "detector_model"):
         monkeypatch.setattr(res, name, lambda: None)
     monkeypatch.setattr(res, "ocr_models", lambda: SimpleNamespace(rec=None, keys=None))
     monkeypatch.setattr(pipeline, "TextRecognizer", lambda *args: None)
     monkeypatch.setattr(pipeline, "EliteIcons", lambda *args: None)
     monkeypatch.setattr(pipeline, "RoleIcons", lambda *args: None)
-    monkeypatch.setattr(pipeline, "ScreenReader", lambda *args: AnalyzedReader(placed))
+    monkeypatch.setattr(pipeline, "ScreenReader", lambda *args: reader)
     monkeypatch.setattr(pipeline, "OperatorDetector", lambda *args: lambda img: [])
+
+
+def analyze_device_deploy(res, tmp_path, monkeypatch, placed):
+    fake_models(res, monkeypatch, AnalyzedReader(placed))
     tmp_path.mkdir(exist_ok=True)
     return pipeline.analyze(AnalyzedVideo(), tmp_path, Source("device.mp4"), res)
 
@@ -655,3 +659,59 @@ def test_fast_device_drag_is_not_rejected_by_admission_before_deploys_are_found(
     # 同样的画面，待部署区看不出变化：读数里没有任何部署的迹象，费用变少加画面突变按跳剪拒收
     with pytest.raises(UnsupportedVideo, match="费用从 20 变成 15，读数里却没有拖卡界面"):
         analyze_device_deploy(res, tmp_path / "unconfirmed", monkeypatch, Card("drone", 5, 3, False))
+
+
+# ---- 最终评审修复轮 ----
+
+
+# FR-3：两局按转场切开，10 帧/秒，扫描每 2 帧取一帧。帧 0–19 是第一局的开场转场，20–79 是第一局战斗：60–65 拖障碍物
+# （费用一直是 99，没有骤降），之后待部署区读不出，只有第一局的最后一个战斗帧 78 读到障碍物的卡 ×3 → ×2。
+# 80–119 是转场（100 起是第二局的开场标题），120–179 是第二局战斗，180 起是结算。
+
+
+class TwoBattleVideo(AnalyzedVideo):
+    frame_count = 190
+
+    def scan(self, step):
+        for i in range(0, self.frame_count, step):
+            yield i, self.frame(i), (1.5, 2.5, 2.0)[i // step % 3]
+
+
+class TwoBattleReader(AnalyzedReader):
+    def __init__(self):
+        super().__init__(Card("drone", 5, 2, False))
+
+    def read(self, img, want_title=False):
+        i = self.index(img)
+        if i < 20 or 80 <= i < 120:
+            titled = want_title and (i < 20 or i >= 100)
+            return Reading(Screen.TRANSITION, title="DS-EX-4" if titled else None)
+        if i >= 180:
+            return Reading(Screen.SETTLEMENT)
+        if self.side_panel(img):
+            return Reading(Screen.BATTLE_SIDE, cost=99, kills=0)
+        cards = None if 66 <= i < 78 else (Card("drone", 5, 3 if i < 60 else 2, False),)
+        return Reading(Screen.BATTLE, cost=99, kills=0, level=100.0, cards=cards)
+
+    def cost(self, img):
+        return 99
+
+    def side_panel(self, img):
+        return 60 <= self.index(img) < 66
+
+
+@pytest.mark.parametrize(("battle", "deploys"), [(1, ["障碍物"]), (2, [])])
+def test_last_battle_frame_of_a_battle_reaches_deploy_detection(res, tmp_path, monkeypatch, battle, deploys):
+    seen = []
+    find_deploys = DeployFinder.find
+
+    def recording(self, samples):
+        seen.extend(s.screen for s in samples)
+        return find_deploys(self, samples)
+
+    monkeypatch.setattr(DeployFinder, "find", recording)
+    fake_models(res, monkeypatch, TwoBattleReader())
+    tmp_path.mkdir(exist_ok=True)
+    draft = pipeline.analyze(TwoBattleVideo(), tmp_path, Source("two.mp4"), res, battle)
+    assert [a["name"] for a in draft["copilot"]["actions"] if a["type"] == "Deploy"] == deploys
+    assert Screen.SETTLEMENT not in seen  # 有结算画面的对局，结算画面不传给部署识别

@@ -278,7 +278,9 @@ def analyze(
     detector = OperatorDetector(resources.detector_model())
     chosen = admit(admission_frames(samples), lambda k: len(detector(video.frame(samples[k].index))), battle)
     start, end = samples[chosen.first], samples[chosen.end]
-    battle_samples = [s for s in samples if start.index <= s.index < end.index]
+    # 对局的画面和准入的口径一样：Battle.end 是结算画面时不算进对局，没有结算画面时它是最后一个战斗帧，算进对局
+    stop = chosen.end if end.reading.screen == Screen.SETTLEMENT else chosen.end + 1
+    battle_samples = samples[chosen.first : stop]
 
     guess = guess_stage(samples, start, resources)
     title_image = evidence.mark_region(video.frame(guess.title.index), TITLE_REGION)
