@@ -176,8 +176,9 @@ class Identifier:
             return ()
 
     def _matcher(self, units: Sequence[Unit]) -> Callable[[str], dict[str, float]]:
-        """读到的文字与干员名、以及这次部署可能的召唤物和关卡装置名字的相似度。"""
-        unit_names = {u.name for u in units}
+        """读到的文字与干员名、以及这次部署可能的召唤物和关卡装置名字的相似度。名字按 units 的先后收集（不用集合），
+        相似度打平时候选的先后跟着 units 走，同一个输入每次运行的结果都一样。"""
+        unit_names = list(dict.fromkeys(u.name for u in units))
 
         def match(text: str) -> dict[str, float]:
             result = dict(self.match_name(text))
