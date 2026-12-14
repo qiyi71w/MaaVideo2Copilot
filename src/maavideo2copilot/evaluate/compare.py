@@ -9,7 +9,6 @@
 from collections import Counter, defaultdict
 from collections.abc import Callable, Collection
 from dataclasses import dataclass
-from functools import reduce
 from itertools import islice, product
 from typing import Any
 
@@ -100,6 +99,7 @@ def reference_deploys(
         raise InvalidReference("不是作业：没有动作列表 actions")
     opers = operator_entries(copilot)
     groups = _group_names(copilot)
+    ambiguous = _ambiguous_members(copilot)
     deploys = []
     for i, action in enumerate(copilot["actions"]):
         where = f"/actions/{i}"
@@ -115,6 +115,11 @@ def reference_deploys(
             raise InvalidReference(f"{where} 部署的是干员组 {name}；用标签更正把名字换成组里实际部署的干员后才能比较")
         if not isinstance(name, str) or not name.strip():
             raise InvalidReference(f"{where} 没有写部署的名字 name：{name!r}")
+        if name in ambiguous:
+            raise InvalidReference(
+                f"{where} 部署的 {name} 不在干员表 opers 里，又出现在几个干员组里、几技能或技能用法不同，"
+                "定不下用哪一条；用标签更正把实际上场的那一条写进干员表，或者把干员组里的条目更正一致"
+            )
         oper = opers.get(name)
         is_operator = role_profession(action.get("role")) is not None or (name not in units and oper is not None)
         skill = None
@@ -150,7 +155,16 @@ def reference_deploys(
 
 def operator_entries(copilot: Any) -> dict[str, dict[str, Any]]:
     """人写作业里各干员的条目：先取干员表 opers，干员表里没有的再取干员组 groups 里的。动作里的干员组经标签更正换成组里
-    实际上场的干员以后，这名干员的几技能和技能用法取自组里的条目。"""
+    实际上场的干员以后，这名干员的几技能和技能用法取自组里的条目。干员表里没有、在几个干员组里设置又不同的干员
+    （_ambiguous_members）部署时不能比较，所以这里取哪一组的条目不影响结果。"""
+    entries: dict[str, dict[str, Any]] = {}
+    for oper in _members(copilot):
+        entries.setdefault(oper["name"], oper)
+    return entries
+
+
+def _members(copilot: Any) -> list[dict[str, Any]]:
+    """干员表的条目，加上各干员组里的条目（按作业里的先后）。"""
     members: list[Any] = []
     if isinstance(copilot, dict):
         if isinstance(copilot.get("opers"), list):
@@ -158,11 +172,18 @@ def operator_entries(copilot: Any) -> dict[str, dict[str, Any]]:
         for group in copilot.get("groups") or []:
             if isinstance(group, dict) and isinstance(group.get("opers"), list):
                 members += group["opers"]
-    entries: dict[str, dict[str, Any]] = {}
-    for oper in members:
-        if isinstance(oper, dict) and isinstance(oper.get("name"), str):
-            entries.setdefault(oper["name"], oper)
-    return entries
+    return [oper for oper in members if isinstance(oper, dict) and isinstance(oper.get("name"), str)]
+
+
+def _ambiguous_members(copilot: Any) -> set[str]:
+    """干员表里没有、出现在几个干员组里而几技能、技能用法或使用次数不同的干员：评估不知道实际上场的是哪一条。"""
+    opers = copilot.get("opers") if isinstance(copilot, dict) else None
+    listed = {o.get("name") for o in opers or [] if isinstance(o, dict)}
+    settings: dict[str, set[tuple[Any, ...]]] = defaultdict(set)
+    for oper in _members(copilot):
+        if oper["name"] not in listed:
+            settings[oper["name"]].add(tuple(repr(oper.get(k)) for k in ("skill", "skill_usage", "skill_times")))
+    return {name for name, seen in settings.items() if len(seen) > 1}
 
 
 def _group_names(copilot: dict[str, Any]) -> set[Any]:
@@ -616,11 +637,12 @@ Options = Callable[[str, Any], tuple[list[Any], list[Any] | None]]
 class _Unit:
     """一次部署放上场的单位。"""
 
-    name: Any
+    name: Any  # 这一边写下的名字
     is_operator: bool
-    key: tuple[
-        Any, ...
-    ]  # 两边共用的单位标识：对应上的部署是 ("pair", 人写作业里的部署序号)，否则 ("unit", 名字, 是否干员)
+    # 两边共用的单位标识：对应上的部署是 ("pair", 人写作业里的部署序号)，否则 ("unit", 名字, 是否干员)
+    key: tuple[Any, ...]
+    # 按名字认出这个单位时，名字和类别要与它相同才算同一个单位：对应上的部署取人写作业的名字和类别
+    label: tuple[Any, bool]
 
 
 @dataclass(frozen=True)
@@ -662,22 +684,30 @@ def _phase(options: Options, pointer: str, item: dict[str, Any]) -> _Phase:
 
 
 def _resolve(
-    field: list[list[Any]], units: Collection[str], role: Any, name: Any, location: Any
+    field: list[list[Any]],
+    units: Collection[str],
+    operators: Collection[str],
+    role: Any,
+    name: Any,
+    location: Any,
 ) -> tuple[tuple[Any, ...] | None, _Unit | None]:
     """动作的目标：写了格子时按格子（协议规定同时写了名字时以格子为准），是这一格上最近放上去、还在场上的单位，这一格
     没有部署过单位时是预先摆在地图上的单位；只写名字时，是场上第一个同名、同类别的单位，场上没有就按名字和类别。
-    类别：写了 MAA 认识的职业 role 的是干员，否则名字是召唤物或关卡装置的按召唤物或装置，其余按干员。"""
+    类别与部署相同（见 reference_deploys）：写了 MAA 认识的职业 role 的是干员；否则名字是召唤物或关卡装置的按召唤物
+    或装置，名字有干员条目（operators）的是干员，其余按召唤物或装置。
+    按名字认出的单位，名字和类别还要与它的 label 相同，才算这个单位（MAA 按名字和职业找单位）；不同时按名字和类别。"""
     if is_location(location):
         for unit, tile in reversed(field):
             if tile == location:
                 return unit.key, unit
         return ("tile", *location), None
     if isinstance(name, str) and name.strip():
-        is_operator = role_profession(role) is not None or name not in units
+        is_operator = role_profession(role) is not None or (name not in units and name in operators)
+        written = ("unit", name, is_operator)
         for unit, _ in field:
             if unit.name == name and unit.is_operator == is_operator:
-                return unit.key, unit
-        return ("unit", name, is_operator), None
+                return (unit.key if unit.label == (name, is_operator) else written), unit
+        return written, None
     return None, None
 
 
@@ -685,20 +715,26 @@ def _walk(
     actions: list[Any],
     protocol: CopilotProtocol,
     units: Collection[str],
-    deploys: list[_Unit],
+    operators: Collection[str],
+    deploys: list[_Unit | None],
     options: Options,
     deletable: Collection[str],
 ) -> tuple[dict[str, list[_Act]], Counter[str]]:
     """按先后走一遍动作列表，记下场上有哪些单位、各在哪一格，认出技能、撤退、子弹时间和技能用法动作的目标（见 _resolve）；
-    撤退的单位离开场上，设置单位坐标动作改单位所在的格子。其他类型的动作只计数量。deploys 是各次部署放上场的单位。"""
+    撤退的单位离开场上，设置单位坐标动作改单位所在的格子。其他类型的动作只计数量。deploys 是各次部署放上场的单位，
+    None 表示部署对应选定删除的部署，不上场。"""
     acts: dict[str, list[_Act]] = {kind: [] for kind in TARGETED}
     others: Counter[str] = Counter()
     field: list[list[Any]] = []  # 场上的单位：[单位, 格子]
     placed = 0
+    anchor = None  # 前面最近一次上场的部署的单位标识
     for i, action in enumerate(actions):
         kind = action_type(action, protocol)
         if kind == DEPLOY:
-            field.append([deploys[placed], action.get("location")])
+            unit = deploys[placed]
+            if unit is not None:
+                field.append([unit, action.get("location")])
+                anchor = unit.key
             placed += 1
             continue
         if kind not in TARGETED:
@@ -713,14 +749,18 @@ def _walk(
         role = action.get("role")
         names, name_candidates = options(f"{where}/name", action.get("name"))
         locations, location_candidates = options(f"{where}/location", action.get("location"))
-        top, unit = _resolve(field, units, role, names[0], locations[0])
-        keys = {_resolve(field, units, role, n, loc)[0] for n in names for loc in locations}
+
+        def resolve(name: Any, location: Any) -> tuple[tuple[Any, ...] | None, _Unit | None]:
+            return _resolve(field, units, operators, role, name, location)  # noqa: B023
+
+        top, unit = resolve(names[0], locations[0])
+        keys = {resolve(n, loc)[0] for n in names for loc in locations}
         pending = name_candidates is not None or location_candidates is not None
         hits = set()
         if pending:
             hit_names = names[:1] if name_candidates is None else name_candidates
             hit_locations = locations[:1] if location_candidates is None else location_candidates
-            hits = {_resolve(field, units, role, n, loc)[0] for n in hit_names for loc in hit_locations}
+            hits = {resolve(n, loc)[0] for n in hit_names for loc in hit_locations}
         if unit is not None:
             subject = ("op", unit.name) if unit.is_operator else unit.key
         elif top is not None and top[0] == "unit" and top[2]:
@@ -742,7 +782,7 @@ def _walk(
                 hits=frozenset(hits - {None}),
                 pending=pending,
                 subject=subject,
-                anchor=deploys[placed - 1].key if placed else None,
+                anchor=anchor,
                 attach=attach,
                 deletable=where in deletable,
                 usage=_phase(options, where, action) if kind == SKILL_USAGE else None,
@@ -754,23 +794,29 @@ def _walk(
 
 
 def _match_targets(tool: list[_Act], ref: list[_Act]) -> tuple[list[tuple[int, int]], list[tuple[int, int]]]:
-    """技能或撤退动作的对应：先按先后对应目标相同的动作，对应得一样多时优先前面最近一次部署也相同的；剩下的动作里
-    目标相同的再依次配对，这些动作和其他动作的先后与人写作业不同。返回（按先后对应的，先后不同的）。"""
+    """技能或撤退动作的对应：先按先后对应目标相同的动作；目标列为待确认项、候选里又没有人写作业的目标的草稿动作，在剩下
+    的位置上也可以和人写作业的动作对应（计“待确认但候选中没有正确值”）。对应得一样多时优先前面最近一次部署也相同的，
+    再优先把带删除候选的草稿动作当作多出。剩下的动作里目标相同的再依次配对，这些动作和其他动作的先后与人写作业不同。
+    返回（按先后对应的，先后不同的）。"""
 
     def pair(i: int, j: int) -> tuple[int, ...] | None:
-        return (1, tool[i].anchor == ref[j].anchor) if ref[j].top in tool[i].keys else None
+        t, r = tool[i], ref[j]
+        anchor = int(t.anchor == r.anchor)
+        if r.top in t.keys:
+            return 1, 0, anchor, 0
+        return (0, 1, anchor, 0) if t.pending else None
 
-    ordered = _align(len(tool), len(ref), pair, 2)
+    ordered = _align(len(tool), len(ref), pair, 4, lambda i: (0, 0, 0, int(tool[i].deletable)))
     used_tool, used_ref = {i for i, _ in ordered}, {j for _, j in ordered}
     moved = []
     for j, r in enumerate(ref):
         if j in used_ref:
             continue
-        for i, t in enumerate(tool):
-            if i not in used_tool and r.top in t.keys:
-                used_tool.add(i)
-                moved.append((i, j))
-                break
+        candidates = [i for i, t in enumerate(tool) if i not in used_tool and r.top in t.keys]
+        if candidates:
+            i = min(candidates, key=lambda i: tool[i].deletable)
+            used_tool.add(i)
+            moved.append((i, j))
     return ordered, moved
 
 
@@ -794,19 +840,46 @@ def _plus(a: Any, b: Any) -> Any:
     return a + b
 
 
-def _effect(phases: list[_Phase], explicit: int) -> list[Any]:
-    """释放效果的各种可能：单独写的技能动作的次数，加上各次技能用法设定的释放；列为待确认项的设定按各个候选算，
-    候选为空时没有可能的取值。"""
-    choices = [list(product(p.usages, p.times)) for p in phases]
-    return [reduce(_plus, (_auto(u, t) for u, t in combo), explicit) for combo in islice(product(*choices), 4096)]
+def _segments(settings: list[tuple[int, Any]], explicit: list[int]) -> tuple[Any, ...]:
+    """按先后算的释放效果。settings 是各次技能用法设定（位置，_auto 的值），explicit 是单独写的技能动作的位置；
+    干员条目的位置是 -1。每次设定开始新的一段，段里的技能动作加到这一段上（好了就用、自动判断的段里不再增加）。
+    然后归并：有限次数的段和后面的段相加（次数相加，遇到好了就用即好了就用）；好了就用、自动判断之后的“不自动”留作
+    一段（关掉了自动释放），其他 0 次的段去掉。"""
+    segments: list[Any] = [0]
+    events = sorted([(pos, 0, value) for pos, value in settings] + [(pos, 1, None) for pos in explicit])
+    for _, is_skill, value in events:
+        if is_skill:
+            segments[-1] = _plus(segments[-1], 1)
+        else:
+            segments.append(value)
+    merged: list[Any] = []
+    for value in segments:
+        if value == 0:
+            if merged and merged[-1] in (EVERY, JUDGE):
+                merged.append(0)
+        elif merged and is_int(merged[-1]):
+            merged[-1] = _plus(merged[-1], value)
+        elif not merged or merged[-1] != value:
+            merged.append(value)
+    return tuple(merged)
 
 
-def _same_effect(a: Any, b: Any) -> bool:
-    """释放效果相同：取值相同，或者一边是好了就用、另一边释放至少两次（每次都即时的两次以上释放就写成好了就用）。"""
-    if a == b:
-        return True
-    count = b if a == EVERY else a if b == EVERY else None
-    return is_int(count) and count >= 2
+def _effect(phases: list[tuple[int, _Phase]], explicit: list[int]) -> list[tuple[Any, ...]]:
+    """释放效果的各种可能（_segments）：列为待确认项的设定按各个候选算，候选为空时没有可能的取值。"""
+    choices = [[(pos, _auto(u, t)) for u, t in product(p.usages, p.times)] for pos, p in phases]
+    return [_segments(list(combo), explicit) for combo in islice(product(*choices), 4096)]
+
+
+def _same_effect(a: tuple[Any, ...], b: tuple[Any, ...]) -> bool:
+    """释放效果相同：段数相同，每一段取值相同，或者一边是好了就用、另一边释放至少两次（每次都即时的两次以上释放就写成
+    好了就用）。"""
+    if len(a) != len(b):
+        return False
+    for x, y in zip(a, b, strict=True):
+        count = y if x == EVERY else x if y == EVERY else None
+        if x != y and not (is_int(count) and count >= 2):
+            return False
+    return True
 
 
 def _subject_label(subject: tuple[Any, ...], ref: list[_RefDeploy]) -> Any:
@@ -830,7 +903,7 @@ def _usage(
     """技能用法按对象比较释放效果，返回（逐个对象的结果，归入技能用法的草稿技能动作，归入技能用法的人写作业技能动作）。
 
     比较的对象：两边都按干员部署、草稿干员表里也有条目的干员（没有技能的干员除外），以及两边技能用法动作的其他对象。
-    释放效果是这个对象上没有对应上的技能动作的次数，加上干员条目和技能用法动作设定的释放（_effect）；两边相同时，
+    释放效果按先后算（_segments）：干员条目和技能用法动作的各次设定，加上这个对象上没有对应上的技能动作；两边相同时，
     这些技能动作归入技能用法、不单独计分。不同时技能动作照常按漏掉、多出计分，技能用法只比较设定的释放。"""
     tool_acts, ref_acts = acts
     tool_options, ref_options = options
@@ -839,40 +912,46 @@ def _usage(
         tool_index.setdefault(oper.get("name"), j)
     tool_operators = {t.operator.value for t in tool if t.kind.value == UnitKind.OPERATOR}
     entries = operator_entries(reference)
-    phases: tuple[dict[Any, list[_Phase]], dict[Any, list[_Phase]]] = (defaultdict(list), defaultdict(list))
+    Phases = dict[Any, list[tuple[int, _Phase]]]
+    phases: tuple[Phases, Phases] = (defaultdict(list), defaultdict(list))
     subjects: list[tuple[Any, ...]] = []
     for name in dict.fromkeys(r.operator for r in ref if r.is_operator and r.operator not in skill_less):
         if name in tool_operators and name in tool_index:
             j = tool_index[name]
             subjects.append(("op", name))
-            phases[0][("op", name)].append(_phase(tool_options, f"/opers/{j}", copilot["opers"][j]))
-            phases[1][("op", name)].append(_phase(ref_options, "", entries[name]))
+            phases[0][("op", name)].append((-1, _phase(tool_options, f"/opers/{j}", copilot["opers"][j])))
+            phases[1][("op", name)].append((-1, _phase(ref_options, "", entries[name])))
     compared_operators = set(subjects)
     for side, side_acts in enumerate((tool_acts, ref_acts)):
         for act in side_acts[SKILL_USAGE]:
             if act.subject is None or act.subject[0] == "op" and act.subject not in compared_operators:
                 continue
-            phases[side][act.subject].append(act.usage)
+            phases[side][act.subject].append((act.index, act.usage))
             if act.subject not in subjects:
                 subjects.append(act.subject)
-    unmatched: tuple[dict[Any, list[int]], dict[Any, list[int]]] = (defaultdict(list), defaultdict(list))
+    # 没有对应上的技能动作：(在这一类动作里的序号, 在动作列表里的下标)
+    Unmatched = dict[Any, list[tuple[int, int]]]
+    unmatched: tuple[Unmatched, Unmatched] = (defaultdict(list), defaultdict(list))
     for side, side_acts in enumerate((tool_acts, ref_acts)):
         used = {pair[side] for pair in skill_pairs}
         for k, act in enumerate(side_acts[SKILL]):
             if k not in used:
-                unmatched[side][act.subject].append(k)
+                unmatched[side][act.subject].append((k, act.index))
     results, absorbed_tool, absorbed_ref = [], set(), set()
     for subject in subjects:
         tool_phases, extra, missing = phases[0][subject], unmatched[0][subject], unmatched[1][subject]
-        reference_auto = _effect(phases[1][subject], 0)[0]
-        absorbed = any(_same_effect(v, _plus(len(missing), reference_auto)) for v in _effect(tool_phases, len(extra)))
-        same = absorbed or any(_same_effect(v, reference_auto) for v in _effect(tool_phases, 0))
-        pending = any(p.pending for p in tool_phases)
+        reference_auto = _effect(phases[1][subject], [])[0]
+        reference_all = _effect(phases[1][subject], [index for _, index in missing])[0]
+        absorbed = any(_same_effect(v, reference_all) for v in _effect(tool_phases, [index for _, index in extra]))
+        same = absorbed or any(_same_effect(v, reference_auto) for v in _effect(tool_phases, []))
+        pending = any(p.pending for _, p in tool_phases)
         result = (PENDING_HIT if same else PENDING_MISS) if pending else (CORRECT if same else SILENT_ERROR)
         if absorbed:
-            absorbed_tool.update(extra)
-            absorbed_ref.update(missing)
-        written = None if any(p.value[0] is None for p in tool_phases if p.pending) else _effect_of(tool_phases)
+            absorbed_tool.update(k for k, _ in extra)
+            absorbed_ref.update(k for k, _ in missing)
+        written = None
+        if not any(p.value[0] is None for _, p in tool_phases if p.pending):
+            written = _segments([(pos, _auto(*p.value)) for pos, p in tool_phases], [])
         results.append(
             {
                 "subject": _subject_label(subject, ref),
@@ -883,11 +962,6 @@ def _usage(
             }
         )
     return results, absorbed_tool, absorbed_ref
-
-
-def _effect_of(phases: list[_Phase]) -> Any:
-    """按写下的值（草稿里是最高候选）算的设定释放。"""
-    return reduce(_plus, (_auto(*p.value) for p in phases), 0)
 
 
 def _timed(action: dict[str, Any]) -> bool:
@@ -937,17 +1011,33 @@ def _compare_actions(
     pairs = alignment.pairs or []
     tool_pair = dict(pairs)
     ref_paired = set(tool_pair.values())
-    tool_units = []
+    tool_units: list[_Unit | None] = []
     for i, t in enumerate(tool):
+        if alignment.pairs is not None and i not in tool_pair and t.deletable:
+            tool_units.append(None)  # 部署对应选定删除这次部署（选“删除”），不上场
+            continue
         is_operator = t.kind.value == UnitKind.OPERATOR
-        key = ("pair", tool_pair[i]) if i in tool_pair else ("unit", t.operator.value, is_operator)
-        tool_units.append(_Unit(t.operator.value, is_operator, key))
-    ref_units = [
-        _Unit(r.operator, r.is_operator, ("pair", j) if j in ref_paired else ("unit", r.operator, r.is_operator))
+        if i in tool_pair:
+            r = ref[tool_pair[i]]
+            unit = _Unit(t.operator.value, is_operator, ("pair", tool_pair[i]), (r.operator, r.is_operator))
+        else:
+            label = (t.operator.value, is_operator)
+            unit = _Unit(t.operator.value, is_operator, ("unit", *label), label)
+        tool_units.append(unit)
+    ref_units: list[_Unit | None] = [
+        _Unit(
+            r.operator,
+            r.is_operator,
+            ("pair", j) if j in ref_paired else ("unit", r.operator, r.is_operator),
+            (r.operator, r.is_operator),
+        )
         for j, r in enumerate(ref)
     ]
-    tool_acts, tool_other = _walk(tool_actions, protocol, units, tool_units, tool_options, _deletable(draft))
-    ref_acts, ref_other = _walk(ref_actions, protocol, units, ref_units, ref_options, ())
+    tool_operators = {o.get("name") for o in copilot["opers"]}
+    tool_acts, tool_other = _walk(
+        tool_actions, protocol, units, tool_operators, tool_units, tool_options, _deletable(draft)
+    )
+    ref_acts, ref_other = _walk(ref_actions, protocol, units, operator_entries(reference), ref_units, ref_options, ())
     ordered: dict[str, list[tuple[int, int]]] = {}
     moved: dict[str, list[tuple[int, int]]] = {}
     for kind in (SKILL, RETREAT):
@@ -986,11 +1076,12 @@ def _compare_actions(
     matched += [(tool_acts[BULLET_TIME][i].index, ref_acts[BULLET_TIME][j].index) for i, j in bullet_pairs]
 
     def checked(index: int) -> bool:
-        """草稿在人写作业第 index 个动作所在的间隙里有核对型待确认项（/actions/N 指第 N 个动作之前）。"""
+        """草稿在人写作业第 index 个动作所在的间隙里有核对型待确认项（/actions/N 指第 N 个动作之前）。间隙从前面对应上的
+        动作在草稿里最靠后的位置，到后面对应上的动作在草稿里最靠前的位置；对应上的动作交叉时（前者不在后者之前），
+        草稿里没有能补上这个动作的间隙。"""
         low = max((t for t, r in matched if r < index), default=-1)
         high = min((t for t, r in matched if r > index), default=len(tool_actions))
-        low, high = min(low, high), max(low, high)
-        return any(low < n <= high for n in reviews)
+        return low < high and any(low < n <= high for n in reviews)
 
     positions: list[dict[str, Any]] = []
 

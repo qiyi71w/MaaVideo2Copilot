@@ -961,3 +961,99 @@ def test_pending_share_of_actions_is_reported_per_battle(tmp_path):
     lines = summary_lines(result)
     assert any("待确认项占动作数的比例" in line and "25%" in line for line in lines)
     assert any("s1：1/4（25%）" in line for line in lines)
+
+
+# 评审发现的边界情况。
+
+
+@pytest.mark.parametrize(
+    ("candidates", "expected"),
+    [((X,), {"pending_miss": 1}), ((X, Y), {"pending_hit": 1})],
+    ids=["候选里没有正确目标", "候选里有正确目标"],
+)
+def test_pending_skill_target_counts_once_by_its_candidates(candidates, expected):
+    truth = raw_reference([deploy(X, [5, 3]), deploy(Y, [5, 5]), act("Skill", name=Y)], {X: 0, Y: 0})
+    draft = raw_draft([deploy(X, [5, 3]), deploy(Y, [5, 5]), act("Skill", name=X)], {X: 0, Y: 0})
+    result = compare(draft.field("/actions/2/name", *candidates).data, truth, PROTOCOL)
+    assert counts(result, "skill_action") == expected
+
+
+def test_pending_retreat_tile_without_the_right_candidate_is_pending_miss():
+    truth = raw_reference([deploy(X, [5, 3]), act("Retreat", location=[2, 2])], {X: 0})
+    draft = raw_draft([deploy(X, [5, 3]), act("Retreat", location=[2, 3])], {X: 0}).field("/actions/1/location", [2, 3])
+    assert counts(compare(draft.data, truth, PROTOCOL), "retreat") == {"pending_miss": 1}
+
+
+def test_deletable_one_of_two_same_target_skills_is_the_extra_one():
+    truth = raw_reference([deploy(X, [5, 3]), act("Skill", name=X)], {X: 0})
+    draft = raw_draft([deploy(X, [5, 3]), act("Skill", name=X), act("Skill", name=X)], {X: 0}).delete_candidate(1)
+    assert counts(compare(draft.data, truth, PROTOCOL), "skill_action") == {"correct": 1, "pending_hit": 1}
+
+
+def test_summon_named_in_a_retreat_is_classed_like_its_deploy():
+    # 名字既不在干员表也不在 units 里：部署和按名字的撤退用同一套类别规则，都是召唤物或装置。
+    truth = raw_reference(
+        [deploy("凯尔希", [5, 3]), deploy(MON3TR, [6, 3]), act("Retreat", name=MON3TR)], {"凯尔希": 0}
+    )
+    draft = raw_draft(
+        [deploy("凯尔希", [5, 3]), deploy(MON3TR, [6, 3]), act("Retreat", location=[6, 3])],
+        {"凯尔希": 0},
+        {1: "summon"},
+    )
+    assert counts(compare(draft.data, truth, PROTOCOL, units=set()), "retreat") == {"correct": 1}
+
+
+def test_switching_auto_off_is_not_the_same_skill_usage():
+    # 人写：开局好了就用，之后用技能用法动作关掉；工具：一直好了就用。
+    truth = raw_reference([deploy(X, [5, 3]), act("SkillUsage", name=X, skill_usage=0)], {X: 1})
+    result = compare(raw_draft([deploy(X, [5, 3])], {X: 1}).data, truth, PROTOCOL)
+    assert counts(result, "skill_usage") == {"silent_error": 1}
+
+
+def test_skill_by_name_follows_the_name_not_the_deploy_pairing():
+    # 部署名字待确认（写 Y，候选含正确的 X），之后的技能动作写的仍是 Y：用户选了 X 以后技能放错人，不能算正确。
+    truth = raw_reference([deploy(X, [5, 3]), act("Skill", name=X)], {X: 0})
+    draft = raw_draft([deploy(Y, [5, 3]), act("Skill", name=Y)], {Y: 0}).field("/actions/0/name", Y, X)
+    result = compare(draft.data, truth, PROTOCOL)
+    assert counts(result, "operator") == {"pending_hit": 1}
+    assert counts(result, "skill_action") == {"silent_error": 2}
+
+
+def test_deleted_deploy_is_not_on_the_field():
+    # 草稿：带删除候选的重复部署 X@[5,3]，再部署 X@[6,3]，按名字撤 X；人写：只部署 X@[6,3]，按格子撤。
+    truth = raw_reference([deploy(X, [6, 3]), act("Retreat", location=[6, 3])], {X: 0})
+    draft = raw_draft([deploy(X, [5, 3]), deploy(X, [6, 3]), act("Retreat", name=X)], {X: 0}).delete_candidate(0)
+    result = compare(draft.data, truth, PROTOCOL)
+    assert counts(result, "order") == {"pending_hit": 1}
+    assert counts(result, "retreat") == {"correct": 1}
+
+
+def test_review_item_in_a_crossed_gap_does_not_cover_a_missing_skill():
+    # 人写：部署 X、Y → 技能 X → 技能 Y → 撤退 Y；草稿：部署 X、Y → 撤退 Y → 技能 X，核对项在技能 X 之前。
+    truth = raw_reference(
+        [deploy(X, [5, 3]), deploy(Y, [5, 5]), act("Skill", name=X), act("Skill", name=Y), act("Retreat", name=Y)],
+        {X: 0, Y: 0},
+    )
+    draft = raw_draft(
+        [deploy(X, [5, 3]), deploy(Y, [5, 5]), act("Retreat", name=Y), act("Skill", name=X)], {X: 0, Y: 0}
+    ).review(3)
+    assert counts(compare(draft.data, truth, PROTOCOL), "skill_action") == {"correct": 1, "silent_error": 1}
+
+
+@pytest.mark.parametrize("swap", [False, True], ids=["组的原有先后", "组的先后对调"])
+def test_operator_in_two_groups_with_different_settings_cannot_be_compared(swap):
+    groups = [
+        {"name": "G1", "opers": [{"name": X, "skill": 1, "skill_usage": 0}, {"name": Y, "skill": 1}]},
+        {"name": "G2", "opers": [{"name": X, "skill": 3, "skill_usage": 0}, {"name": "冻河", "skill": 1}]},
+    ]
+    if swap:
+        groups.reverse()
+    # 标签更正以后：G1 那一位实际上场的是 Y，G2 那一位是 X；X 取哪一组的条目定不下来，两种组序都拒绝比较。
+    corrected = {"stage_name": "act56side_ex04", "opers": [], "groups": groups, "actions": [deploy(Y, [5, 5])]}
+    reference_deploys(corrected, PROTOCOL)
+    corrected["actions"].append(deploy(X, [5, 3]))
+    with pytest.raises(InvalidReference, match="几个干员组"):
+        reference_deploys(corrected, PROTOCOL)
+    # 把实际上场的那一条写进干员表以后可以比较，结果与组的先后无关。
+    corrected["opers"] = [{"name": X, "skill": 3, "skill_usage": 0}]
+    assert [d.skill for d in reference_deploys(corrected, PROTOCOL)] == [1, 3]
