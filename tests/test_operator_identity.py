@@ -240,6 +240,12 @@ def test_switched_card_only_counts_from_the_direction_ui_of_the_final_drag():
     identity = Identifier(Catalog()).identify([t for _, t in final])
     assert identity.name == (Candidate("塔露拉", 0.99),)
     assert values(identity.skill) == [1]
+    # 拖动时技能名一栏换成“拖回中心区域取消”：同一张卡在朝向选择 UI 出现前的读数也算，技能名从那里来。
+    held = [(i, panels("塔露拉", "焚烬", frames=1)[0]) for i in range(20, 30)]
+    dragged = [(i, panels("塔露拉", "拖回中心区域取消", frames=1)[0]) for i in range(33, 36)]
+    final = final_card(reads[:6] + held + dragged, 33)
+    assert [i for i, _ in final] == [*range(20, 30), 33, 34, 35]
+    assert values(Identifier(Catalog()).identify([t for _, t in final]).skill) == [1]
     # 没找到朝向选择 UI 时用全部读数：混了两张卡，干员名列为待确认项。
     ident = Identifier(Catalog())
     mixed = ident.identify([t for _, t in final_card(reads, None)], one_card=False)

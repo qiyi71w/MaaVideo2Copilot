@@ -273,10 +273,21 @@ def last_ui_run(ui: Sequence[tuple[int, DirectionUi]]) -> list[tuple[int, Direct
 
 
 def final_card(panels: Sequence[tuple[int, PanelText]], run_start: int | None) -> list[tuple[int, PanelText]]:
-    """真正拖下去的那张卡的信息面板读数（帧号, 读数）：朝向选择 UI 最后一段出现以后读到的。
-    这之前可能点过别的卡，面板上换过干员。没找到朝向选择 UI 时（run_start 为 None）用全部读数，
-    混了两张卡的干员名会因为把握不足列为待确认项。"""
-    return list(panels) if run_start is None else [p for p in panels if p[0] >= run_start]
+    """真正拖下去的那张卡的信息面板读数（帧号, 读数）：朝向选择 UI 最后一段出现以后读到的，加上紧挨在这之前、
+    名字读得和它们一样的读数（拖动时技能名一栏会换成“拖回中心区域取消”，技能名要从拖动前读）。更早的读数可能是
+    点过的别的卡，面板上换过干员。没找到朝向选择 UI 时（run_start 为 None）用全部读数，混了两张卡的干员名会因为
+    把握不足列为待确认项。"""
+    if run_start is None:
+        return list(panels)
+    final = [p for p in panels if p[0] >= run_start]
+    names = {p[1].name.text for p in final if p[1].name is not None}
+    earlier = list(
+        itertools.takewhile(
+            lambda p: p[1].name is not None and p[1].name.text in names,
+            reversed([p for p in panels if p[0] < run_start]),
+        )
+    )
+    return [*reversed(earlier), *final]
 
 
 @dataclass
@@ -671,22 +682,17 @@ class DeployFinder:
         y0 = min((b[1] for b in boxes), default=0)
         strips = []
         for sample, card, label in (
-            (before, change.before if change else None, "部署前"),
-            (after, change.after if change else None, "部署后"),
+            (before, change.before if change else None, "before"),
+            (after, change.after if change else None, "after"),
         ):
             img = self.video.frame(sample.index)
             if card is not None:
                 img = evidence.mark_region(img, card.box)
             strip = img[max(0, y0 - 28) :, max(0, x0 - 4) :].copy()
-            cv2.putText(
-                strip,
-                f"{label} {self.video.time(sample.index):.1f}s",
-                (6, 20),
-                cv2.FONT_HERSHEY_SIMPLEX,
-                0.6,
-                (0, 255, 255),
-                2,
-            )
+            # OpenCV 的字体没有汉字，图上只写英文和时间，说明写在证据的文字里
+            text = f"{label} {self.video.time(sample.index):.1f}s"
+            for color, thick in (((0, 0, 0), 4), ((0, 255, 255), 2)):
+                cv2.putText(strip, text, (6, 20), cv2.FONT_HERSHEY_SIMPLEX, 0.6, color, thick, cv2.LINE_AA)
             strips.append(strip)
         path = evidence.save(self.out_dir, f"deploy-{number:02d}-cards.jpg", np.vstack(strips))
         if change is None:
