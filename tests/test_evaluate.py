@@ -365,3 +365,96 @@ def test_operator_deploy_without_direction_is_rejected(fields):
 def test_summon_deploy_without_direction_compares_as_none(fields):
     (deploy,) = reference_deploys(unit_reference("Mon3tr", fields), PROTOCOL, {"Mon3tr"})
     assert deploy.direction == "None" and not deploy.is_operator
+
+
+@pytest.mark.parametrize("units", [{"Mon3tr"}, set()], ids=["召唤物", "不在干员表"])
+def test_role_that_is_not_a_profession_counts_as_unwritten(units):
+    # MAA 只认 8 个职业名，"Token" 当作没写：按名字判断，Mon3tr 是召唤物（或不在干员表里），没写朝向按“无”。
+    (deploy,) = reference_deploys(unit_reference("Mon3tr", {"role": "Token"}), PROTOCOL, units)
+    assert not deploy.is_operator and deploy.skill is None and deploy.direction == "None"
+
+
+@pytest.mark.parametrize("role", ["medic", "MEDIC"])
+def test_profession_role_is_read_as_an_operator(role):
+    copilot = unit_reference("Mon3tr", {"role": role, "direction": "Up"})
+    copilot["opers"].append({"name": "Mon3tr", "skill": 2, "skill_usage": 0})
+    (deploy,) = reference_deploys(copilot, PROTOCOL, {"Mon3tr"})
+    assert deploy.is_operator and deploy.skill == 2
+    with pytest.raises(InvalidReference, match="没有写朝向"):
+        reference_deploys(unit_reference("Mon3tr", {"role": role}) | {"opers": copilot["opers"]}, PROTOCOL, {"Mon3tr"})
+
+
+LANCET = ("Lancet-2", [4, 4], "Right")
+
+
+@pytest.mark.parametrize("skill", [{"skill": 0}, {}], ids=["写 0", "不写"])
+def test_skill_less_operator_is_read_and_its_skill_is_not_compared(skill):
+    truth = reference(A, LANCET)
+    truth["opers"][1] = {"name": "Lancet-2", "skill_usage": 0, **skill}
+    with pytest.raises(InvalidReference, match="Lancet-2 的几技能 skill 不是 1–3"):
+        reference_deploys(truth, PROTOCOL)  # 不知道 Lancet-2 没有技能时，仍按有技能的干员要求 1–3
+    result = compare(Draft(A, LANCET, skills={"Lancet-2": 0}).data, truth, PROTOCOL, skill_less={"Lancet-2"})
+    assert counts(result, "skill") == {"correct": 1}  # 只有塔露拉
+    assert result["positions"][1]["skill"]["result"] == "not_compared"
+    assert counts(result, "operator") == {"correct": 2}
+
+
+def test_skill_less_operator_written_with_a_skill_cannot_be_compared():
+    truth = reference(LANCET)
+    with pytest.raises(InvalidReference, match="Lancet-2 没有技能"):
+        reference_deploys(truth, PROTOCOL, skill_less={"Lancet-2"})
+
+
+# ---- 参照无法核对的字段：标签更正写 null ----
+
+
+def null(pointer: str) -> dict[str, Any]:
+    return {"pointer": pointer, "value": None, "reason": "放下时相邻两格先后出现棋子，画面上分不出手动放的是哪一格"}
+
+
+def test_null_correction_leaves_the_field_uncompared_but_name_and_order_still_count(tmp_path):
+    # 人写作业 [A, B]；先用 /actions 整体换成 [A, C]，再把第 2 次部署（更正后的下标 2）的格子和朝向设为 null。
+    replaced = reference(A, C)["actions"]
+    corrections = [
+        {"pointer": "/actions", "value": replaced, "reason": "视频里第 2 次部署的是冻河"},
+        null("/actions/2/location"),
+        null("/actions/2/direction"),
+    ]
+    labelled = reference(A, B)
+    labelled["opers"].append({"name": "冻河", "skill": 1, "skill_usage": 0})
+    cases = prepare(write_manifest(tmp_path, corrections, labelled), tmp_path / "videos", PROTOCOL)
+    tool = Draft(A, ("冻河", [9, 9], "Down"))  # 格子和朝向都和占位值不同，也不算错
+    result = evaluate(cases, PROTOCOL, tmp_path / "out", fake_analyze({"s1": tool.data}), RESOURCES)
+    entry = result["samples"][0]
+    assert counts(entry, "location") == counts(entry, "direction") == {"correct": 1}
+    assert counts(entry, "operator") == {"correct": 2} and counts(entry, "order") == {"correct": 1}
+    assert entry["positions"][1]["location"] == {"tool": [9, 9], "reference": None, "result": "not_compared"}
+    assert entry["reference_unverifiable"] == result["reference_unverifiable"] == {"location": 1, "direction": 1}
+    assert "参照无法核对、未比较的字段：格子 1 个，朝向 1 个" in summary_lines(result)
+    assert "  s1：格子 1 个，朝向 1 个" in summary_lines(result)
+
+    # 名字仍然比较：工具认成了德克萨斯就是错的；顺序也按名字比较，对调仍是顺序错误。
+    wrong = compare(
+        Draft(A, ("德克萨斯", [9, 9], "Down")).data,
+        cases[0].reference,
+        PROTOCOL,
+        unverifiable=cases[0].sample.unverifiable,
+    )
+    assert counts(wrong, "operator") == {"correct": 1, "silent_error": 1}
+    swapped = compare(
+        Draft(("冻河", [9, 9], "Down"), A).data, cases[0].reference, PROTOCOL, unverifiable=cases[0].sample.unverifiable
+    )
+    assert counts(swapped, "order") == {"silent_error": 1}
+
+
+def test_copilot_without_a_location_is_still_rejected(tmp_path):
+    labelled = reference(A)
+    del labelled["actions"][1]["location"]
+    with pytest.raises(ManifestError, match="格子 location 不是两个整数"):
+        prepare(write_manifest(tmp_path, [], labelled), tmp_path / "videos", PROTOCOL)
+    # 只有标签更正写的 null 才表示无法核对；原文写 null 也照样报错。
+    labelled["actions"][1]["location"] = None
+    with pytest.raises(ManifestError, match="格子 location 不是两个整数"):
+        prepare(write_manifest(tmp_path, [], labelled), tmp_path / "videos", PROTOCOL)
+    cases = prepare(write_manifest(tmp_path, [null("/actions/1/location")], labelled), tmp_path / "videos", PROTOCOL)
+    assert cases[0].sample.unverifiable == {"/actions/1/location"}
