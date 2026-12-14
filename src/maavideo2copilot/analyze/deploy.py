@@ -87,7 +87,7 @@ NO_DIRECTION_UI_FREE_NOTE = "没找到朝向选择 UI：这是部署前最后一
 NO_DIRECTION_UI_UNIT_NOTE = (
     "部署前没有朝向选择界面：这是部署前最后一张侧视机位画面；召唤物和关卡装置没有朝向选择时朝向写“无”"
 )
-FREE_DIRECTION_NOTE = "这名干员的攻击范围在四个方向旋转下完全相同，朝向不影响执行，不用确认"
+FREE_DIRECTION_NOTE = "这名干员的攻击范围在四个方向旋转下完全相同，技能和天赋也和朝向无关，朝向不影响执行，不用确认"
 _KIND_NAMES = {UnitKind.OPERATOR: "干员", UnitKind.SUMMON: "召唤物", UnitKind.DEVICE: "关卡装置"}
 
 
@@ -871,7 +871,7 @@ class DeployFinder:
     ) -> tuple[tuple[Candidate[Direction], ...], Evidence | None]:
         """朝向的候选和证据图。参考帧是朝向选择 UI 最后一段出现的第一帧，之后这一段里的各帧用来找选定的方向。
         箭头围绕格心统计；还没有格子时围绕菱形中心。没找到朝向选择 UI 时没有候选，证据图是骤降前最后一张侧视机位画面：
-        确定是攻击范围不随朝向变化的召唤物或关卡装置时说明“没有朝向选择界面”，攻击范围旋转对称的干员（free）说明朝向
+        确定是攻击范围不随朝向变化的召唤物或关卡装置时说明“没有朝向选择界面”，朝向不影响执行的干员（free）说明朝向
         不影响执行，其余（干员、类别未定、directional 即攻击范围随朝向变化的单位）说明“没找到”，朝向要对照视频确认。"""
         if not run:
             if w.side_frame is None:

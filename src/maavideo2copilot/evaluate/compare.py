@@ -27,11 +27,11 @@ PENDING_MISS = "pending_miss"  # 待确认但候选中没有正确值
 SILENT_ERROR = "silent_error"  # 静默错误：没有列为待确认项，而且是错的
 CATEGORIES = (CORRECT, PENDING_HIT, PENDING_MISS, SILENT_ERROR)
 # 逐位对照里不参加比较的字段：召唤物和关卡装置以及没有技能的干员的几技能，工具有“没有朝向选择界面”证据的部署的朝向，
-# 攻击范围旋转对称、工具没有问朝向的干员的朝向，以及参照无法核对（标签更正写了 null）的格子和朝向。
+# 朝向不影响执行（analyze.identity.facing_irrelevant）、工具没有问朝向的干员的朝向，以及参照无法核对（标签更正写了 null）的格子和朝向。
 NOT_COMPARED = "not_compared"
 # 标签更正可以写 null、表示参照无法核对的字段。
 UNVERIFIABLE_FIELDS = ("location", "direction")
-SYMMETRIC_NOTE = "攻击范围在四个方向旋转下完全相同，朝向不影响执行，工具没有问朝向，不比较"
+SYMMETRIC_NOTE = "攻击范围在四个方向旋转下完全相同、技能和天赋也和朝向无关，朝向不影响执行，工具没有问朝向，不比较"
 
 
 class InvalidReference(Exception):
@@ -286,7 +286,7 @@ def compare(
     symmetric: Collection[str] = (),
 ) -> dict[str, Any]:
     """返回 JSON 结构的比较结果：各字段四类计数，以及逐位的对照。units、skill_less、unverifiable 见 reference_deploys；
-    symmetric 是人写作业干员表里攻击范围旋转对称的干员（analyze.identity.symmetric_operators）。"""
+    symmetric 是人写作业干员表里朝向不影响执行的干员（analyze.identity.symmetric_operators）。"""
     tool = _tool_deploys(draft, protocol)
     ref = reference_deploys(reference, protocol, units, skill_less, unverifiable)
     counts = {f: dict.fromkeys(CATEGORIES, 0) for f in FIELDS}

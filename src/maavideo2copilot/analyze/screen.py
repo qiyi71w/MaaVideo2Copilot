@@ -62,6 +62,12 @@ PANEL_SKILL_REGION = (88, 410, 440, 440)  # “技能”页签下的技能名
 # 被搜索范围的上下边截断的行不算。
 PANEL_NAME_BAND = (10, 176, 250, 228)
 PANEL_SKILL_BAND = (88, 404, 440, 445)
+# 面板整体再低一些（下移 12–15 行）时，技能名行碰到 PANEL_SKILL_BAND 的下边被截断。这时往下多找一段：技能标签
+# （常见布局下约 438–454）比技能名亮、底色也可能是灰的，所以只认下沿不低于 _SKILL_LINE_LOWEST、高度不超过
+# _SKILL_LINE_TALLEST 的行（技能名约 13–15 行），其余的是标签，或者技能名和标签连在了一起。
+PANEL_SKILL_LOWER_BAND = (88, 404, 440, 465)
+_SKILL_LINE_LOWEST = 450
+_SKILL_LINE_TALLEST = 18
 # 技能名下面的技能标签（彩色底上的白字）比技能名亮：搜索范围碰到标签时，技能名的像素常常不到最亮处的 0.75，
 # 找技能名行时按 0.6 算文字像素。名字行按 0.6 算会把背景里的亮色连进来，仍按 _TEXT_RELATIVE。
 _SKILL_LINE_RELATIVE = 0.6
@@ -218,7 +224,11 @@ def panel_regions(frame: np.ndarray) -> tuple[Region, Region]:
     """信息面板上读名字和技能名的区域。名字取名字搜索范围里最下面的一行（紧挨着等级），技能名取技能名搜索范围里
     最上面的一行（紧挨着页签），按行的下沿定区域；找不到时用常见布局下的固定区域。"""
     names = text_lines(frame, PANEL_NAME_BAND)
-    skills = text_lines(frame, PANEL_SKILL_BAND, _SKILL_LINE_RELATIVE)
+    skills = text_lines(frame, PANEL_SKILL_BAND, _SKILL_LINE_RELATIVE) or [
+        (top, bottom)
+        for top, bottom in text_lines(frame, PANEL_SKILL_LOWER_BAND, _SKILL_LINE_RELATIVE)
+        if bottom <= _SKILL_LINE_LOWEST and bottom - top + 1 <= _SKILL_LINE_TALLEST
+    ]
     name, skill = PANEL_NAME_REGION, PANEL_SKILL_REGION
     if names:
         bottom = names[-1][1]

@@ -58,7 +58,7 @@ class OperatorCatalog(Protocol):
 
     def costs(self, char_id: str) -> tuple[int, ...]: ...
 
-    def changed_range_ids(self, char_id: str) -> tuple[str, ...]: ...
+    def skills_use_facing(self, char_id: str) -> bool: ...
 
 
 def edit_distance(a: str, b: str) -> int:
@@ -345,9 +345,9 @@ class Identifier:
         return tuple(self._catalog.attack_range(rid) for rid in identity.range_ids(roster))
 
     def direction_free(self, identity: Identity, roster: Sequence[str]) -> bool:
-        """朝向不影响执行：干员认得准（见 Identity.range_ids），可能的各形态在可能的精英阶段的攻击范围都旋转对称
-        （见 rotation_symmetric）。"""
-        return rotation_symmetric(self._catalog, identity.forms, identity.range_ids(roster))
+        """朝向不影响执行：干员认得准（见 Identity.range_ids），可能的各形态在可能的精英阶段的攻击范围都旋转对称，
+        技能和天赋也和朝向无关（见 facing_irrelevant）。"""
+        return facing_irrelevant(self._catalog, identity.forms, identity.range_ids(roster))
 
     def _elite(self, panels: Sequence[PanelText], forms: list[Operator]) -> tuple[Candidate[int], ...]:
         """先看图标：和某个模板明显最像、而且这个阶段在等级上可能，就取这个阶段，把握是匹配分。
@@ -384,27 +384,26 @@ class Identifier:
         return tuple(n for n in order if counts[n] >= _ROSTER_SHARE * len(frames))
 
 
-def rotation_symmetric(catalog: OperatorCatalog, forms: Sequence[Operator], range_ids: Sequence[str]) -> bool:
-    """攻击范围在四个方向旋转下完全相同：range_ids（各形态在要看的精英阶段的攻击范围），以及各形态的技能、天赋
-    改用的攻击范围（游戏数据），都要旋转后不变；没有要看的攻击范围时不算。模组不在游戏数据里，不看。
+def facing_irrelevant(catalog: OperatorCatalog, forms: Sequence[Operator], range_ids: Sequence[str]) -> bool:
+    """朝向不影响执行：range_ids（各形态在要看的精英阶段的攻击范围）旋转后不变，并且各形态的技能和天赋都和朝向
+    无关（OperatorCatalog.skills_use_facing：改用的攻击范围旋转后不变，说明文字里没有和方向有关的词）；没有要看的
+    攻击范围时不算。模组不在游戏数据里，不看。
     草稿不问朝向（Identifier.direction_free）和评估不比较朝向（symmetric_operators）都用它判断。"""
     if not range_ids or any(range_turns(catalog.attack_range(rid)) for rid in range_ids):
         return False
     try:
-        changed = [rid for form in forms for rid in catalog.changed_range_ids(form.char_id)]
+        return not any(catalog.skills_use_facing(form.char_id) for form in forms)
     except UnknownOperator:  # MAA 有、游戏数据里还没有的干员，查不到技能和天赋
         return False
-    return not any(range_turns(catalog.attack_range(rid)) for rid in changed)
 
 
 def symmetric_operators(catalog: OperatorCatalog, copilot: object) -> set[str]:
-    """作业干员表里攻击范围旋转对称的干员的名字（见 rotation_symmetric）：这个名字的各形态在各精英阶段都算。
-    评估时这些干员的朝向对执行没有影响。"""
+    """作业干员表里朝向不影响执行的干员的名字（见 facing_irrelevant）：这个名字的各形态在各精英阶段都算。"""
     opers = copilot.get("opers") if isinstance(copilot, dict) else None
     names = {o["name"] for o in opers or [] if isinstance(o, dict) and isinstance(o.get("name"), str)}
     result = set()
     for name in names:
         forms = catalog.operators(name)
-        if forms and rotation_symmetric(catalog, forms, [rid for f in forms for rid in f.range_ids]):
+        if forms and facing_irrelevant(catalog, forms, [rid for f in forms for rid in f.range_ids]):
             result.add(name)
     return result

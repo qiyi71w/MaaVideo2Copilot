@@ -87,14 +87,14 @@ NAME_SHADE, SKILL_SHADE = 240, 230
 NAME_ROWS, SKILL_ROWS = (188, 206), (418, 432)
 
 
-def panel_frame(dy):
+def panel_frame(dy, skill=True):
     img = np.zeros((720, 1280, 3), np.uint8)
     blocks = [
         ((100, 165), (20, 80), 255),  # 职业图标
         (NAME_ROWS, (15, 60), NAME_SHADE),
         ((217, 242), (60, 110), 255),  # 等级
         ((385, 399), (100, 140), 255),  # 技能页签
-        (SKILL_ROWS, (100, 200), SKILL_SHADE),
+        *([(SKILL_ROWS, (100, 200), SKILL_SHADE)] if skill else []),
         ((446, 459), (100, 220), 255),  # 技能标签
     ]
     for (y0, y1), (x0, x1), shade in blocks:
@@ -114,7 +114,7 @@ class PanelOcr:
         return Text("", 0.0)
 
 
-@pytest.mark.parametrize("dy", [0, 5, 10])
+@pytest.mark.parametrize("dy", range(16))
 def test_name_and_skill_are_read_where_the_panel_actually_is(dy):
     """有些视频的面板整体偏低：读取区域跟着名字行和技能名行走，名字和技能名都读全。"""
     reader = ScreenReader(PanelOcr(), elite_icons=lambda frame: (), role_icons=NO_ICONS)
@@ -131,6 +131,13 @@ def test_fixed_regions_are_used_when_no_text_line_is_found():
     panel = reader.panel(FRAME)
     assert (panel.name, panel.skill) == (None, None)
     assert (panel.name_region, panel.skill_region) == (screen.PANEL_NAME_REGION, screen.PANEL_SKILL_REGION)
+
+
+def test_skill_tags_are_not_taken_for_the_skill_name():
+    # 读不出技能名、只有下面的技能标签：技能名退回固定区域，不跟着标签走
+    reader = ScreenReader(PanelOcr(), elite_icons=lambda frame: (), role_icons=NO_ICONS)
+    panel = reader.panel(panel_frame(0, skill=False))
+    assert panel.skill_region == screen.PANEL_SKILL_REGION
 
 
 class ButtonOcr:

@@ -50,7 +50,7 @@ class Sample:
 @dataclass(frozen=True)
 class Case:
     """准备好的样本：视频路径、应用过标签更正的人写作业，以及这份作业里可以部署的召唤物和关卡装置的名字、
-    干员表里没有技能的干员的名字、干员表里攻击范围旋转对称的干员的名字。"""
+    干员表里没有技能的干员的名字、干员表里朝向不影响执行的干员的名字。"""
 
     sample: Sample
     video: Path
@@ -196,7 +196,7 @@ def prepare(
     """读清单，找到各样本的视频，取得人写作业并应用标签更正；有任何问题都在运行 analyze 之前报出。
     units 给出一份作业里可以部署的召唤物和关卡装置的名字（draft.finalize.copilot_units），用来判断部署的类别；
     skill_less 给出干员表里没有技能的干员的名字（draft.finalize.skill_less_operators），这些干员不比较几技能；
-    symmetric 给出干员表里攻击范围旋转对称的干员的名字（analyze.identity.symmetric_operators），工具没有问朝向时
+    symmetric 给出干员表里朝向不影响执行的干员的名字（analyze.identity.symmetric_operators），工具没有问朝向时
     这些干员的朝向不比较。"""
     try:
         text = manifest.read_text("utf-8")

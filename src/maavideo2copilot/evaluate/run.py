@@ -129,7 +129,7 @@ def summary_lines(result: dict[str, Any]) -> list[str]:
         lines.append(f"没有朝向选择界面、朝向不比较的召唤物和关卡装置部署：{result['direction_not_compared']} 个")
     if result["direction_symmetric"]:
         lines.append(
-            f"攻击范围旋转对称、朝向不影响执行、工具没有问朝向的干员部署（朝向不比较）：{result['direction_symmetric']} 个"
+            f"攻击范围旋转对称、技能和天赋和朝向无关、工具没有问朝向的干员部署（朝向不比较）：{result['direction_symmetric']} 个"
         )
         for s in samples:
             if s.get("direction_symmetric"):

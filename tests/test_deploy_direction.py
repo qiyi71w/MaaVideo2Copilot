@@ -217,8 +217,8 @@ def with_prompt(img: np.ndarray, box, glow: bool = False) -> np.ndarray:
     return img
 
 
-# 菱形左角旁边（Left 扇区里）的取消提示；位置按 99560 蓝毒那次部署
-LEFT_CORNER_PROMPT = (round(CENTER[0]) - 200, round(CENTER[1]) - 35, round(CENTER[0]) - 90, round(CENTER[1]) + 35)
+# 菱形左角左上方、落在 Left 扇区里的取消提示；位置按 99560 蓝毒那次部署（提示外接框相对格心约 x -230…-77、y -152…-5）
+LEFT_CORNER_PROMPT = (round(CENTER[0]) - 220, round(CENTER[1]) - 90, round(CENTER[0]) - 80, round(CENTER[1]) + 10)
 # 菱形左上方的取消提示（112109 维什戴尔那次部署：选的是 Left，提示在左角上方）
 UPPER_LEFT_PROMPT = (round(CENTER[0]) - 200, round(CENTER[1]) - 115, round(CENTER[0]) - 70, round(CENTER[1]) - 85)
 
@@ -264,6 +264,21 @@ def test_frames_before_the_cancel_prompt_appears_are_not_votes():
     # 一直没检出提示（例如提示在画面外）：照常用全部帧
     unprompted = judge_direction(ref, [with_arrow(ref, LEFT)] * 3, CENTER, TILE, SIDE, ())
     assert unprompted.candidates == (Candidate(LEFT, 1.0),)
+
+
+def test_darkening_away_from_the_left_corner_or_only_for_a_moment_does_not_start_the_vote():
+    # 选定之前，画面右上角一块变暗（远离菱形）一直都在，第 3 帧菱形左上方还闪过一下像提示的暗块；都不算选定了方向，
+    # 只有持续到最后的提示才算。否则会从第 0 帧起投票，读成把握很高的 Down（07 评审 S-07-I2）
+    ref = with_floor(reference())
+    ref[40:80, 1050:1090] = 120
+    cursor = with_arrow(ref, DOWN, scale=0.6)
+    cursor[40:80, 1050:1090] = 0
+    flash = with_prompt(cursor, UPPER_LEFT_PROMPT)
+    chosen = with_prompt(with_arrow(ref, LEFT), UPPER_LEFT_PROMPT)
+    frames = [cursor] * 2 + [flash] + [cursor] * 5 + [chosen] * 2
+    result = judge_direction(ref, frames, CENTER, TILE, SIDE, ())
+    assert result.chosen == (8, 9)
+    assert compile_direction(result.candidates) == (LEFT.value, None)
 
 
 @pytest.mark.parametrize(
@@ -501,10 +516,10 @@ CROSS = ((0, 0), (1, 0), (-1, 0), (0, 1), (0, -1))
 
 
 class SymmetricCatalog(Catalog):
-    """塞雷娅：各精英阶段的攻击范围旋转对称；changed 是技能、天赋改用的攻击范围。"""
+    """塞雷娅：各精英阶段的攻击范围旋转对称；facing 表示技能或天赋和朝向有关（改用的范围不对称、说明里有方向）。"""
 
-    def __init__(self, changed=()):
-        self.changed = changed
+    def __init__(self, facing=False):
+        self.facing = facing
 
     def operator_names(self):
         return ["塞雷娅"]
@@ -515,8 +530,8 @@ class SymmetricCatalog(Catalog):
     def attack_range(self, range_id):
         return {"cross": CROSS, **RANGES}[range_id]
 
-    def changed_range_ids(self, char_id):
-        return self.changed
+    def skills_use_facing(self, char_id):
+        return self.facing
 
 
 def symmetric_panels(name="塞雷娅", score=0.99):
@@ -541,10 +556,15 @@ def test_rotation_symmetric_operator_is_not_asked_for_a_direction(tmp_path):
     assert event.direction_free and compile_event(event) == (UP.value, None)
 
 
-@pytest.mark.parametrize(("changed", "free"), [((), True), (("r2",), False)])
-def test_a_skill_or_talent_range_that_turns_makes_the_direction_matter(changed, free):
-    identifier = Identifier(SymmetricCatalog(changed))
-    assert identifier.direction_free(identifier.identify(symmetric_panels()), ()) is free
+def test_a_skill_or_talent_that_uses_facing_makes_the_direction_matter(tmp_path):
+    identifier = Identifier(SymmetricCatalog(facing=True))
+    assert not identifier.direction_free(identifier.identify(symmetric_panels()), ())
+    # 读不出朝向时照常列为待确认项，证据说明里不说“朝向不影响执行”
+    event = find_deployment(tmp_path, diamond=False, reader=SymmetricReader(), catalog=SymmetricCatalog(facing=True))
+    assert not event.direction_free
+    shot = next(e for e in event.evidence if e.image == "deploy-01-direction.jpg")
+    assert "朝向不影响执行" not in shot.note
+    assert compile_event(event)[1] is not None
 
 
 def test_an_operator_that_is_not_settled_is_never_direction_free():

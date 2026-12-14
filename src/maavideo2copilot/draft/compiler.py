@@ -51,10 +51,11 @@ class Thresholds:
     """判定待确认项的阈值：干员名、几技能、格子、朝向各一组，在校准集上定（见 docs/draft.md）；关卡、职业 role 和
     单位类别用 other。
 
-    校准集上（工单 07）：干员名的最高候选都对、把握都在 0.93 以上，没有依据再放低，保持 0.9；几技能的最高候选都对，
-    最低的两项是 0.709 和 0.833，放到 0.7；格子有一项只有放下时刻画面变化的证据、把握正好 0.85，阈值要高于
-    deploy._DROP_ONLY 和 deploy._DETECTOR_ONLY（都是 0.85），保持 0.9；朝向的最高候选错的一项（鼠标指针停在菱形的
-    另一个角上）把握 0.802，放到 0.85。各字段的差距阈值都保持 0.2，最高候选错的各项差距都在 0.2 以上，差距帮不上忙。"""
+    校准集上（工单 07，按最终代码扫描；差距阈值 0.2）：干员名受影响的 95 项最高候选都对、把握都在 0.937 以上，0.95
+    会多问 6 项，保持 0.9；几技能 75 项都对，最低的两项是 0.709 和 0.833，放到 0.7；格子最高候选错的项把握最高
+    0.833，0.85 和 0.9 都没有静默错误，阈值还要高于 deploy._DROP_ONLY 和 deploy._DETECTOR_ONLY（都是 0.85），
+    保持 0.9；朝向最高候选错的项把握最高 0.802（鼠标指针停在菱形的另一个角上），放到 0.85。最高候选错的各项和
+    次高的差距大多在 0.2 以上，差距帮不上忙，各字段都保持 0.2。"""
 
     name: Threshold = Threshold(min_confidence=0.9, min_margin=0.2)
     skill: Threshold = Threshold(min_confidence=0.7, min_margin=0.2)
@@ -282,7 +283,7 @@ def compile_draft(
         action["location"] = b.field(f"{where}/location", event.location, event.evidence, thresholds.location)
         named = Flag.NOT_IN_ROSTER not in event.flags and not uncertainty(event.name, thresholds.name)
         if event.direction_free and named and not unsure:
-            # 攻击范围旋转对称的干员：朝向不影响执行，写最可能的朝向，不列待确认项。名字或类别还要确认时，换成别的单位
+            # 朝向不影响执行的干员（Identifier.direction_free）：写最可能的朝向，不列待确认项。名字或类别还要确认时，换成别的单位
             # 朝向可能就有影响，仍按下面的规则判断。
             action["direction"] = _json_value(_ranked(event.direction)[0].value if event.direction else FREE_DIRECTION)
         elif event.direction_ui or kind == UnitKind.OPERATOR and not unsure:

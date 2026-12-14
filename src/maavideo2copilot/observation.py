@@ -129,7 +129,7 @@ class DeployEvent:
     role: tuple[Candidate[str], ...] = ()  # 干员的职业，按作业 role 的写法（如 "medic"）；同名冲突时写进动作
     direction_ui: bool = True  # 部署前找到了朝向选择界面；没找到时召唤物和关卡装置的朝向写“无”
     signals: DeploySignals = DeploySignals()
-    # 认得准的干员，攻击范围在四个方向旋转下完全相同（见 Identifier.direction_free）：朝向不影响执行，草稿写最可能的朝向、
+    # 认得准的干员，攻击范围在四个方向旋转下完全相同，技能和天赋也和朝向无关（见 Identifier.direction_free）：朝向不影响执行，草稿写最可能的朝向、
     # 不列待确认项
     direction_free: bool = False
 
