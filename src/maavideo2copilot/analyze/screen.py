@@ -38,6 +38,9 @@ BATTLE_SCREENS = (Screen.BATTLE, Screen.BATTLE_SIDE, Screen.PAUSE)
 
 # (x0, y0, x1, y1)
 COST_REGION = (1195, 490, 1275, 545)  # 右下角费用数字
+# 有的视频右下角的费用和“剩余可放置角色”整体比常见的位置低 16 像素左右（同一视频里位置不变），费用数字的下半截落在
+# COST_REGION 外面，“11”会读成“1”，单个“0”读不出。费用在两个位置各读一次，用这个视频里一直读得更有把握的那个位置。
+COST_REGIONS = (COST_REGION, (1195, 506, 1275, 561))
 KILLS_REGION = (530, 12, 630, 48)  # 顶部击杀数“0/36”
 PANEL_TABS_REGION = (0, 378, 430, 406)  # 侧视机位左侧信息面板的“技能 特性 天赋”
 SPEED_ICON_REGION = (1070, 62, 1135, 78)  # 倍速按钮上的箭头：1 倍速一个，2 倍速两个
@@ -428,6 +431,8 @@ class ScreenReader:
         self._roles = role_icons
         # 卡片上的费用和角标很少变：裁图和上一次识别时差不多就沿用读数。键是 (哪一项, 职业, 位置)
         self._card_texts: dict[tuple[str, str, int], tuple[np.ndarray, int | None]] = {}
+        # COST_REGIONS 各位置到目前为止“这一帧读出费用、把握最高”的次数
+        self._cost_wins = [0] * len(COST_REGIONS)
 
     def _text(self, frame: np.ndarray, region: tuple[int, int, int, int], pad: int = 0) -> str | None:
         image = _crop(frame, region)
@@ -437,8 +442,18 @@ class ScreenReader:
         return text.text if text.score >= _MIN_SCORE else None
 
     def cost(self, frame: np.ndarray) -> int | None:
-        text = self._text(frame, COST_REGION)
-        return int(text) if text is not None and text.isdigit() and len(text) <= 2 else None
+        """右下角的费用。COST_REGIONS 的每个位置都只认数字地读一次，读出费用而且把握最高的位置记一次胜出；返回到目前
+        为止胜出次数最多的位置（同样多时取前一个）上的读数。那个位置这一帧读不出时为 None，不改用别的位置，免得
+        读到别处的数字。"""
+        values, scores = [], []
+        for region in COST_REGIONS:
+            text = self._ocr(_crop(frame, region), digits=True)
+            readable = text.score >= _MIN_SCORE and text.text.isdigit() and len(text.text) <= 2
+            values.append(int(text.text) if readable else None)
+            scores.append(text.score if readable else 0.0)
+        if any(scores):
+            self._cost_wins[scores.index(max(scores))] += 1
+        return values[self._cost_wins.index(max(self._cost_wins))]
 
     def kills(self, frame: np.ndarray) -> int | None:
         """顶部的击杀数。先按原样识别，读不成“数字/数字”时补边再识别一次。"""
