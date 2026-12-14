@@ -16,7 +16,7 @@ RAID_STAGE_FILE = "act56side_ex04#f#-activities-act56side-level_act56side_ex04.j
 NORMAL_STAGE_FILE = "act56side_ex04-activities-act56side-level_act56side_ex04.json"
 
 # 定稿测试用到的其他干员：(char_id, 名字, position, profession, 技能数量)。德克萨斯是 MELEE，有 2 个技能。
-# 阿米娅有两种形态：近战 2 个技能，远程 3 个技能。
+# 阿米娅有两种形态：近战 2 个技能，远程 3 个技能。Lancet-2 没有技能。
 OTHER_OPERATORS = [
     ("char_9101_talulah", "塔露拉", "MELEE", "WARRIOR", 3),
     ("char_9102_tocka", "冻河", "RANGED", "SUPPORT", 2),
@@ -27,6 +27,7 @@ OTHER_OPERATORS = [
     ("char_9107_gladiia", "歌蕾蒂娅", "MELEE", "SPECIAL", 3),
     ("char_9108_kalts", "凯尔希", "RANGED", "MEDIC", 3),
     ("char_9109_monstr", "Mon3tr", "RANGED", "MEDIC", 3),
+    ("char_9110_lancet", "Lancet-2", "RANGED", "MEDIC", 0),
 ]
 # 游戏数据里的职业描述：钩索师是近战干员，特性写着可以放置于远程位。
 DESCRIPTIONS = {"char_9107_gladiia": "技能可以使敌人产生<@ba.kw>位移</>\n可以放置于远程位"}

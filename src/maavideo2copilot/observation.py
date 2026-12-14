@@ -119,7 +119,7 @@ class DeployEvent:
 
     video_time: float  # 部署时刻：费用骤降的那一帧
     name: tuple[Candidate[str], ...]
-    skill: tuple[Candidate[int], ...]  # 几技能，1–3；只对干员有意义
+    skill: tuple[Candidate[int], ...]  # 几技能，1–3；没有技能的干员只有一个把握 1.0 的 0；只对干员有意义
     elite: tuple[Candidate[int], ...]  # 精英化阶段，只用于内部判断朝向
     location: tuple[Candidate[tuple[int, int]], ...]  # 格子 (列, 行)，行号自上而下
     direction: tuple[Candidate[Direction], ...]

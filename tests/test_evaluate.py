@@ -10,7 +10,7 @@ import pytest
 from fake_upstream import protocol_doc
 
 from maavideo2copilot.draft import parse_protocol
-from maavideo2copilot.evaluate import Case, ManifestError, Sample, compare, evaluate, prepare
+from maavideo2copilot.evaluate import Case, ManifestError, Sample, compare, evaluate, prepare, summary_lines
 from maavideo2copilot.evaluate import manifest as manifest_module
 from maavideo2copilot.evaluate.compare import InvalidReference, reference_deploys
 from maavideo2copilot.evaluate.run import OutputConflict

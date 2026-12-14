@@ -296,6 +296,31 @@ def _apply_categories(copilot: dict[str, Any], pending: list[dict[str, Any]], se
     return issues
 
 
+def _skill_fits(skill: Any, count: int) -> bool:
+    """几技能和技能数量相符：没有技能的干员（技能数量 0）写 0 或不写，有技能的干员写 1 到技能数量。
+    不是 0–3 整数的写法由协议检查报告，这里不重复。"""
+    if skill is None or is_int(skill) and skill == 0:
+        return count == 0
+    return not is_int(skill) or skill <= count
+
+
+def skill_less_operators(res: Resources, copilot: Any) -> set[str]:
+    """作业干员表和群组里没有技能的干员的名字：游戏数据里这个名字的各形态都没有技能（例如 Lancet-2）。
+    评估读人写作业时，这些干员的几技能可以写 0 或不写，也不比较。"""
+    if not isinstance(copilot, dict):
+        return set()
+    names = {entry["name"] for members in _entries(copilot).values() for entry in members}
+    result = set()
+    for name in names:
+        forms = res.operators(name)
+        try:
+            if forms and not any(res.skills(f.char_id) for f in forms):
+                result.add(name)
+        except UnknownOperator:  # MAA 有、游戏数据里还没有的干员，技能数量不明
+            pass
+    return result
+
+
 class _Semantics:
     """按资源做的语义检查。同名干员有多种形态时，用 role 筛选；没写 role 时，任一形态同时满足格子类型和几技能即可。
     部署的召唤物和关卡装置只检查格子在地图内，不检查格子类型和占用。"""
@@ -358,9 +383,15 @@ class _Semantics:
             else:
                 self.issues.append(f"{where}：资源里找不到干员 {name}")
             return
-        count = max(self.skill_count(f) for f in forms)
+        counts = [self.skill_count(f) for f in forms]
+        if any(_skill_fits(skill, c) for c in counts):
+            return
+        count = max(counts)
         if is_int(skill) and skill > count:
             self.issues.append(f"{where}：几技能 {skill} 超出干员 {name} 的技能数量 {count}")
+        else:
+            now = "没有写" if skill is None else f"是 {skill}"
+            self.issues.append(f"{where}：干员 {name} 有 {count} 个技能，几技能（skill）要写 1–{count}，现在{now}")
 
     def check(self, copilot: dict[str, Any], action_ids: list[int], oper_ids: list[int]) -> list[str]:
         for i, oper in zip(oper_ids, copilot.get("opers", [])):
@@ -463,13 +494,14 @@ class _Semantics:
             if not fits:
                 kinds = "或".join(_POSITION.get(p, p) for p in sorted({f.position for _, f in candidates}))
                 found.append(f"{where}：格子 [{x}, {y}] 是{_TILE_KIND[buildable]}，{name} 是{kinds}干员")
-            elif not any(not is_int(e.get("skill")) or e["skill"] <= self.skill_count(f) for e, f in fits):
+            elif not any(_skill_fits(e.get("skill"), self.skill_count(f)) for e, f in fits):
                 count = max(self.skill_count(f) for _, f in fits)
                 skills = "、".join(sorted({str(e.get("skill")) for e, _ in fits}))
-                found.append(
-                    f"{where}：格子 [{x}, {y}] 是{_TILE_KIND[buildable]}，{name} 能部署在这里的形态"
-                    f"只有 {count} 个技能，几技能 {skills} 超出"
-                )
+                if any(is_int(e.get("skill")) and e["skill"] > count for e, _ in fits):
+                    problem = f"只有 {count} 个技能，几技能 {skills} 超出"
+                else:
+                    problem = f"有 {count} 个技能，几技能要写 1–{count}"
+                found.append(f"{where}：格子 [{x}, {y}] 是{_TILE_KIND[buildable]}，{name} 能部署在这里的形态{problem}")
         self.issues += list(dict.fromkeys(found))
 
 

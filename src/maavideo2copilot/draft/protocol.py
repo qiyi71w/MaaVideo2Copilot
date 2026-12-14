@@ -124,8 +124,9 @@ def _check_oper(where: str, oper: Any) -> list[str]:
     if not _is_name(oper.get("name")):
         issues.append(f"{where}：name 必须是非空字符串")
     skill = oper.get("skill")
-    if not (is_int(skill) and 1 <= skill <= 3):
-        issues.append(f"{where}：几技能（skill）必须是 1–3 的整数，现在是 {skill!r}")
+    # 协议里 skill 可以不写（默认 0），取值 0–3；与这名干员实际技能数量的对照在语义检查里做。
+    if "skill" in oper and not (is_int(skill) and 0 <= skill <= 3):
+        issues.append(f"{where}：几技能（skill）必须是 0–3 的整数，现在是 {skill!r}")
     usage = oper.get("skill_usage")
     if not (is_int(usage) and 0 <= usage <= 3):
         issues.append(f"{where}：技能用法（skill_usage）必须是 0–3 的整数，现在是 {usage!r}")

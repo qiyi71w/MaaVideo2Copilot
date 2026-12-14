@@ -288,6 +288,10 @@ def compile_draft(
     opers = []
     for i, (name, event) in enumerate(first_deploy.items()):
         skill = b.field(f"/opers/{i}/skill", event.skill, event.evidence)
+        if skill == 0:
+            # 没有技能的干员：几技能和技能用法都写 0（协议的默认值），不列待确认项
+            opers.append({"name": name, "skill": 0, "skill_usage": 0, GENERATED: True})
+            continue
         b.add(f"/opers/{i}/skill_usage", FIELD, [SKILL_USAGE_REASON], [], event.evidence)
         opers.append({"name": name, "skill": skill, "skill_usage": None, GENERATED: True})
 
