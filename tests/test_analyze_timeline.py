@@ -1,10 +1,17 @@
 import pytest
 
 from maavideo2copilot.analyze.deploy import Sample, find_cost_drops
-from maavideo2copilot.analyze.pipeline import AnalysisError, Scanned, guess_stage, last_formation, speed_timeline
+from maavideo2copilot.analyze.pipeline import (
+    AnalysisError,
+    Scanned,
+    guess_stage,
+    judge_difficulty,
+    last_formation,
+    speed_timeline,
+)
 from maavideo2copilot.analyze.screen import Reading, Screen, SpeedIcon
 from maavideo2copilot.analyze.video import UnsupportedVideo
-from maavideo2copilot.observation import Difficulty
+from maavideo2copilot.observation import Difficulty, DifficultyBasis
 from maavideo2copilot.resources import StageInfo
 
 
@@ -130,7 +137,106 @@ def test_stage_comes_from_opening_title_not_earlier_screens():
     assert [c.value for c in guess.stage] == ["act56side_ex04"]
     assert guess.stage[0].confidence == 1.0
     assert guess.title.reading.title == "DS-EX-4"
-    assert {c.value for c in guess.difficulty} == {Difficulty.NORMAL, Difficulty.RAID}
+
+
+EX4 = STAGES["DS-EX-4"][1]  # 本对局的关卡：DS-EX-4 硬纸箱
+EX4_HEADER = ("容PERATIONDS-EX-4", "硬纸箱")  # 突袭详情页上读到的样子：代号连着突袭标签和“OPERATION”
+
+
+def screens(*runs) -> list[Scanned]:
+    """runs：(画面状态, 开战前画面按钮上的字, 帧数[, 关卡详情读到的 (代号一行, 关卡名)])；开战前画面默认是本关。"""
+    samples = []
+    for screen, button, n, *header in runs:
+        code, name = header[0] if header else EX4_HEADER if screen == Screen.PRE_BATTLE else (None, None)
+        for _ in range(n):
+            i = len(samples)
+            cost = 10 if screen == Screen.BATTLE else None
+            reading = Reading(screen, cost=cost, start_button=button, pre_battle_code=code, pre_battle_name=name)
+            samples.append(Scanned(i * 6, i * 0.2, reading))
+    return samples
+
+
+def test_raid_button_before_the_battle_means_raid():
+    samples = screens(
+        (Screen.PRE_BATTLE, "开始行动", 3),
+        (Screen.PRE_BATTLE, "开始突袭", 2),  # 切到了突袭
+        (Screen.FORMATION, None, 5),
+        (Screen.TRANSITION, None, 3),
+        (Screen.BATTLE, None, 10),
+    )
+    assert judge_difficulty(samples, samples[13], EX4) == (Difficulty.RAID, DifficultyBasis.RAID_BUTTON, samples[4])
+
+
+def test_normal_pre_battle_screen_means_normal():
+    samples = screens(
+        (Screen.PRE_BATTLE, "开始突袭", 2),
+        (Screen.PRE_BATTLE, "开始行动", 2),  # 又切回了普通
+        (Screen.TRANSITION, None, 3),
+        (Screen.BATTLE, None, 10),
+    )
+    assert judge_difficulty(samples, samples[7], EX4) == (
+        Difficulty.NORMAL,
+        DifficultyBasis.NORMAL_PRE_BATTLE,
+        samples[3],
+    )
+
+
+def test_without_pre_battle_screen_difficulty_is_normal():
+    samples = screens((Screen.FORMATION, None, 5), (Screen.TRANSITION, None, 3), (Screen.BATTLE, None, 10))
+    assert judge_difficulty(samples, samples[8], EX4) == (Difficulty.NORMAL, DifficultyBasis.NO_PRE_BATTLE, None)
+
+
+def test_raid_button_before_an_earlier_battle_does_not_count():
+    samples = screens(
+        (Screen.PRE_BATTLE, "开始突袭", 2),
+        (Screen.BATTLE, None, 10),
+        (Screen.SETTLEMENT, None, 3),
+        (Screen.TRANSITION, None, 3),
+        (Screen.BATTLE, None, 10),
+    )
+    assert judge_difficulty(samples, samples[18], EX4) == (Difficulty.NORMAL, DifficultyBasis.NO_PRE_BATTLE, None)
+    assert judge_difficulty(samples, samples[2], EX4)[0] == Difficulty.RAID
+
+
+@pytest.mark.parametrize(
+    "header",
+    [
+        ("容PERATIONDS-EX-3", "红纽扣"),  # 别的关卡
+        ("OPERATIONDS-EX-4", "强烈的抱怨"),  # 代号一样、名字不一样（另一个活动的同号关卡）
+        ("OPERATIONDS-EX-41", "硬纸箱"),  # 代号只是开头一样
+        (None, None),  # 读不出
+        ("OFEFISTICAI-EX-4", "硬纸箱"),  # 代号读坏了
+    ],
+    ids=["other-stage", "same-code-other-name", "longer-code", "unreadable", "garbled-code"],
+)
+def test_pre_battle_screen_of_another_or_unknown_stage_does_not_count(header):
+    samples = screens(
+        (Screen.PRE_BATTLE, "开始突袭", 3, header),
+        (Screen.FORMATION, None, 5),
+        (Screen.BATTLE, None, 10),
+    )
+    assert judge_difficulty(samples, samples[8], EX4) == (Difficulty.NORMAL, DifficultyBasis.NO_PRE_BATTLE, None)
+
+
+def test_only_pre_battle_frames_of_this_stage_decide():
+    samples = screens(
+        (Screen.PRE_BATTLE, "开始行动", 2),  # 本关，普通
+        (Screen.PRE_BATTLE, "开始突袭", 2, ("容PATIONDS-EX-3", "红纽扣")),  # 之后翻到别的关卡的突袭详情
+        (Screen.PRE_BATTLE, "开始突袭", 1, (None, None)),  # 读不出是哪一关
+        (Screen.FORMATION, None, 5),
+        (Screen.BATTLE, None, 10),
+    )
+    assert judge_difficulty(samples, samples[10], EX4) == (
+        Difficulty.NORMAL,
+        DifficultyBasis.NORMAL_PRE_BATTLE,
+        samples[1],
+    )
+
+
+@pytest.mark.parametrize("chosen", list(Difficulty))
+def test_chosen_difficulty_overrides_the_screen(chosen):
+    samples = screens((Screen.PRE_BATTLE, "开始突袭", 2), (Screen.BATTLE, None, 10))
+    assert judge_difficulty(samples, samples[2], EX4, chosen) == (chosen, DifficultyBasis.ARGUMENT, None)
 
 
 def test_stage_evidence_frame_shows_the_winning_code():

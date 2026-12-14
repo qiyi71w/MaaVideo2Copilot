@@ -1,10 +1,27 @@
-"""画面状态与 HUD 读数：用按裁图尺寸作答的假文字识别，测试击杀数读不成“数字/数字”时的补读。"""
+"""画面状态与 HUD 读数：用按裁图尺寸作答的假文字识别，测试击杀数读不成“数字/数字”时的补读、费用的读取位置、开战前画面的
+按钮、拖卡界面的页签、剩余可放置角色；用合成的职业图标模板测试待部署区卡片和信息面板上的召唤物图标；用合成的识别概率
+测试只认数字的解码。"""
 
+import cv2
 import numpy as np
+import pytest
 
 from maavideo2copilot.analyze import screen
-from maavideo2copilot.analyze.ocr import Text
-from maavideo2copilot.analyze.screen import Screen, ScreenReader
+from maavideo2copilot.analyze.ocr import Text, decode
+from maavideo2copilot.analyze.screen import DRONE, Card, RoleIcons, Screen, ScreenReader
+
+
+class NoIcons:
+    """画面上没有待部署区卡片，信息面板上的图标也认不出。"""
+
+    def cards(self, frame):
+        return []
+
+    def panel(self, frame):
+        return None
+
+
+NO_ICONS = NoIcons()
 
 
 def size(region, pad=0):
@@ -23,7 +40,7 @@ class FakeOcr:
         }
         self.kills_reads = 0
 
-    def __call__(self, image):
+    def __call__(self, image, digits=False):
         text = self.answers.get(image.shape[:2], "")
         self.kills_reads += image.shape[:2] in (size(screen.KILLS_REGION), size(screen.KILLS_REGION, screen._KILLS_PAD))
         return Text(text, 0.95)
@@ -33,14 +50,85 @@ FRAME = np.zeros((720, 1280, 3), np.uint8)
 
 
 def test_kills_with_the_slash_misread_as_one_are_read_again_with_a_border():
-    reading = ScreenReader(FakeOcr("017", "0/7"), elite_icons=None).read(FRAME)
+    reading = ScreenReader(FakeOcr("017", "0/7"), elite_icons=None, role_icons=NO_ICONS).read(FRAME)
     assert (reading.screen, reading.kills) == (Screen.BATTLE, 0)
 
 
 def test_kills_read_on_the_first_try_are_not_read_again():
     ocr = FakeOcr("3/7", "8/7")
-    reading = ScreenReader(ocr, elite_icons=None).read(FRAME)
+    reading = ScreenReader(ocr, elite_icons=None, role_icons=NO_ICONS).read(FRAME)
     assert (reading.screen, reading.kills, ocr.kills_reads) == (Screen.BATTLE, 3, 1)
+
+
+# ---- 费用 ----
+
+
+def rows_frame():
+    """右下角费用一带每一行的灰度是行号减 400，假文字识别按裁图左上角的灰度认出裁的是哪个位置。"""
+    frame = FRAME.copy()
+    frame[480:570, 1180:1280] = np.arange(80, 170, dtype=np.uint8)[:, None, None]
+    return frame
+
+
+UPPER, LOWER = (screen.COST_REGIONS[k][1] - 400 for k in (0, 1))
+
+
+class CostOcr:
+    """击杀数读成 0/7；费用只在只认数字时作答。answers 依次是每一帧的 {裁图位置: (文字, 把握)}，读完低的位置换下一帧。"""
+
+    def __init__(self, *answers):
+        self.answers = list(answers)
+
+    def __call__(self, image, digits=False):
+        if image.shape[:2] == size(screen.KILLS_REGION):
+            return Text("0/7", 0.95)
+        if not digits or image.shape[:2] != size(screen.COST_REGION):
+            return Text("", 0.0)
+        where = int(image[0, 0, 0])
+        text, score = self.answers[0][where]
+        if where == LOWER:
+            self.answers.pop(0)
+        return Text(text, score)
+
+
+def test_a_single_zero_on_a_lower_cost_counter_is_read_as_a_battle_screen():
+    # 96961 开局：费用一带比常见位置低，常见位置上“0”只露出上半截，读不出；低一些的位置读得出
+    ocr = CostOcr({UPPER: ("0", 0.34), LOWER: ("0", 0.94)})
+    reading = ScreenReader(ocr, elite_icons=None, role_icons=NO_ICONS).read(rows_frame())
+    assert (reading.screen, reading.cost) == (Screen.BATTLE, 0)
+
+
+def test_cost_is_read_where_this_video_shows_it_so_eleven_is_not_taken_for_one():
+    # 86339：常见位置把“11”读成“1”，会被当成一次费用骤降；这个视频里低一些的位置一直更有把握
+    ocr = CostOcr(
+        {UPPER: ("12", 0.97), LOWER: ("12", 0.99)},
+        {UPPER: ("1", 0.92), LOWER: ("11", 0.99)},
+        {UPPER: ("12", 0.97), LOWER: ("12", 0.99)},
+    )
+    reader = ScreenReader(ocr, elite_icons=None, role_icons=NO_ICONS)
+    assert [reader.cost(rows_frame()) for _ in range(3)] == [12, 11, 12]
+
+
+def test_the_usual_cost_position_wins_on_videos_that_show_it_there():
+    # 常见位置的视频：低一些的位置裁掉数字上半截，偶尔读成别的数，也不用它；常见位置这一帧读不出时宁可读不出
+    ocr = CostOcr(
+        {UPPER: ("11", 0.95), LOWER: ("1", 0.90)},
+        {UPPER: ("8", 0.99), LOWER: ("89", 0.88)},
+        {UPPER: ("8", 0.40), LOWER: ("87", 0.94)},
+    )
+    reader = ScreenReader(ocr, elite_icons=None, role_icons=NO_ICONS)
+    assert [reader.cost(rows_frame()) for _ in range(3)] == [11, 8, None]
+
+
+def test_digit_only_decoding_reads_a_lone_zero_but_not_noise():
+    chars = ["", "0", "O", "。", "1"]
+    lone_zero = np.array([[0.9, 0.05, 0.05, 0, 0], [0.05, 0.4, 0.5, 0.05, 0], [0.9, 0.05, 0.05, 0, 0]])
+    assert decode(lone_zero, chars).text == "O"
+    zero = decode(lone_zero, chars, [1, 4])
+    assert zero.text == "0" and zero.score > 0.85
+    # 被遮住的费用：把握分散在各种字符上，只认数字也读不出有把握的数
+    noise = np.array([[0.9, 0.05, 0.05, 0, 0], [0.05, 0.3, 0.1, 0.25, 0.3], [0.9, 0.05, 0.05, 0, 0]])
+    assert decode(noise, chars, [1, 4]).score < 0.5
 
 
 def name_strip(*blocks, dot=None):
@@ -63,3 +151,230 @@ def test_another_element_right_of_the_name_is_left_out():
     """名字右边没有点、相差 24 列的另一块亮色（评估视频里“煌”右边的亮色就隔这么远）不算名字。"""
     text = screen.leading_text(name_strip((7, 30), (54, 140)))
     assert text.shape[1] == (30 + 1 + screen._TEXT_PAD) - (7 - screen._TEXT_PAD)
+
+
+# 合成的信息面板（常见布局的位置，整体下移 dy 像素）：白色块依次是职业图标、名字、等级、技能页签、技能名、技能标签。
+# 名字和技能名涂成约定的灰度，假文字识别按裁图里这两块露出了几行作答：露全了读出整个名字，只露出一部分读出半个。
+NAME_SHADE, SKILL_SHADE = 240, 230
+NAME_ROWS, SKILL_ROWS = (188, 206), (418, 432)
+
+
+def panel_frame(dy, skill=True):
+    img = np.zeros((720, 1280, 3), np.uint8)
+    blocks = [
+        ((100, 165), (20, 80), 255),  # 职业图标
+        (NAME_ROWS, (15, 60), NAME_SHADE),
+        ((217, 242), (60, 110), 255),  # 等级
+        ((385, 399), (100, 140), 255),  # 技能页签
+        *([(SKILL_ROWS, (100, 200), SKILL_SHADE)] if skill else []),
+        ((446, 459), (100, 220), 255),  # 技能标签
+    ]
+    for (y0, y1), (x0, x1), shade in blocks:
+        img[y0 + dy : y1 + dy + 1, x0 : x1 + 1] = shade
+    return img
+
+
+class PanelOcr:
+    def __call__(self, image):
+        for shade, (y0, y1), whole, part in (
+            (NAME_SHADE, NAME_ROWS, "冻河", "冻"),
+            (SKILL_SHADE, SKILL_ROWS, "寒潮", "寒"),
+        ):
+            shown = int((image[..., 0] == shade).any(axis=1).sum())
+            if shown:
+                return Text(whole if shown == y1 - y0 + 1 else part, 0.99)
+        return Text("", 0.0)
+
+
+@pytest.mark.parametrize("dy", range(16))
+def test_name_and_skill_are_read_where_the_panel_actually_is(dy):
+    """有些视频的面板整体偏低：读取区域跟着名字行和技能名行走，名字和技能名都读全。"""
+    reader = ScreenReader(PanelOcr(), elite_icons=lambda frame: (), role_icons=NO_ICONS)
+    panel = reader.panel(panel_frame(dy))
+    assert (panel.name.text, panel.skill.text) == ("冻河", "寒潮")
+    x0, y0, x1, y1 = screen.PANEL_NAME_REGION
+    assert panel.name_region == (x0, y0 + dy, x1, y1 + dy)
+    x0, y0, x1, y1 = screen.PANEL_SKILL_REGION
+    assert panel.skill_region == (x0, y0 + dy, x1, y1 + dy)
+
+
+def test_fixed_regions_are_used_when_no_text_line_is_found():
+    reader = ScreenReader(PanelOcr(), elite_icons=lambda frame: (), role_icons=NO_ICONS)
+    panel = reader.panel(FRAME)
+    assert (panel.name, panel.skill) == (None, None)
+    assert (panel.name_region, panel.skill_region) == (screen.PANEL_NAME_REGION, screen.PANEL_SKILL_REGION)
+
+
+def test_skill_tags_are_not_taken_for_the_skill_name():
+    # 读不出技能名、只有下面的技能标签：技能名退回固定区域，不跟着标签走
+    reader = ScreenReader(PanelOcr(), elite_icons=lambda frame: (), role_icons=NO_ICONS)
+    panel = reader.panel(panel_frame(0, skill=False))
+    assert panel.skill_region == screen.PANEL_SKILL_REGION
+
+
+class ButtonOcr:
+    """开战前画面右下角的按钮读成 button，关卡详情的代号一行读成 code、关卡名读成 name，其他区域什么都读不出。"""
+
+    def __init__(self, button, code="", name=""):
+        self.answers = {
+            size(screen.START_BUTTON_REGION): button,
+            size(screen.PRE_BATTLE_CODE_REGION): code,
+            size(screen.PRE_BATTLE_NAME_REGION): name,
+        }
+
+    def __call__(self, image, digits=False):
+        return Text(self.answers.get(image.shape[:2], ""), 0.95)
+
+
+@pytest.mark.parametrize("button", ["开始突袭", "开始行动"])
+def test_pre_battle_screen_reads_its_start_button(button):
+    reading = ScreenReader(ButtonOcr(button), elite_icons=None, role_icons=NO_ICONS).read(FRAME)
+    assert (reading.screen, reading.start_button) == (Screen.PRE_BATTLE, button)
+
+
+def test_pre_battle_screen_reads_the_stage_it_shows():
+    reading = ScreenReader(
+        ButtonOcr("开始突袭", "容peration ds—ex-4", " 硬纸箱 "), elite_icons=None, role_icons=NO_ICONS
+    ).read(FRAME)
+    assert (reading.pre_battle_code, reading.pre_battle_name) == ("容PERATIONDS-EX-4", "硬纸箱")
+
+
+def test_pre_battle_screen_without_readable_stage_has_none():
+    reading = ScreenReader(ButtonOcr("开始突袭"), elite_icons=None, role_icons=NO_ICONS).read(FRAME)
+    assert (reading.pre_battle_code, reading.pre_battle_name) == (None, None)
+
+
+def test_other_text_in_the_button_corner_is_not_a_pre_battle_screen():
+    reading = ScreenReader(ButtonOcr("我", "OPERATIONDS-EX-4", "硬纸箱"), elite_icons=None, role_icons=NO_ICONS).read(
+        FRAME
+    )
+    assert (reading.screen, reading.start_button, reading.pre_battle_code) == (Screen.TRANSITION, None, None)
+
+
+# ---- 拖卡界面和剩余可放置角色 ----
+
+
+class BattleOcr:
+    """战斗画面：费用 10、击杀数 0/7，信息面板的页签读成 tabs，“剩余可放置角色”一行读成 remaining。"""
+
+    def __init__(self, tabs="", remaining=""):
+        self.answers = {
+            size(screen.COST_REGION): "10",
+            size(screen.KILLS_REGION): "0/7",
+            size(screen.PANEL_TABS_REGION): tabs,
+            size(screen.REMAINING_REGION): remaining,
+        }
+
+    def __call__(self, image, digits=False):
+        return Text(self.answers.get(image.shape[:2], ""), 0.95)
+
+
+@pytest.mark.parametrize(("tabs", "side"), [("特性", True), ("特性 天赋", True), ("技能", True), ("", False)])
+def test_a_panel_with_only_the_trait_tab_is_a_drag_screen(tabs, side):
+    reading = ScreenReader(BattleOcr(tabs), elite_icons=None, role_icons=NO_ICONS).read(FRAME)
+    assert reading.screen == (Screen.BATTLE_SIDE if side else Screen.BATTLE)
+
+
+@pytest.mark.parametrize(
+    ("text", "remaining"), [("剩余可放置角色：7", 7), ("剩杀可放置角色.8", 8), ("剩余可放置角色：", None), ("17", None)]
+)
+def test_remaining_deployable_count_is_read_on_battle_screens(text, remaining):
+    for tabs in ("", "特性"):
+        reading = ScreenReader(BattleOcr(tabs, text), elite_icons=None, role_icons=NO_ICONS).read(FRAME)
+        assert reading.remaining == remaining
+
+
+# ---- 职业图标：待部署区卡片和信息面板 ----
+
+ROLES = ("caster", "drone", "medic", "sniper")
+
+
+@pytest.fixture
+def icons(tmp_path):
+    """合成的职业图标模板：29×24，浅底上的随机黑色方块图案，各职业互不相像。"""
+    rng = np.random.default_rng(7)
+    paths = {}
+    for role in ROLES:
+        blocks = rng.integers(0, 2, (6, 5), dtype=np.uint8)
+        template = np.where(cv2.resize(blocks, (29, 24), interpolation=cv2.INTER_NEAREST) > 0, 30, 210).astype(np.uint8)
+        paths[role] = tmp_path / f"{role}.png"
+        cv2.imwrite(str(paths[role]), template)
+    return paths
+
+
+def template(icons, role):
+    return cv2.imread(str(icons[role]), cv2.IMREAD_GRAYSCALE)
+
+
+COST_SHADE, COUNT_SHADE = 123, 77  # 卡片上费用和数量角标所在位置的灰度，假文字识别按它作答
+
+
+def strip(icons, cards):
+    """合成的待部署区：cards 是 (职业, 图标左上角 x, y, 冷却)；费用和数量角标的位置涂上约定的灰度。"""
+    img = np.full((720, 1280, 3), 40, np.uint8)
+    for role, x, y, cooldown in cards:
+        if cooldown:
+            img[y + 30 : y + 80, x - 20 : x + 76] = (0, 0, 200)
+        img[y - 2 : y + 26, x + 29 : x + 69] = COST_SHADE
+        img[y + 95 : y + 122, x + 45 : x + 90] = COUNT_SHADE
+        img[y : y + 24, x : x + 29] = cv2.cvtColor(template(icons, role), cv2.COLOR_GRAY2BGR)
+    return img
+
+
+class CardOcr:
+    """费用位置读成 5，数量角标读成 X9，其他读不出。"""
+
+    def __call__(self, image, digits=False):
+        shade = float(image.mean())
+        return Text("5" if abs(shade - COST_SHADE) < 2 else "X9" if abs(shade - COUNT_SHADE) < 2 else "", 0.95)
+
+
+def test_cards_are_found_by_their_role_icons_from_left_to_right(icons):
+    # 中间那张卡被选中、抬高了 12 像素，仍在同一排
+    frame = strip(icons, [("medic", 990, 590, False), ("drone", 1097, 578, False), ("caster", 1204, 590, True)])
+    found = RoleIcons(icons).cards(frame)
+    assert [(i.role, i.x, i.y) for i in found] == [("medic", 990, 590), ("drone", 1097, 578), ("caster", 1204, 590)]
+
+
+def test_card_readings_take_cost_count_and_cooldown_from_around_the_icon(icons):
+    frame = strip(icons, [("medic", 1097, 590, False), (DRONE, 1204, 590, True)])
+    cards = ScreenReader(CardOcr(), elite_icons=None, role_icons=RoleIcons(icons)).cards(frame)
+    assert [(c.role, c.cost, c.count, c.cooldown) for c in cards] == [("medic", 5, 9, False), (DRONE, 5, 9, True)]
+    assert all(isinstance(c, Card) and c.box[0] < 1280 for c in cards)
+
+
+def test_no_cards_without_a_role_icon_in_the_bottom_right(icons):
+    assert RoleIcons(icons).cards(FRAME) == []
+
+
+class EdgeIcons(NoIcons):
+    """职业图标认在画面右边缘和下边缘（误检）：费用、数量角标的裁图有一部分或全部在画面外。"""
+
+    def cards(self, frame):
+        return [screen.CardIcon("tank", 1257, 597, 0.8), screen.CardIcon("medic", 1100, 700, 1.0)]
+
+
+def test_card_icons_at_the_frame_edge_leave_cut_off_readings_unread(icons):
+    cards = ScreenReader(CardOcr(), elite_icons=None, role_icons=EdgeIcons()).cards(strip(icons, []))
+    assert [(c.role, c.cost, c.count, c.cooldown) for c in cards] == [
+        ("tank", None, None, None),
+        ("medic", None, None, None),
+    ]
+
+
+def panel_with(icons, role):
+    """信息面板左上角放大 2 倍的白色图标（模板反色、去掉四周的边）。"""
+    img = FRAME.copy()
+    icon = cv2.resize(255 - template(icons, role)[3:-3, 4:-4], None, fx=2.0, fy=2.0, interpolation=cv2.INTER_LINEAR)
+    x0, y0 = screen.PANEL_ICON_REGION[:2]
+    img[y0 + 10 : y0 + 10 + icon.shape[0], x0 + 10 : x0 + 10 + icon.shape[1]] = icon[..., None]
+    return img
+
+
+@pytest.mark.parametrize(("role", "summon"), [(DRONE, True), ("medic", False)])
+def test_summon_icon_on_the_panel_marks_a_summon_panel(icons, role, summon):
+    assert RoleIcons(icons).panel(panel_with(icons, role)) is summon
+
+
+def test_unrecognised_panel_icon_gives_no_reading(icons):
+    assert RoleIcons(icons).panel(FRAME) is None

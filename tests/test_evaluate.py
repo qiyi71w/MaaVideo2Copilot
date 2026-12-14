@@ -3,16 +3,23 @@
 import http.client
 import io
 import json
+import time
 from pathlib import Path
 from typing import Any
 
 import pytest
+from fake_upstream import _phases, gamedata_files, maa_files, protocol_doc
 
-from fake_upstream import protocol_doc
+from maavideo2copilot.analyze.identity import Identifier, symmetric_operators
+from maavideo2copilot.analyze.ocr import Text
+from maavideo2copilot.analyze.screen import PanelText
 from maavideo2copilot.draft import parse_protocol
-from maavideo2copilot.evaluate import Case, ManifestError, Sample, compare, evaluate, prepare
+from maavideo2copilot.evaluate import Case, ManifestError, Sample, compare, evaluate, prepare, summary_lines
 from maavideo2copilot.evaluate import manifest as manifest_module
+from maavideo2copilot.evaluate.compare import InvalidReference, reference_deploys
 from maavideo2copilot.evaluate.run import OutputConflict
+from maavideo2copilot.resources import GAMEDATA, MAA, open_resources
+from maavideo2copilot.resources import upstream as up
 
 PROTOCOL = parse_protocol(protocol_doc("v1"))
 RESOURCES = {"maa": "1" * 40, "gamedata": "2" * 40}
@@ -133,12 +140,95 @@ def test_unique_deletion_counts_deletable_actions_as_pending_hit():
     assert counts(result, "location") == {"correct": 2}
 
 
-def test_several_possible_deletions_is_a_silent_order_error():
-    # 两次一模一样的塔露拉都能删，删哪个都一致。
-    draft = Draft(A, A, B).deletable(0).deletable(1)
+def test_deletions_leaving_the_same_names_count_as_one():
+    # 两次一模一样的塔露拉都带删除候选，删哪一次留下的名字序列都是 [塔露拉, 德克萨斯]：算一种删法。
+    result = compare(Draft(A, A, B).deletable(0).deletable(1).data, reference(A, B), PROTOCOL)
+    assert counts(result, "order") == {"pending_hit": 2}
+    assert result["compared"] is True
+    # 两种删法的格子不同时，按格子也对得上的那一种比较：删掉格子不对的第 1 次。
+    draft = Draft(("塔露拉", [9, 9], "Up"), A, B).deletable(0).deletable(1)
     result = compare(draft.data, reference(A, B), PROTOCOL)
+    assert [p["tool_action"] for p in result["positions"]] == [2, 3]
+    assert counts(result, "location") == {"correct": 2}
+
+
+def test_different_names_left_by_different_deletions_is_a_silent_order_error():
+    # 第 1 次部署的名字是待确认项，候选里有塔露拉；删第 1 次或第 2 次留下的名字序列不同（德克萨斯 / 塔露拉）。
+    draft = Draft(B, A, C).field("/actions/1/name", B[0], A[0]).deletable(0).deletable(1)
+    result = compare(draft.data, reference(A, C), PROTOCOL)
     assert counts(result, "order") == {"silent_error": 1}
     assert result["compared"] is False
+
+
+def test_wrong_tile_only_counts_in_the_tile_field():
+    # 名字和先后都对，第 2 次部署的格子错了，候选里也没有正确的格子；它还带删除候选。
+    draft = Draft(A, ("德克萨斯", [1, 1], "Right")).field("/actions/2/location", [1, 1], [1, 2]).deletable(1)
+    result = compare(draft.data, reference(A, B), PROTOCOL)
+    assert counts(result, "order") == {"pending_hit": 1}
+    assert counts(result, "location") == {"correct": 1, "pending_miss": 1}
+    silent = Draft(A, ("德克萨斯", [1, 1], "Right")).deletable(1)
+    result = compare(silent.data, reference(A, B), PROTOCOL)
+    assert counts(result, "order") == {"pending_hit": 1}
+    assert counts(result, "location") == {"correct": 1, "silent_error": 1}
+
+
+def unread(draft: Draft, deploy: int) -> Draft:
+    """第 deploy 次部署（从 0 数）的名字没有读出来：名字是 null，待确认项没有候选；类别仍是默认的干员。"""
+    draft.data["copilot"]["actions"][deploy + 1]["name"] = None
+    return draft.field(f"/actions/{deploy + 1}/name")
+
+
+@pytest.mark.parametrize("deletable", [False, True], ids=["无删除候选", "有删除候选"])
+def test_unread_name_is_pending_for_operator_and_order(deletable):
+    # 人写作业第 2 次部署的是召唤物 Mon3tr（不在干员表里）；工具没读出名字，类别是默认的干员。
+    truth = reference(A, ("Mon3tr", [4, 4], "Right"))
+    truth["opers"] = truth["opers"][:1]
+    draft = unread(Draft(A, ("Mon3tr", [4, 4], "Right")), 1)
+    if deletable:
+        draft.deletable(1)
+    result = compare(draft.data, truth, PROTOCOL)
+    assert result["compared"] is True
+    assert counts(result, "operator") == {"correct": 1, "pending_miss": 1}
+    # 这次部署带删除候选时也只计一次：名字没读出来，候选里没有正确值。
+    assert counts(result, "order") == {"pending_miss": 1}
+    assert counts(result, "location") == {"correct": 2}
+
+
+def test_swap_around_an_unread_name_is_still_a_silent_order_error():
+    # 人写 [A, B, C]，工具 [B, ?, A]：读出来的 B、A 先后颠倒，中间那次读不出名字不能把它掩盖掉。
+    result = compare(unread(Draft(B, C, A), 1).data, reference(A, B, C), PROTOCOL)
+    assert counts(result, "order") == {"silent_error": 1}
+    assert result["compared"] is True
+    # 读出来的名字先后没错时（[A, ?, C]），只因为读不出名字计待确认。
+    result = compare(unread(Draft(A, B, C), 1).data, reference(A, B, C), PROTOCOL)
+    assert counts(result, "order") == {"pending_miss": 1}
+
+
+def test_ambiguous_deletion_is_not_blamed_on_an_unread_name():
+    # 人写两次塔露拉。工具 [德克萨斯（候选有塔露拉，可删）, ?, 塔露拉（可删）]：就算 ? 是塔露拉，删第 1 次或第 3 次
+    # 都行，留下的名字不同（[?, 塔露拉] / [德克萨斯, ?]），歧义不是读不出名字造成的。
+    a_x, a_y = ("塔露拉", [5, 3], "Up"), ("塔露拉", [5, 5], "Up")
+    draft = Draft(("德克萨斯", [5, 3], "Right"), a_y, a_y).field("/actions/1/name", B[0], A[0])
+    draft = unread(draft.deletable(0).deletable(2), 1)
+    result = compare(draft.data, reference(a_x, a_y), PROTOCOL)
+    assert counts(result, "order") == {"silent_error": 1}
+    assert result["compared"] is False
+    # 歧义只来自读不出的名字时（[?, 塔露拉] 删哪一次都只留下塔露拉），两个带删除候选的部署都计待确认。
+    result = compare(unread(Draft(A, A).deletable(0).deletable(1), 0).data, reference(A), PROTOCOL)
+    assert counts(result, "order") == {"pending_miss": 2}
+    assert result["compared"] is True
+
+
+def test_deletion_search_stays_small_with_many_unread_names():
+    # 人写 24 次塔露拉；工具 16 组 [塔露拉（可删）, ?]：可行的删法很多，名字序列只有一种，应当很快算完。
+    draft = Draft(*[A] * 32)
+    for k in range(16):
+        unread(draft.deletable(2 * k), 2 * k + 1)
+    start = time.monotonic()
+    result = compare(draft.data, reference(*[A] * 24), PROTOCOL)
+    assert time.monotonic() - start < 5
+    assert result["compared"] is True
+    assert counts(result, "order") == {"pending_miss": 32}
 
 
 def test_no_possible_deletion_is_a_silent_order_error_and_skips_other_fields():
@@ -170,6 +260,9 @@ def test_swap_is_a_silent_order_error_even_with_a_deletion_candidate():
 def test_swapped_deploys_are_a_silent_order_error():
     result = compare(Draft(B, A).data, reference(A, B), PROTOCOL)
     assert counts(result, "order") == {"silent_error": 1}
+    # 格子也不同时，两个确定的名字先后颠倒仍是顺序错误。
+    moved = Draft(("德克萨斯", [1, 1], "Right"), ("塔露拉", [2, 2], "Up"))
+    assert counts(compare(moved.data, reference(A, B), PROTOCOL), "order") == {"silent_error": 1}
 
 
 def test_operator_with_correct_candidate_is_pending_hit_not_an_order_error():
@@ -183,18 +276,26 @@ def test_operator_with_correct_candidate_is_pending_hit_not_an_order_error():
         assert counts(result, field) == {"correct": 1}
 
 
-def test_missing_skill_without_its_own_pending_item_is_a_silent_error(tmp_path):
-    # 干员名没有候选：草稿的干员表里没有这次部署的条目，也就没有几技能的待确认项。
-    draft = Draft(A).field("/actions/1/name")
-    draft.data["copilot"]["actions"][1]["name"] = None
+def test_unread_name_leaves_skill_pending_without_the_right_value(tmp_path):
+    # 干员名没有候选：草稿的干员表里没有这次部署的条目，几技能由用户定稿时补上，算待确认、候选里没有正确值。
+    draft = unread(Draft(A), 0)
     draft.data["copilot"]["opers"] = []
     draft.data["generated_opers"] = []
     result = compare(draft.data, reference(A, skills={"塔露拉": 2}), PROTOCOL)
-    assert counts(result, "operator") == {"pending_miss": 1}
-    assert counts(result, "skill") == {"silent_error": 1}
+    assert counts(result, "operator") == counts(result, "skill") == {"pending_miss": 1}
     case = Case(sample("s1"), tmp_path / "s1.mp4", reference(A, skills={"塔露拉": 2}))
     summary = evaluate([case], PROTOCOL, tmp_path / "out", fake_analyze({"s1": draft.data}), RESOURCES)
-    assert summary["zero_silent_errors"] is False
+    assert summary["silent_errors"] == 0
+
+
+def test_missing_skill_of_a_named_deploy_is_still_a_silent_error():
+    # 名字有候选（只是列为待确认项），干员表里却没有这名干员的条目：几技能仍是静默错误。
+    draft = Draft(A).field("/actions/1/name", "塔露拉")
+    draft.data["copilot"]["opers"] = []
+    draft.data["generated_opers"] = []
+    result = compare(draft.data, reference(A, skills={"塔露拉": 2}), PROTOCOL)
+    assert counts(result, "operator") == {"pending_hit": 1}
+    assert counts(result, "skill") == {"silent_error": 1}
 
 
 def fake_analyze(drafts: dict[str, dict[str, Any] | int]):
@@ -341,3 +442,203 @@ def test_truncated_copilot_site_response_is_a_manifest_error(monkeypatch):
     monkeypatch.setattr(manifest_module.urllib.request, "urlopen", lambda *a, **k: Truncated())
     with pytest.raises(ManifestError, match="111915"):
         manifest_module.fetch_copilot(111915)
+
+
+# ---- 人写作业里部署的类别和朝向 ----
+
+
+def unit_reference(name: str, direction_fields: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "stage_name": "act56side_ex04",
+        "opers": [{"name": "塔露拉", "skill": 1, "skill_usage": 0}],
+        "actions": [{"type": "Deploy", "name": name, "location": [5, 3], **direction_fields}],
+    }
+
+
+@pytest.mark.parametrize("fields", [{}, {"direction": None}], ids=["不写", "null"])
+def test_operator_deploy_without_direction_is_rejected(fields):
+    with pytest.raises(InvalidReference, match="没有写朝向"):
+        reference_deploys(unit_reference("塔露拉", fields), PROTOCOL, {"Mon3tr"})
+
+
+@pytest.mark.parametrize("fields", [{}, {"direction": None}, {"direction": "None"}], ids=["不写", "null", "None"])
+def test_summon_deploy_without_direction_compares_as_none(fields):
+    (deploy,) = reference_deploys(unit_reference("Mon3tr", fields), PROTOCOL, {"Mon3tr"})
+    assert deploy.direction == "None" and not deploy.is_operator
+
+
+@pytest.mark.parametrize("units", [{"Mon3tr"}, set()], ids=["召唤物", "不在干员表"])
+def test_role_that_is_not_a_profession_counts_as_unwritten(units):
+    # MAA 只认 8 个职业名，"Token" 当作没写：按名字判断，Mon3tr 是召唤物（或不在干员表里），没写朝向按“无”。
+    (deploy,) = reference_deploys(unit_reference("Mon3tr", {"role": "Token"}), PROTOCOL, units)
+    assert not deploy.is_operator and deploy.skill is None and deploy.direction == "None"
+
+
+@pytest.mark.parametrize("role", ["medic", "MEDIC"])
+def test_profession_role_is_read_as_an_operator(role):
+    copilot = unit_reference("Mon3tr", {"role": role, "direction": "Up"})
+    copilot["opers"].append({"name": "Mon3tr", "skill": 2, "skill_usage": 0})
+    (deploy,) = reference_deploys(copilot, PROTOCOL, {"Mon3tr"})
+    assert deploy.is_operator and deploy.skill == 2
+    with pytest.raises(InvalidReference, match="没有写朝向"):
+        reference_deploys(unit_reference("Mon3tr", {"role": role}) | {"opers": copilot["opers"]}, PROTOCOL, {"Mon3tr"})
+
+
+LANCET = ("Lancet-2", [4, 4], "Right")
+
+
+@pytest.mark.parametrize("skill", [{"skill": 0}, {}], ids=["写 0", "不写"])
+def test_skill_less_operator_is_read_and_its_skill_is_not_compared(skill):
+    truth = reference(A, LANCET)
+    truth["opers"][1] = {"name": "Lancet-2", "skill_usage": 0, **skill}
+    with pytest.raises(InvalidReference, match="Lancet-2 的几技能 skill 不是 1–3"):
+        reference_deploys(truth, PROTOCOL)  # 不知道 Lancet-2 没有技能时，仍按有技能的干员要求 1–3
+    result = compare(Draft(A, LANCET, skills={"Lancet-2": 0}).data, truth, PROTOCOL, skill_less={"Lancet-2"})
+    assert counts(result, "skill") == {"correct": 1}  # 只有塔露拉
+    assert result["positions"][1]["skill"]["result"] == "not_compared"
+    assert counts(result, "operator") == {"correct": 2}
+
+
+def test_skill_less_operator_written_with_a_skill_cannot_be_compared():
+    truth = reference(LANCET)
+    with pytest.raises(InvalidReference, match="Lancet-2 没有技能"):
+        reference_deploys(truth, PROTOCOL, skill_less={"Lancet-2"})
+
+
+# ---- 参照无法核对的字段：标签更正写 null ----
+
+
+def null(pointer: str) -> dict[str, Any]:
+    return {"pointer": pointer, "value": None, "reason": "放下时相邻两格先后出现棋子，画面上分不出手动放的是哪一格"}
+
+
+def test_null_correction_leaves_the_field_uncompared_but_name_and_order_still_count(tmp_path):
+    # 人写作业 [A, B]；先用 /actions 整体换成 [A, C]，再把第 2 次部署（更正后的下标 2）的格子和朝向设为 null。
+    replaced = reference(A, C)["actions"]
+    corrections = [
+        {"pointer": "/actions", "value": replaced, "reason": "视频里第 2 次部署的是冻河"},
+        null("/actions/2/location"),
+        null("/actions/2/direction"),
+    ]
+    labelled = reference(A, B)
+    labelled["opers"].append({"name": "冻河", "skill": 1, "skill_usage": 0})
+    cases = prepare(write_manifest(tmp_path, corrections, labelled), tmp_path / "videos", PROTOCOL)
+    tool = Draft(A, ("冻河", [9, 9], "Down"))  # 格子和朝向都和占位值不同，也不算错
+    result = evaluate(cases, PROTOCOL, tmp_path / "out", fake_analyze({"s1": tool.data}), RESOURCES)
+    entry = result["samples"][0]
+    assert counts(entry, "location") == counts(entry, "direction") == {"correct": 1}
+    assert counts(entry, "operator") == {"correct": 2} and counts(entry, "order") == {"correct": 1}
+    assert entry["positions"][1]["location"] == {"tool": [9, 9], "reference": None, "result": "not_compared"}
+    assert entry["reference_unverifiable"] == result["reference_unverifiable"] == {"location": 1, "direction": 1}
+    assert "参照无法核对、未比较的字段：格子 1 个，朝向 1 个" in summary_lines(result)
+    assert "  s1：格子 1 个，朝向 1 个" in summary_lines(result)
+
+    # 名字仍然比较：工具认成了德克萨斯就是错的；顺序也按名字比较，对调仍是顺序错误。
+    wrong = compare(
+        Draft(A, ("德克萨斯", [9, 9], "Down")).data,
+        cases[0].reference,
+        PROTOCOL,
+        unverifiable=cases[0].sample.unverifiable,
+    )
+    assert counts(wrong, "operator") == {"correct": 1, "silent_error": 1}
+    swapped = compare(
+        Draft(("冻河", [9, 9], "Down"), A).data, cases[0].reference, PROTOCOL, unverifiable=cases[0].sample.unverifiable
+    )
+    assert counts(swapped, "order") == {"silent_error": 1}
+
+
+def test_copilot_without_a_location_is_still_rejected(tmp_path):
+    labelled = reference(A)
+    del labelled["actions"][1]["location"]
+    with pytest.raises(ManifestError, match="格子 location 不是两个整数"):
+        prepare(write_manifest(tmp_path, [], labelled), tmp_path / "videos", PROTOCOL)
+    # 只有标签更正写的 null 才表示无法核对；原文写 null 也照样报错。
+    labelled["actions"][1]["location"] = None
+    with pytest.raises(ManifestError, match="格子 location 不是两个整数"):
+        prepare(write_manifest(tmp_path, [], labelled), tmp_path / "videos", PROTOCOL)
+    cases = prepare(write_manifest(tmp_path, [null("/actions/1/location")], labelled), tmp_path / "videos", PROTOCOL)
+    assert cases[0].sample.unverifiable == {"/actions/1/location"}
+
+
+# 攻击范围旋转对称的干员（塞雷娅）：工具没有问朝向时，朝向不同对执行没有影响，不比较。
+SARIA = ("塞雷娅", [5, 3], "Up")
+SARIA_LEFT = ("塞雷娅", [5, 3], "Left")
+
+
+def test_symmetric_operator_direction_written_without_an_item_is_not_compared(tmp_path):
+    result = compare(Draft(SARIA).data, reference(SARIA_LEFT), PROTOCOL, symmetric={"塞雷娅"})
+    assert counts(result, "direction") == {}
+    assert result["direction_symmetric"] == 1
+    (position,) = result["positions"]
+    assert position["direction"]["result"] == "not_compared" and "旋转下完全相同" in position["direction"]["note"]
+    case = Case(sample("s1"), tmp_path / "s1.mp4", reference(SARIA_LEFT), symmetric=frozenset({"塞雷娅"}))
+    summary = evaluate([case], PROTOCOL, tmp_path / "out", fake_analyze({"s1": Draft(SARIA).data}), RESOURCES)
+    assert summary["direction_symmetric"] == 1 and summary["zero_silent_errors"] is True
+    assert summary["totals"]["direction"]["correct"] == 0
+    assert any("旋转对称" in line and "1 个" in line for line in summary_lines(summary))
+
+
+def test_symmetric_operator_direction_listed_as_an_item_is_still_compared():
+    draft = Draft(SARIA).field("/actions/1/direction", "Up", "Right")
+    result = compare(draft.data, reference(SARIA_LEFT), PROTOCOL, symmetric={"塞雷娅"})
+    assert counts(result, "direction") == {"pending_miss": 1}
+    assert result["direction_symmetric"] == 0
+
+
+def test_direction_of_an_operator_whose_range_turns_is_still_compared():
+    result = compare(Draft(SARIA).data, reference(SARIA_LEFT), PROTOCOL, symmetric=set())
+    assert counts(result, "direction") == {"silent_error": 1}
+    assert result["direction_symmetric"] == 0
+
+
+def test_direction_is_compared_when_the_tool_deployed_someone_else():
+    # 工具认成了冻河（参照是对称的塞雷娅）：名字和朝向都照常比较
+    result = compare(Draft(("冻河", [5, 3], "Up")).data, reference(SARIA_LEFT), PROTOCOL, symmetric={"塞雷娅"})
+    assert counts(result, "operator") == {"silent_error": 1}
+    assert counts(result, "direction") == {"silent_error": 1}
+    assert result["direction_symmetric"] == 0
+
+
+# 朝向是否影响执行：合成的 MAA 单位数据和游戏数据经过真实的 Resources 查询。各干员各精英阶段的攻击范围默认都是
+# 自己和上下左右四格（旋转对称）；只有塞雷娅的技能和天赋也都和朝向无关。
+CROSS, AHEAD = [[0, 0], [1, 0], [-1, 0], [0, 1], [0, -1]], [[0, 0], [1, 0]]
+FACING_CASES = {
+    # 名字: (各精英阶段的 rangeId, 技能各等级 (rangeId, 说明), 天赋各候选 (rangeId, 说明))
+    "塞雷娅": (["cross"] * 3, [(None, "恢复周围友方的生命"), ("cross", "攻击周围的敌人")], [("cross", "防御力提高")]),
+    "后期范围": (["cross"] * 3, [(None, "攻击力提高"), ("ahead", "攻击力提高")], []),  # 只有最后一级技能改用前方范围
+    "天赋范围": (["cross"] * 3, [(None, "攻击力提高")], [("ahead", "攻击力提高")]),
+    "精二不同": (["cross", "cross", "ahead"], [(None, "攻击力提高")], []),
+    "推动": (["cross"] * 3, [(None, "将敌人朝<@ba.kw>部署方向</>推动")], []),  # 说明里有方向，没有单独的范围
+    "身后": (["cross"] * 3, [(None, "攻击力提高")], [(None, "自身身后一格内的友方单位防御力提高")]),
+}
+
+
+@pytest.fixture
+def facing_res(fake):
+    maa, gamedata = maa_files("v1"), gamedata_files("v1")
+    battle = json.loads(maa[up.BATTLE_DATA])
+    chars, skills = json.loads(gamedata[up.CHARACTER_TABLE]), json.loads(gamedata[up.SKILL_TABLE])
+    battle["ranges"].update(cross=CROSS, ahead=AHEAD)
+    for i, (name, (phases, levels, talents)) in enumerate(FACING_CASES.items()):
+        char_id, skill_id = f"char_8{i:02d}_facing", f"sk_facing_{i}"
+        battle["chars"][char_id] = {"name": name, "position": "MELEE", "profession": "TANK", "rangeId": phases}
+        skills[skill_id] = {"levels": [{"name": f"技能{i}", "rangeId": r, "description": d} for r, d in levels]}
+        chars[char_id] = {
+            "name": name,
+            "skills": [{"skillId": skill_id}],
+            "phases": _phases(),
+            "talents": [{"candidates": [{"rangeId": r, "description": d} for r, d in talents]}],
+        }
+    maa[up.BATTLE_DATA] = json.dumps(battle).encode()
+    gamedata[up.CHARACTER_TABLE] = json.dumps(chars).encode()
+    gamedata[up.SKILL_TABLE] = json.dumps(skills).encode()
+    return open_resources(fake.publish(MAA, maa), fake.publish(GAMEDATA, gamedata))
+
+
+def test_draft_and_evaluation_share_the_facing_rule_over_phases_skills_and_talents(facing_res):
+    copilot = reference(*((name, [4, 4], "Up") for name in FACING_CASES), ("新干员", [3, 3], "Up"))
+    assert symmetric_operators(facing_res, copilot) == {"塞雷娅"}
+    identifier = Identifier(facing_res)
+    for i, name in enumerate(FACING_CASES):
+        identity = identifier.identify([PanelText(Text(name, 0.99), Text(f"技能{i}", 0.99), 40, ())] * 3)
+        assert identifier.direction_free(identity, ()) is (name == "塞雷娅"), name

@@ -5,6 +5,11 @@
 - 主判据是菱形箭头：方向选定后，菱形在那个方向的角上出现发亮的箭头。以格心为圆心，在环形区域里分出
   上、右、下、左四个扇区，统计各扇区新增的亮白像素。某个扇区新增得足够多，这一帧才算已经选定方向；
   只用这些帧做多数表决，每帧投给新增最多的扇区（见 _vote）。
+- 方向选定的同时，菱形左角的左上方会出现“拖回中心区域取消”的黑底白字提示，参考帧上没有，一直留到松手
+  （见 prompt_mask）：提示里的像素不计；提示没排除干净、最高的方向主要靠提示旁边的亮白像素时，这个方向的把握
+  最多 prompt_cap。检出了持续出现的提示时，只用提示出现那一帧及以后的帧：之前手指还在菱形中心，没有选方向，
+  这时干员的特效、鼠标指针也会新增亮白像素，不能当作箭头。只闪一下的、或者没检出提示时（例如提示在画面外）
+  照常用全部帧。
 - 交叉验证用攻击范围高亮：干员已知时，把攻击范围按四个方向旋转，投影到侧视机位，统计范围格上新增的
   橙色斜纹。精英化不确定时，可能的各阶段都试，每个方向取得分最高的范围。
 
@@ -52,6 +57,24 @@ class DirectionThresholds:
     conflict_cap: float = 0.5  # 箭头和范围高亮不一致时，各候选的把握最多这么高
     conflict_range: float = 0.4  # 不一致时，范围高亮的方向至少给这么高的把握（低于箭头的方向，箭头为主）
     min_confidence: float = 0.01  # 把握低于它的方向不列为候选
+    # 取消提示：相对参考帧，亮度降到 prompt_value 以下、降幅超过 prompt_drop 的像素是新出现的近黑底色；边长 prompt_window
+    # 的方块里这样的像素占比超过 prompt_density 的位置连成块。块的外接框落在格心周围 prompt_box（左、上、右、下，相对
+    # 格心的像素）里、宽至少 prompt_width、面积至少 prompt_area 的才算提示，再向外扩 prompt_margin 像素盖住文字边缘。
+    # 评估视频上提示在菱形左角的左上方：外接框相对格心约 x -300…-55、y -185…-5。
+    prompt_value: int = 70
+    prompt_drop: int = 40
+    prompt_window: int = 15
+    prompt_density: float = 0.3
+    prompt_box: tuple[int, int, int, int] = (-360, -230, -40, 20)
+    prompt_width: int = 60
+    prompt_area: int = 1500
+    prompt_margin: int = 4
+    # 提示出现以后一直留到松手：从某一帧起，之后至少 prompt_persist 的帧上都有提示，才算方向在这一帧已经选定
+    prompt_persist: float = 0.75
+    # 最高方向扇区里新增的亮白像素，有 prompt_overlap 以上落在提示外 prompt_near 像素之内时，把握最多 prompt_cap
+    prompt_near: int = 20
+    prompt_overlap: float = 0.5
+    prompt_cap: float = 0.5
 
 
 DEFAULT_DIRECTION_THRESHOLDS = DirectionThresholds()
@@ -84,15 +107,56 @@ def _sectors(
     return {d: inside & (((angle - 90 * k + 45) % 360) < 90) for k, d in enumerate(DIRECTIONS)}
 
 
+def prompt_mask(
+    frame: np.ndarray,
+    reference: np.ndarray,
+    center: tuple[float, float],
+    thresholds: DirectionThresholds = DEFAULT_DIRECTION_THRESHOLDS,
+) -> np.ndarray:
+    """取消提示（“拖回中心区域取消”，黑底白字）所在的区域：参考帧上没有、这一帧上新出现的大片近黑底色，只认菱形
+    左角左上方的那一块（prompt_box），向外扩一点。画面别处变暗（特效、遮挡）不算。"""
+    value = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)[..., 2].astype(np.int16)
+    before = cv2.cvtColor(reference, cv2.COLOR_BGR2HSV)[..., 2].astype(np.int16)
+    dark = ((value < thresholds.prompt_value) & (before - value > thresholds.prompt_drop)).astype(np.float32)
+    k = thresholds.prompt_window
+    region = (cv2.boxFilter(dark, -1, (k, k)) > thresholds.prompt_density).astype(np.uint8)
+    count, labels, stats, _ = cv2.connectedComponentsWithStats(region)
+    left, top, right, bottom = thresholds.prompt_box
+    keep = np.zeros(count, bool)
+    for i, (x, y, w, h, area) in enumerate(stats[1:], 1):
+        dx0, dy0, dx1, dy1 = x - center[0], y - center[1], x + w - center[0], y + h - center[1]
+        inside = left <= dx0 and top <= dy0 and dx1 <= right and dy1 <= bottom
+        keep[i] = inside and w >= thresholds.prompt_width and area >= thresholds.prompt_area
+    m = 2 * thresholds.prompt_margin + 1
+    return cv2.dilate(keep[labels].astype(np.uint8), np.ones((m, m), np.uint8)) > 0
+
+
+def _arrow_pixels(
+    frame: np.ndarray, reference: np.ndarray, center: tuple[float, float], thresholds: DirectionThresholds
+) -> tuple[dict[Direction, float], dict[Direction, float], int]:
+    """各扇区相对参考帧新增的亮白像素数（不含取消提示里的）、其中落在提示旁边 prompt_near 像素之内的数量，
+    以及取消提示的面积。"""
+    delta = np.clip(bright_mask(frame, thresholds) - bright_mask(reference, thresholds), 0, 1)
+    prompt = prompt_mask(frame, reference, center, thresholds)
+    delta[prompt] = 0
+    m = 2 * thresholds.prompt_near + 1
+    near = cv2.dilate(prompt.astype(np.uint8), np.ones((m, m), np.uint8)) > 0
+    sectors = _sectors(frame.shape, center, thresholds.ring)
+    return (
+        {d: float(delta[s].sum()) for d, s in sectors.items()},
+        {d: float(delta[s & near].sum()) for d, s in sectors.items()},
+        int(prompt.sum()),
+    )
+
+
 def arrow_scores(
     frame: np.ndarray,
     reference: np.ndarray,
     center: tuple[float, float],
     thresholds: DirectionThresholds = DEFAULT_DIRECTION_THRESHOLDS,
 ) -> dict[Direction, float]:
-    """各扇区相对参考帧新增的亮白像素数。"""
-    delta = np.clip(bright_mask(frame, thresholds) - bright_mask(reference, thresholds), 0, 1)
-    return {d: float(delta[m].sum()) for d, m in _sectors(frame.shape, center, thresholds.ring).items()}
+    """各扇区相对参考帧新增的亮白像素数，取消提示里的不计。"""
+    return _arrow_pixels(frame, reference, center, thresholds)[0]
 
 
 def rotate(offset: Offset, direction: Direction) -> Offset:
@@ -179,9 +243,13 @@ def judge_direction(
 ) -> DirectionJudgement:
     """reference 是参考帧，frames 是之后朝向选择 UI 仍在的各帧；center 是格心在侧视机位下的位置。
     ranges 是干员可能的攻击范围（各精英阶段），干员不确定或没有格子（tile 为 None）时为空，只看箭头。"""
-    chosen, shares, pixels = [], [], []
-    for k, frame in enumerate(frames):
-        scores = arrow_scores(frame, reference, center, thresholds)
+    readings = [_arrow_pixels(frame, reference, center, thresholds) for frame in frames]
+    present = [area > 0 for _, _, area in readings]
+    start = next(
+        (k for k in range(len(present)) if present[k] and np.mean(present[k:]) >= thresholds.prompt_persist), 0
+    )
+    chosen, shares, pixels, near = [], [], [], []
+    for k, (scores, close, _) in enumerate(readings[start:], start):
         if max(scores.values()) < thresholds.chosen:
             continue
         clean = {d: max(0.0, s - thresholds.noise) for d, s in scores.items()}
@@ -189,11 +257,16 @@ def judge_direction(
         chosen.append(k)
         shares.append({d: s / total for d, s in clean.items()})
         pixels.append(scores)
+        near.append(close)
     if not chosen:
         return DirectionJudgement((), (), {}, None)
 
     confidence = _vote(shares)
     top = next(iter(confidence))
+    # 最高方向的证据主要贴着取消提示（提示没排除干净）：不让它直接写定
+    beside = sum(c[top] for c in near) / max(1.0, sum(p[top] for p in pixels))
+    if beside >= thresholds.prompt_overlap:
+        confidence[top] = min(confidence[top], thresholds.prompt_cap)
     range_dir = None
     if ranges and tile is not None:
         per_frame = [range_scores(frames[k], reference, tile, side, ranges, thresholds) for k in chosen]

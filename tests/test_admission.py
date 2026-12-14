@@ -8,11 +8,12 @@ from maavideo2copilot.analyze.admission import (
     AdmissionFrame,
     Battle,
     BattleChoiceNeeded,
+    SuspectedCut,
     admit,
     battle_list,
     split_battles,
 )
-from maavideo2copilot.analyze.screen import Screen
+from maavideo2copilot.analyze.screen import Card, Screen
 from maavideo2copilot.analyze.video import UnsupportedVideo
 
 B, SIDE, T, S, O = Screen.BATTLE, Screen.BATTLE_SIDE, Screen.TRANSITION, Screen.SETTLEMENT, Screen.OTHER
@@ -75,10 +76,24 @@ def test_video_starting_mid_battle_is_rejected_as_missing_opening():
     assert "击杀数是 7" in str(e.value)
 
 
-def test_operators_on_field_at_first_battle_frame_mean_missing_opening_even_with_zero_kills():
+def test_detector_box_at_first_battle_frame_does_not_reject_when_the_opening_title_was_read():
+    # 开场淡入的暗帧上检测器误框出 1 个“干员”；开场标题证明拍到了开局
     seq = frames((T, 10), (B, 40), (S, 5))
+    assert admit(seq, lambda k: 1) == Battle(10, 50)
+
+
+def test_operators_on_field_without_opening_title_mean_missing_opening_even_with_zero_kills():
+    seq = frames((T, 10, {"title": None}), (B, 40), (S, 5))
     with pytest.raises(UnsupportedVideo, match="场上检测到 1 名干员"):
         admit(seq, lambda k: 1)
+
+
+def test_nonzero_kills_with_opening_title_still_mean_missing_opening():
+    seq = frames((T, 10), (B, 40, {"kills": 3}), (S, 5))
+    with pytest.raises(UnsupportedVideo, match="没拍到对局开局") as e:
+        admit(seq, lambda k: 1)
+    assert "击杀数是 3；开局时应该是 0" in str(e.value)
+    assert "干员" not in str(e.value)
 
 
 def test_operators_are_counted_on_the_first_battle_frame():
@@ -99,10 +114,14 @@ def test_sudden_change_in_battle_is_a_jump_cut():
     assert "费用从 10 变成 16" in str(e.value)
 
 
-def test_sudden_change_with_several_kills_at_once_is_a_jump_cut():
+def test_sudden_change_with_several_kills_at_once_is_a_possible_cut_not_a_jump_cut():
+    # 连杀加画面突变：可能是剪掉了一段，也可能是技能或召唤物爆炸。不拒收，在那个位置列一个核对型待确认项。
     seq = at(frames((T, 10), (B, 30), (B, 30, {"kills": 3}), (S, 5)), 40, change=12.0)
-    with pytest.raises(UnsupportedVideo, match="击杀数从 0 变成 3"):
-        admit(seq, no_operators)
+    battle = admit(seq, no_operators)
+    assert (battle.first, battle.end) == (10, 70)
+    (suspect,) = battle.cuts
+    assert (suspect.before, suspect.after) == (39, 40)
+    assert "0:07.8–0:08.0" in suspect.note and "击杀数从 0 变成 3" in suspect.note
 
 
 @pytest.mark.parametrize(
@@ -185,9 +204,80 @@ def test_kills_jumping_by_dozens_and_staying_up_is_a_mass_kill_not_a_misread():
     assert admit(mass_kill(), no_operators) == Battle(10, 70)
 
 
-def test_sudden_change_with_a_mass_kill_still_counts_the_kills_as_a_hud_break():
-    with pytest.raises(UnsupportedVideo, match="击杀数从 6 变成 50"):
-        admit(at(mass_kill(), 30, change=12.0), no_operators)
+def test_sudden_change_with_a_mass_kill_is_a_possible_cut():
+    (suspect,) = admit(at(mass_kill(), 30, change=12.0), no_operators).cuts
+    assert suspect == SuspectedCut(29, 30, suspect.note) and "击杀数从 6 变成 50" in suspect.note
+
+
+def test_kills_jump_with_the_cost_out_of_step_is_still_a_jump_cut():
+    seq = hud_jump(at(frames((T, 10), (B, 30), (B, 30, {"kills": 3}), (S, 5)), 40, change=12.0), 40)
+    with pytest.raises(UnsupportedVideo, match="费用从 10 变成 16"):
+        admit(seq, no_operators)
+
+
+# ---- 费用变少：有没有部署的迹象 ----
+
+CARDS = (Card("drone", 5, 3, False, (0, 0, 0, 0)), Card("medic", 12, None, False, (0, 0, 0, 0)))
+PLACED = (Card("drone", 5, 2, False, (0, 0, 0, 0)), Card("medic", 12, None, False, (0, 0, 0, 0)))
+
+
+def cost_drop(drag=False, after_cards=CARDS, remaining=(None, None)):
+    """第 47 帧（9.4 秒）画面整体突变，费用从 10 降到 5。drag 为真时 8.0–8.4 秒是拖卡界面，比突变早 0.8 秒以上，
+    不在画面状态能解释突变的半秒以内；after_cards 是突变后的待部署区，remaining 是突变前后的剩余可放置角色。"""
+    before = {"cards": CARDS, "remaining": remaining[0]}
+    seq = frames(
+        (T, 10),
+        (B, 30, before),
+        (SIDE if drag else B, 3, before),
+        (B, 4, before),
+        (B, 23, {"cost": 5, "cards": after_cards, "remaining": remaining[1]}),
+        (S, 5),
+    )
+    return at(seq, 47, change=12.0)
+
+
+def test_cost_drop_without_any_sign_of_a_deploy_is_a_jump_cut():
+    with pytest.raises(UnsupportedVideo, match="费用从 10 变成 5，读数里却没有拖卡界面"):
+        admit(cost_drop(), no_operators)
+
+
+@pytest.mark.parametrize(
+    "signs",
+    [
+        {"drag": True, "after_cards": PLACED},
+        {"after_cards": PLACED},
+        {"remaining": (7, 6)},
+    ],
+    ids=["drag-and-card-count", "card-count-only", "remaining-down-one"],
+)
+def test_cost_drop_with_signs_of_a_deploy_is_not_a_jump_cut(signs):
+    # 扫描可能没拍到很快的拖卡：待部署区那张卡少了一张、或者剩余可放置角色减 1，单独也算部署的迹象。
+    battle = admit(cost_drop(**signs), no_operators)
+    assert (battle.first, battle.end, battle.cuts) == (10, 70, ())
+
+
+# ---- 黑场 ----
+
+
+def test_blackout_inside_a_battle_with_the_cost_out_of_step_is_a_jump_cut():
+    # 战斗中间画面变黑又恢复（1 秒，不切开对局），费用一下子多了 20：剪掉了一段。
+    seq = frames((T, 10), (B, 30), (O, 1), (T, 3, {"title": None}), (B, 30, {"cost": 30}), (S, 5))
+    with pytest.raises(UnsupportedVideo, match="0:07.8–0:08.8 之间画面变黑又恢复.*费用从 10 变成 30"):
+        admit(seq, no_operators)
+
+
+def test_blackout_inside_a_battle_with_kills_jumping_is_a_possible_cut():
+    seq = frames((T, 10), (B, 30), (O, 1), (T, 3, {"title": None}), (B, 30, {"kills": 17}), (S, 5))
+    (suspect,) = admit(seq, no_operators).cuts
+    assert (suspect.before, suspect.after) == (39, 44)
+    assert "击杀数从 0 变成 17" in suspect.note
+
+
+def test_unreadable_hud_without_a_blackout_is_not_compared_across():
+    # 技能特效挡住了 HUD：中间没有黑场，前后读数不比较。
+    seq = frames((T, 10), (B, 30), (O, 3), (B, 30, {"kills": 5}), (S, 5))
+    battle = admit(seq, no_operators)
+    assert battle.cuts == ()
 
 
 def test_kills_going_back_right_after_a_brief_rise_is_still_a_jump_cut():
@@ -273,6 +363,50 @@ def test_choosing_a_battle_that_does_not_exist_lists_the_battles():
 def test_video_without_battle_screens_is_unsupported():
     with pytest.raises(UnsupportedVideo, match="没有识别到对局"):
         admit(frames((T, 10), (O, 10)), no_operators)
+
+
+# ---- 按关卡标题切分 ----
+
+
+def stages_cut_together(gap=(), title_on_battle=True):
+    """两关剪在一起：第一关打到击杀数 7，下一关的开场标题叠在战斗画面上（第 50、51 帧），画面整体突变，击杀数归零。
+    gap 是两关之间的一小段转场，title_on_battle 为假时标题只出现在这段转场上。"""
+    title = {"title": "DS-EX-5"} if title_on_battle else {}
+    seq = frames(
+        (T, 10),
+        (B, 20),
+        (B, 20, {"kills": 7}),
+        *gap,
+        (B, 2, title),
+        (B, 28),
+        (S, 5),
+    )
+    return at(seq, 50 + sum(n for _, n, *_ in gap), change=25.0)
+
+
+def test_stage_title_over_the_battle_screen_starts_a_new_battle():
+    assert split_battles(stages_cut_together()) == [Battle(10, 49), Battle(50, 80)]
+    with pytest.raises(BattleChoiceNeeded) as e:
+        admit(stages_cut_together(), no_operators)
+    # 切换处击杀数从 7 归零、画面整体突变，两个对局都不算跳剪
+    assert [(b.start, b.end, b.problem) for b in e.value.battles] == [(2.0, 9.8, None), (10.0, 16.0, None)]
+
+
+def test_stage_title_on_a_short_transition_before_the_next_stage_starts_a_new_battle():
+    # 两关之间只隔着 0.8 秒的黑场（不到切开对局的中断），标题读在黑场上。
+    seq = stages_cut_together(gap=((T, 4, {"title": "DS-EX-5"}),), title_on_battle=False)
+    assert split_battles(seq) == [Battle(10, 49), Battle(54, 84)]
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [{"kills": 0}, {"kills": 7}],
+    ids=["kills-never-rose", "kills-not-reset"],
+)
+def test_code_like_text_read_mid_battle_does_not_split_it(fields):
+    # 战斗中偶尔把画面上的字读成关卡代号：击杀数没有归零，不切开。
+    seq = frames((T, 10), (B, 20, fields), (B, 1, {**fields, "title": "1-2"}), (B, 20, fields), (S, 5))
+    assert split_battles(seq) == [Battle(10, 51)]
 
 
 # ---- 评审修复 ----

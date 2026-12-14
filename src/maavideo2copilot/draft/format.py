@@ -1,15 +1,21 @@
 """草稿的 JSON 格式（版本 1）。用户手工编辑的就是这份 JSON，字段说明见 docs/draft.md。"""
 
-from typing import Any, Literal, TypedDict
+from typing import Any, Literal, NotRequired, TypedDict
 
 FORMAT_VERSION = 1
 
-# 待确认项的两种类型。
+# 待确认项的四种类型。
 FIELD = "field"  # 指向作业里的一个字段，候选是这个字段可能的取值
 ACTION = "action"  # 指向整个动作，候选只有保留和删除；不改作业内容
+CATEGORY = "category"  # 指向一个部署动作，候选是单位的类别（observation.UnitKind 的取值）：干员、召唤物或关卡装置
+# 核对型：指向两个动作之间的位置（/actions/N 指第 N 个动作之前），这里可能剪掉了一段、少了动作。候选是没有漏掉和
+# 已补上；补上时把漏掉的动作写进这一项的 actions，定稿处理完其他待确认项以后插到这个位置。
+REVIEW = "review"
 
 KEEP = "keep"
 DELETE = "delete"
+NONE_MISSING = "none_missing"
+INSERTED = "inserted"
 
 # 工具生成的干员表条目带 "generated": true，定稿写出作业时去掉。
 GENERATED = "generated"
@@ -29,11 +35,12 @@ class CandidateJSON(TypedDict):
 class PendingJSON(TypedDict):
     id: str
     pointer: str  # 作业内的 JSON Pointer，按草稿里的原始位置
-    kind: Literal["field", "action"]
+    kind: Literal["field", "action", "category", "review"]
     reason: str
     candidates: list[CandidateJSON]
     evidence: list[EvidenceJSON]
     chosen: Any  # 初始为 null，由人填写
+    actions: NotRequired[list[Any]]  # 只有核对型有：补上的动作，写法同作业里的动作，初始为空
 
 
 class BattleJSON(TypedDict):
@@ -49,6 +56,19 @@ class SourceJSON(TypedDict):
     up: str | None
 
 
+class DifficultyBasisJSON(TypedDict):
+    note: str  # 难度的依据，例如“拍到了“开始突袭”的画面”
+    evidence: list[EvidenceJSON]  # 开战前画面；没拍到或由参数指定时为空
+
+
+class HintJSON(TypedDict):
+    """提示：不阻止定稿的说明，例如同名冲突时 MAA 可能拖错卡。不写进作业。"""
+
+    id: str  # 如 h1
+    pointer: str  # 作业内的 JSON Pointer，指向提示涉及的动作（按草稿里的原始位置）
+    message: str
+
+
 class ResourcesJSON(TypedDict):
     maa: str  # 完整提交 SHA
     gamedata: str
@@ -59,6 +79,9 @@ class DraftJSON(TypedDict):
     copilot: dict[str, Any]  # MAA 作业协议的结构；生成的干员表条目另带 GENERATED 标记
     pending: list[PendingJSON]
     source: SourceJSON
+    difficulty_basis: DifficultyBasisJSON  # copilot.difficulty 的依据，供报告使用
     resources: ResourcesJSON
     generated_opers: list[str]  # 生成的干员表条目的干员名，依次对应 copilot.opers 最前面的条目
     evidence: list[list[EvidenceJSON]]  # 下标与 copilot.actions 的原始下标一致
+    unit_kinds: list[str | None]  # 每个动作部署的单位类别（UnitKind 的取值），不是部署动作时为 None；下标同上
+    hints: list[HintJSON]  # 提示列表

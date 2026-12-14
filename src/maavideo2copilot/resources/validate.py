@@ -38,12 +38,7 @@ def _table(path: Path, what: str) -> dict[str, Any]:
 
 
 def _is_plain_filename(name: Any) -> bool:
-    return (
-        isinstance(name, str)
-        and name not in ("", ".", "..")
-        and "/" not in name
-        and "\\" not in name
-    )
+    return isinstance(name, str) and name not in ("", ".", "..") and "/" not in name and "\\" not in name
 
 
 def stage_index(path: Path) -> None:
@@ -81,9 +76,7 @@ def battle_data(path: Path) -> None:
     _check(isinstance(ranges, dict) and len(ranges) > 0, "干员数据缺少攻击范围表")
     for char in chars.values():
         _check(
-            isinstance(char, dict)
-            and isinstance(char.get("name"), str)
-            and isinstance(char.get("rangeId"), list),
+            isinstance(char, dict) and isinstance(char.get("name"), str) and isinstance(char.get("rangeId"), list),
             "干员数据的条目缺少字段",
         )
 
@@ -115,6 +108,35 @@ def char_patch_table(path: Path) -> None:
 def skill_table(path: Path) -> None:
     for skill in _table(path, "技能表").values():
         _check(isinstance(skill, dict) and isinstance(skill.get("levels"), list), "技能表的条目缺少字段")
+
+
+def _is_token_entry(entry: Any, positioned: bool) -> bool:
+    if not (isinstance(entry, dict) and isinstance(entry.get("inst"), dict)):
+        return False
+    if not isinstance(entry["inst"].get("characterKey"), str):
+        return False
+    position = entry.get("position")
+    return not positioned or (
+        isinstance(position, dict) and all(isinstance(position.get(k), int) for k in ("row", "col"))
+    )
+
+
+def level(path: Path) -> None:
+    data = _json(path)
+    _check(isinstance(data, dict), "单关文件不是 JSON 对象")
+    map_data = data.get("mapData")
+    _check(
+        isinstance(map_data, dict) and isinstance(map_data.get("map"), list) and len(map_data["map"]) > 0,
+        "单关文件缺少地图",
+    )
+    predefines = data.get("predefines")
+    _check(predefines is None or isinstance(predefines, dict), "单关文件的 predefines 不是对象")
+    for key, positioned in (("tokenCards", False), ("tokenInsts", True)):
+        entries = (predefines or {}).get(key) or []
+        _check(
+            isinstance(entries, list) and all(_is_token_entry(e, positioned) for e in entries),
+            f"单关文件的 {key} 条目缺少字段",
+        )
 
 
 def onnx_model(path: Path) -> None:

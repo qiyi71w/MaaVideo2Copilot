@@ -4,11 +4,19 @@
 
 - 对局切分：候选对局从转场后（或视频开头、结算之后）的第一个战斗帧开始，到结算为止；没有结算画面时到最后一个
   战斗帧。战斗画面之间隔着转场、而且中断超过 _BREAK 秒，才算另一个对局，读数偶尔失败的一两帧不会把对局切开。
-- 开局检查：候选对局的第一个战斗帧上击杀数必须是 0、场上必须没有干员，开场标题里要读到关卡代号。
-- 跳剪：常规机位下，一帧的整体差异分数远高于前后正常画面的水平，同时 HUD 读数断开（见 _hud_break），而且不能用
-  画面状态变化解释：前后 _MARGIN 秒内没有侧视机位（机位切换、拖卡界面）或暂停，不在对局开头的淡入里，也不在对局
-  结束以后（倍速按钮变暗，“任务完成”横幅滑入，转入结算）；或者击杀数回退。只有画面突变、HUD 读数连续的，是技能
-  特效、弹窗一类，不算跳剪。费用跳涨不单独算依据，技能也会立即回费。击杀数先去掉误读（见 _without_kills_misreads）。
+  连续几关剪在一起时，战斗画面上出现下一关的开场标题、击杀数归零的地方也切开（见 _next_stage）。
+- 开局检查：候选对局的第一个战斗帧上击杀数必须是 0。这一帧附近读到了开场关卡标题时，标题本身就证明拍到了开局，
+  不再看检测框；没读到标题时，还要求场上没有干员（见 opening_problem）。
+- 跳剪：常规机位下，一帧的整体差异分数远高于前后正常画面的水平，或者画面变黑又恢复（见 _previous），即画面整体
+  突变，而且不能用画面状态变化解释：
+  前后 _MARGIN 秒内没有侧视机位（机位切换、拖卡界面）或暂停，不在对局开头的淡入里，也不在对局结束以后（倍速按钮
+  变暗，“任务完成”横幅滑入，转入结算）。这样的突变按 HUD 读数分两种（见 _sudden_changes）：
+  - 强依据，拒收：费用对不上，即一次涨至少 _HUD_JUMP 点（自然回费在相邻扫描帧之间通常不超过 1 点），或者变少了、
+    读数里却没有部署的迹象（见 _deployed）；另外，击杀数回退也是强依据。
+  - 弱依据，不拒收：费用接得上，击杀数一次涨至少 _HUD_JUMP 个。技能、召唤物爆炸也会这样，认不出来，所以只在那个
+    位置列一个核对型待确认项（见 SuspectedCut）。
+  只有画面突变、HUD 读数连续的，是技能特效、弹窗一类，不算跳剪。费用跳涨不单独算依据，技能也会立即回费。
+  击杀数先去掉误读（见 _without_kills_misreads）。
 """
 
 import itertools
@@ -17,7 +25,8 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 from typing import Protocol, TypeVar
 
-from maavideo2copilot.analyze.screen import BATTLE_SCREENS, Screen
+from maavideo2copilot.analyze.deploy import Sample, card_change, remaining_change
+from maavideo2copilot.analyze.screen import BATTLE_SCREENS, Card, Screen
 from maavideo2copilot.analyze.video import UnsupportedVideo
 
 _BREAK = 1.0  # 两个对局之间的中断（含转场）要超过这么长（秒）
@@ -27,10 +36,16 @@ _FLOOR = 1.0  # 正常画面差异水平的下限，免得近乎静止的画面�
 _JUMP_RATIO = 4.0  # 整体差异分数至少是正常水平的这么多倍，才算突变
 _JUMP_MIN = 5.0  # 整体差异分数至少这么大（逐像素灰度差的平均值），才算突变
 _HUD_JUMP = 2  # 突变前后费用或击杀数一次至少涨这么多，才算 HUD 读数断开
+# 部署的迹象（见 _deployed）：拖卡界面最晚在费用变少前多久结束；变少前、后各取多长时间的待部署区卡片和
+# “剩余可放置角色”读数。与 deploy.py 找拖卡界面、确认部署时用的时长相同。
+_DRAG_GAP = 1.0
+_CARDS_BEFORE = 3.0
+_CARDS_AFTER = 4.0
+_COUNTDOWN_GAP = 0.5  # 费用递减动画中相邻两次读数最长的间隔（秒），降幅按动画走完以后的读数算
 _MISREAD = 1.0  # 击杀数读数变大以后这么多秒内，又连续两次读到同一个更小的值，变大的这段读数算误读（秒）
 _PAUSE_LEVEL = 0.75  # 常规机位画面的亮度低于本对局中位数的这个比例，算暂停变暗
 _EXPLAINING = (Screen.BATTLE_SIDE, Screen.PAUSE)  # 能解释画面突变的画面状态：机位切换、拖卡界面、暂停
-TITLE_AFTER_START = 3.0  # 对局开始后还在读关卡标题的时长（秒），标题会叠在战斗画面上淡出
+TITLE_AFTER_START = 3.0  # 对局开始后开场标题还叠在战斗画面上的时长（秒），标题会在战斗画面上淡出
 # 同一段开场标题相邻两次读数之间最长的空档（秒）。开场标题每个扫描帧都能读出（误读也算读数），
 # 选关画面和开场之间隔着编队界面和黑场，空档远大于这个值。
 _TITLE_GAP = 1.0
@@ -90,16 +105,31 @@ class AdmissionFrame:
     change: float = 0.0  # 整体差异分数：与上一个扫描帧之间，相邻两帧逐像素灰度差平均值的最大值
     operators: int | None = None  # 场上检测到的干员数量；只在候选对局的第一个战斗帧上检测
     level: float | None = None  # 常规机位画面战场中央的平均灰度，用来标出暂停
-    title: str | None = None  # 读到的关卡代号，只在开场前后读
+    title: str | None = None  # 读到的关卡代号
     speed_active: bool | None = None  # 常规机位上倍速按钮可点；对局结束后按钮变暗，读不出按钮时为 None
+    remaining: int | None = None  # “剩余可放置角色”
+    cards: tuple[Card, ...] | None = None  # 待部署区的卡片，只在常规机位读
+
+
+@dataclass(frozen=True)
+class SuspectedCut:
+    """可能剪掉了一段的位置，草稿里列为核对型待确认项：观测序列第 before、after 帧之间画面整体突变、击杀数一下子
+    多了 _HUD_JUMP 个以上，费用接得上，又没有画面状态变化可以解释。认不出技能释放和召唤物爆炸，它们造成的这种画面
+    也会列出来。"""
+
+    before: int
+    after: int
+    note: str  # 给用户看的说明
 
 
 @dataclass(frozen=True)
 class Battle:
-    """候选对局：first 是第一个战斗帧、end 是结算画面（没有时为最后一个战斗帧）在观测序列里的位置。"""
+    """候选对局：first 是第一个战斗帧、end 是结算画面（没有时为最后一个战斗帧）在观测序列里的位置。
+    cuts 是准入时在这个对局里找到的可能剪掉了一段的位置（admit 填写）。"""
 
     first: int
     end: int
+    cuts: tuple[SuspectedCut, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -126,7 +156,8 @@ def clock(seconds: float) -> str:
 
 
 def split_battles(frames: Sequence[AdmissionFrame]) -> list[Battle]:
-    """把观测序列切分成候选对局。"""
+    """把观测序列切分成候选对局：在转场（中断超过 _BREAK 秒）和结算处切开，战斗画面上出现下一关的开场标题时
+    也切开（见 _next_stage）。"""
     battles: list[Battle] = []
     first = last = None  # 当前对局的第一个、最后一个战斗帧
     transition = False  # 当前对局最后一个战斗帧之后出现过转场
@@ -135,6 +166,9 @@ def split_battles(frames: Sequence[AdmissionFrame]) -> list[Battle]:
             if first is not None and transition and seconds(f.time - frames[last].time) > _BREAK:
                 battles.append(Battle(first, last))
                 first = None
+            elif first is not None and (start := _next_stage(frames, first, k)) is not None:
+                battles.append(Battle(first, max(j for j in range(first, start) if frames[j].screen in BATTLE_SCREENS)))
+                first = start
             if first is None:
                 first = k
             last, transition = k, False
@@ -147,6 +181,35 @@ def split_battles(frames: Sequence[AdmissionFrame]) -> list[Battle]:
     if first is not None:
         battles.append(Battle(first, last))
     return battles
+
+
+def _next_stage(frames: Sequence[AdmissionFrame], first: int, k: int) -> int | None:
+    """连续几关剪在一起、下一关的开场标题直接叠在战斗画面上（或者只隔着一小段黑场）时，下一关第一个战斗帧的位置；
+    不是时返回 None。
+
+    第 k 帧是战斗画面、击杀数是 0，离当前对局开始已经超过 TITLE_AFTER_START 秒（不是当前对局自己的开场标题）；
+    这一帧、或者紧挨在它前面的转场画面上 _TITLE_GAP 秒内读到了关卡代号；而且击杀数归零了：往前连着的击杀数为 0 的
+    战斗帧（不超过 _TITLE_GAP 秒，下一关的画面可能比标题早出现一两帧）之前，当前对局最后一次读到的击杀数大于 0。
+    要求击杀数归零，免得战斗中偶尔把画面上的字读成关卡代号就切开。"""
+    f = frames[k]
+    if f.kills != 0 or seconds(f.time - frames[first].time) <= TITLE_AFTER_START:
+        return None
+    gap = itertools.takewhile(lambda j: frames[j].screen not in BATTLE_SCREENS, range(k - 1, first, -1))
+    if not any(frames[j].title is not None and seconds(f.time - frames[j].time) <= _TITLE_GAP for j in (k, *gap)):
+        return None
+    start = k
+    while (
+        start - 1 > first
+        and frames[start - 1].screen in BATTLE_SCREENS
+        and frames[start - 1].kills == 0
+        and seconds(f.time - frames[start - 1].time) <= _TITLE_GAP
+    ):
+        start -= 1
+    before = next(
+        (frames[j].kills for j in range(start - 1, first - 1, -1) if frames[j].kills is not None),
+        None,
+    )
+    return start if before is not None and before > 0 else None
 
 
 def mark_pauses(frames: Sequence[AdmissionFrame], battle: Battle) -> list[AdmissionFrame]:
@@ -165,16 +228,21 @@ def mark_pauses(frames: Sequence[AdmissionFrame], battle: Battle) -> list[Admiss
 
 
 def opening_problem(frames: Sequence[AdmissionFrame], battle: Battle) -> str | None:
-    """没拍到开局时返回原因：第一个战斗帧上击杀数不是 0、或场上有干员，或者开场标题里没读到关卡代号。"""
+    """没拍到开局时返回原因：第一个战斗帧上击杀数不是 0，或者开场标题里没读到关卡代号。没读到开场标题时，
+    第一个战斗帧上场上有干员也算没拍到开局；读到了开场标题，开局就已经拍到了，检测框不再单独作为理由
+    （检测器偶尔会把开场淡入的暗帧、像血条的场景误认成干员）。"""
     f = frames[battle.first]
     if f.operators is None:
         raise ValueError(f"{f.time} 秒的第一个战斗帧没有检测场上的干员")
-    if f.kills != 0 or f.operators != 0:
+    titled = bool(opening_titles(frames, f))
+    if titled and f.kills != 0:
+        return f"没拍到对局开局：对局的第一个战斗帧（{clock(f.time)}）上击杀数是 {f.kills}；开局时应该是 0"
+    if not titled and (f.kills != 0 or f.operators != 0):
         return (
             f"没拍到对局开局：对局的第一个战斗帧（{clock(f.time)}）上击杀数是 {f.kills}，"
             f"场上检测到 {f.operators} 名干员；开局时两者都应该是 0"
         )
-    if not opening_titles(frames, f):
+    if not titled:
         return NO_TITLE
     return None
 
@@ -195,15 +263,15 @@ def _ended(frames: Sequence[AdmissionFrame], battle: Battle) -> int | None:
     return None
 
 
-def _explained(frames: Sequence[AdmissionFrame], battle: Battle, k: int, ended: int | None) -> bool:
-    """第 k-1、k 帧之间的突变能用画面状态变化解释：落在对局开头的淡入里，或者前后 _MARGIN 秒内有侧视机位
+def _explained(frames: Sequence[AdmissionFrame], battle: Battle, p: int, k: int, ended: int | None) -> bool:
+    """第 p、k 帧之间的突变能用画面状态变化解释：落在对局开头的淡入里，或者前后 _MARGIN 秒内有侧视机位
     （机位切换、拖卡界面）或暂停，或者在对局结束（ended，见 _ended）前 _MARGIN 秒以后。读不出 HUD 的帧不算解释。"""
-    before, after = frames[k - 1].time, frames[k].time
+    before, after = frames[p].time, frames[k].time
     if seconds(before - frames[battle.first].time) <= _MARGIN:
         return True
     if ended is not None and seconds(frames[ended].time - after) <= _MARGIN:
         return True
-    j = k - 1
+    j = p
     while j >= battle.first and seconds(before - frames[j].time) <= _MARGIN:
         if frames[j].screen in _EXPLAINING:
             return True
@@ -226,15 +294,45 @@ def _normal_change(frames: Sequence[AdmissionFrame], battle: Battle, k: int) -> 
     return max(statistics.median(nearby), _FLOOR) if nearby else _FLOOR
 
 
-def _hud_break(before: AdmissionFrame, after: AdmissionFrame) -> str | None:
-    """两个相邻扫描帧之间 HUD 读数断开时，返回给用户看的说明：费用下降或一次涨至少 _HUD_JUMP（自然回费在相邻
-    扫描帧之间通常不超过 1 点），或者击杀数一次涨至少 _HUD_JUMP。读不出的读数不算断开。"""
-    gained = None if before.cost is None or after.cost is None else after.cost - before.cost
-    if gained is not None and (gained < 0 or gained >= _HUD_JUMP):
+def _cost_break(frames: Sequence[AdmissionFrame], battle: Battle, p: int, k: int) -> str | None:
+    """第 p、k 帧之间费用对不上时，返回给用户看的说明：一次涨至少 _HUD_JUMP 点（自然回费在相邻扫描帧之间通常不超过
+    1 点），或者变少了、读数里却没有部署的迹象（见 _deployed）。读不出的读数不算对不上。"""
+    before, after = frames[p], frames[k]
+    if before.cost is None or after.cost is None:
+        return None
+    if after.cost - before.cost >= _HUD_JUMP:
         return f"费用从 {before.cost} 变成 {after.cost}"
-    if before.kills is not None and after.kills is not None and after.kills - before.kills >= _HUD_JUMP:
-        return f"击杀数从 {before.kills} 变成 {after.kills}"
+    if after.cost < before.cost and not _deployed(frames, battle, p, k):
+        return f"费用从 {before.cost} 变成 {after.cost}，读数里却没有拖卡界面、待部署区卡片变化这类部署的迹象"
     return None
+
+
+def _deployed(frames: Sequence[AdmissionFrame], battle: Battle, p: int, k: int) -> bool:
+    """第 p、k 帧之间费用变少能用部署解释：变少前 _DRAG_GAP 秒内有侧视机位画面（拖卡界面），或者待部署区里费用和
+    降幅对得上的那张卡发生了变化（见 deploy.card_change），或者“剩余可放置角色”减 1。
+
+    这里只有扫描读数：很快的拖卡可能落在两张扫描帧之间，所以卡片变化和剩余可放置角色单独出现也算。部署识别之后还要
+    逐帧找拖卡界面、再确认，准入不等它的结果。"""
+    drop = frames[p]
+    before = [f for f in frames[battle.first : p + 1] if seconds(drop.time - f.time) <= _CARDS_BEFORE]
+    if any(f.screen == Screen.BATTLE_SIDE and seconds(drop.time - f.time) <= _DRAG_GAP for f in before):
+        return True
+    after = [f for f in frames[k : battle.end + 1] if seconds(f.time - frames[k].time) <= _CARDS_AFTER]
+    low, last = frames[k].cost, frames[k]  # 费用递减动画走完以后的读数
+    for f in after[1:]:
+        if f.cost is None:
+            continue
+        if f.cost >= low or seconds(f.time - last.time) > _COUNTDOWN_GAP:
+            break
+        low, last = f.cost, f
+    cards = next((f.cards for f in reversed(before) if f.cards is not None), None)
+    if any(card_change(cards, f.cards, drop.cost - low) is not None for f in after):
+        return True
+
+    def sample(f: AdmissionFrame) -> Sample:
+        return Sample(f.index, f.time, f.screen, f.cost, f.remaining, f.cards)
+
+    return remaining_change([sample(f) for f in before], [sample(f) for f in after]) == -1
 
 
 def _without_kills_misreads(frames: Sequence[AdmissionFrame], battle: Battle) -> list[AdmissionFrame]:
@@ -263,24 +361,49 @@ def _without_kills_misreads(frames: Sequence[AdmissionFrame], battle: Battle) ->
     return [replace(f, kills=None) if k in misread else f for k, f in enumerate(frames)]
 
 
-def jump_cut_problem(frames: Sequence[AdmissionFrame], battle: Battle) -> str | None:
-    """对局里有跳剪时返回原因：先看画面突变，再看击杀数回退。frames 里的暂停应已标出（mark_pauses）。"""
+def _previous(frames: Sequence[AdmissionFrame], battle: Battle, k: int) -> tuple[int, str] | None:
+    """和第 k 帧（常规机位）比较的前一帧，以及两帧之间的画面怎样整体突变；没有整体突变时返回 None。
+
+    前一帧也是常规机位时，看整体差异分数是不是远高于前后正常画面的水平。两帧之间隔着读不出 HUD 的帧、其中有转场
+    （黑场）时，画面变黑又恢复，本身就是整体突变：比较这段空档前最后一个常规机位帧。只隔着读不出 HUD 的帧、没有
+    黑场的（技能特效挡住了 HUD），不比较。"""
+    f = frames[k]
+    if frames[k - 1].screen == Screen.BATTLE:
+        if f.change < _JUMP_MIN:
+            return None
+        ratio = f.change / _normal_change(frames, battle, k)
+        return (k - 1, f"画面突变，变化是前后正常画面的 {ratio:.1f} 倍") if ratio >= _JUMP_RATIO else None
+    p = k - 1  # 空档里可能有淡入淡出时变暗、被标成暂停的帧
+    while p > battle.first and frames[p].screen in (Screen.OTHER, Screen.TRANSITION, Screen.PAUSE):
+        p -= 1
+    gap = range(p + 1, k)
+    if frames[p].screen != Screen.BATTLE or not any(frames[j].screen == Screen.TRANSITION for j in gap):
+        return None
+    return p, f"画面变黑又恢复（中间 {seconds(f.time - frames[p].time):g} 秒）"
+
+
+def _sudden_changes(frames: Sequence[AdmissionFrame], battle: Battle) -> tuple[str | None, tuple[SuspectedCut, ...]]:
+    """对局里画面整体突变、又不能用画面状态解释的地方：有强依据时返回拒收的原因，否则返回可能剪掉了一段的位置。
+    击杀数回退也是强依据。frames 里的暂停应已标出（mark_pauses）。"""
     frames = _without_kills_misreads(frames, battle)
     ended = _ended(frames, battle)
+    cuts = []
     for k in range(battle.first + 1, battle.end + 1):
         f = frames[k]
-        if f.screen != Screen.BATTLE or frames[k - 1].screen != Screen.BATTLE or f.change < _JUMP_MIN:
+        if f.screen != Screen.BATTLE or (sudden := _previous(frames, battle, k)) is None:
             continue
-        ratio = f.change / _normal_change(frames, battle, k)
-        if ratio < _JUMP_RATIO or _explained(frames, battle, k, ended):
+        p, how = sudden
+        if _explained(frames, battle, p, k, ended):
             continue
-        hud = _hud_break(frames[k - 1], f)
-        if hud is not None:
-            return (
-                f"有跳剪：{clock(frames[k - 1].time)}–{clock(f.time)} 之间画面突变，"
-                f"变化是前后正常画面的 {ratio:.1f} 倍，{hud}，不是机位切换、暂停或拖卡造成的"
-            )
-    return _kills_regression(frames, battle)
+        span = f"{clock(frames[p].time)}–{clock(f.time)} 之间{how}"
+        cost = _cost_break(frames, battle, p, k)
+        if cost is not None:
+            return f"有跳剪：{span}，{cost}，不是机位切换、暂停或拖卡造成的", ()
+        before = frames[p].kills
+        if before is not None and f.kills is not None and f.kills - before >= _HUD_JUMP:
+            cuts.append(SuspectedCut(p, k, f"{span}，击杀数从 {before} 变成 {f.kills}，前后没有机位切换、暂停或拖卡"))
+    regression = _kills_regression(frames, battle)
+    return (regression, ()) if regression is not None else (None, tuple(cuts))
 
 
 def _kills_regression(frames: Sequence[AdmissionFrame], battle: Battle) -> str | None:
@@ -301,13 +424,14 @@ def _kills_regression(frames: Sequence[AdmissionFrame], battle: Battle) -> str |
     return None
 
 
-def battle_problem(frames: Sequence[AdmissionFrame], battle: Battle) -> str | None:
-    """候选对局不受支持的原因；受支持时返回 None。第一个战斗帧上应已检测干员数量。"""
-    return opening_problem(frames, battle) or jump_cut_problem(mark_pauses(frames, battle), battle)
+def assess(frames: Sequence[AdmissionFrame], battle: Battle) -> tuple[str | None, tuple[SuspectedCut, ...]]:
+    """候选对局不受支持的原因（受支持时为 None），以及对局里可能剪掉了一段的位置。第一个战斗帧上应已检测干员数量。"""
+    problem = opening_problem(frames, battle)
+    return (problem, ()) if problem is not None else _sudden_changes(mark_pauses(frames, battle), battle)
 
 
 def admit(frames: Sequence[AdmissionFrame], count_operators: Callable[[int], int], choice: int | None = None) -> Battle:
-    """确定要处理的对局。
+    """确定要处理的对局，返回时带上对局里可能剪掉了一段的位置（Battle.cuts）。
 
     count_operators(k) 检测观测序列第 k 帧场上的干员数量，只对需要判定的对局调用。choice 是 --battle 给的编号
     （从 1 开始）。指定了对局时只判定这一个；没有指定时，只有一个对局就判定它，有多个对局就列出每个对局。
@@ -317,19 +441,19 @@ def admit(frames: Sequence[AdmissionFrame], count_operators: Callable[[int], int
     if not battles:
         raise UnsupportedVideo(NO_BATTLE)
 
-    def problem(battle: Battle) -> str | None:
+    def judged(battle: Battle) -> tuple[str | None, tuple[SuspectedCut, ...]]:
         measured = list(frames)
         measured[battle.first] = replace(frames[battle.first], operators=count_operators(battle.first))
-        return battle_problem(measured, battle)
+        return assess(measured, battle)
 
     if (choice is None and len(battles) == 1) or (choice is not None and 1 <= choice <= len(battles)):
         battle = battles[(choice or 1) - 1]
-        reason = problem(battle)
+        reason, cuts = judged(battle)
         if reason is not None:
             raise UnsupportedVideo(reason)
-        return battle
+        return replace(battle, cuts=cuts)
     raise BattleChoiceNeeded(
-        [BattleSummary(n, frames[b.first].time, frames[b.end].time, problem(b)) for n, b in enumerate(battles, 1)],
+        [BattleSummary(n, frames[b.first].time, frames[b.end].time, judged(b)[0]) for n, b in enumerate(battles, 1)],
         choice,
     )
 

@@ -21,6 +21,25 @@ REQUIRED_FIELDS: dict[str, tuple[str | tuple[str, ...], ...]] = {
     "SetUnitLocation": ("name", "location"),
 }
 
+# MAA 读作业时 role 只认这 8 个职业名（不区分大小写，见 MaaCore 的 parse_role_type），其他写法当作没写。
+# 值是干员数据的 profession。
+ROLES = {
+    role: role.upper() for role in ("caster", "medic", "pioneer", "sniper", "special", "support", "tank", "warrior")
+}
+
+
+def role_profession(role: Any) -> str | None:
+    """作业里 role 的写法对应的 profession；不是 8 个职业名之一时返回 None。"""
+    return ROLES.get(role.lower()) if isinstance(role, str) else None
+
+
+def _role_issue(where: str, owner: dict[str, Any]) -> list[str]:
+    if "role" in owner and role_profession(owner["role"]) is None:
+        names = "、".join(ROLES)
+        return [f"{where}：role 必须是 MAA 认识的职业名之一（{names}，不区分大小写），现在是 {owner['role']!r}"]
+    return []
+
+
 _ALTERNATIVES = re.compile(r'^\s*//\s*("[^"]+"(?:\s*\|\s*"[^"]+")+)\s*$', re.MULTILINE)
 _MINIMUM_REQUIRED = re.compile(r'"minimum_required"\s*:\s*"([^"]+)"')
 _VERSION = re.compile(r"v\d+(\.\d+)*(-[0-9A-Za-z.]+)?")
@@ -106,8 +125,9 @@ def _check_oper(where: str, oper: Any) -> list[str]:
     if not _is_name(oper.get("name")):
         issues.append(f"{where}：name 必须是非空字符串")
     skill = oper.get("skill")
-    if not (is_int(skill) and 1 <= skill <= 3):
-        issues.append(f"{where}：几技能（skill）必须是 1–3 的整数，现在是 {skill!r}")
+    # 协议里 skill 可以不写（默认 0），取值 0–3；与这名干员实际技能数量的对照在语义检查里做。
+    if "skill" in oper and not (is_int(skill) and 0 <= skill <= 3):
+        issues.append(f"{where}：几技能（skill）必须是 0–3 的整数，现在是 {skill!r}")
     usage = oper.get("skill_usage")
     if not (is_int(usage) and 0 <= usage <= 3):
         issues.append(f"{where}：技能用法（skill_usage）必须是 0–3 的整数，现在是 {usage!r}")
@@ -122,7 +142,7 @@ def _check_oper(where: str, oper: Any) -> list[str]:
         if key in requirements and not (is_int(value) and (allowed is None or value in allowed)):
             span = f" {allowed.start}–{allowed.stop - 1} 的" if allowed is not None else "一个"
             issues.append(f"{where}：练度要求 requirements.{key} 必须是{span}整数，现在是 {value!r}")
-    return issues
+    return issues + _role_issue(where, oper)
 
 
 def _check_action(where: str, action: Any, protocol: CopilotProtocol) -> list[str]:
@@ -138,6 +158,7 @@ def _check_action(where: str, action: Any, protocol: CopilotProtocol) -> list[st
             issues.append(f"{where}：{kind} 动作缺少必填字段 {' 或 '.join(options)}")
     if "name" in action and not _is_name(action["name"]):
         issues.append(f"{where}：name 必须是非空字符串，现在是 {action['name']!r}")
+    issues += _role_issue(where, action)
     if "location" in action and not is_location(action["location"]):
         issues.append(f"{where}：location 必须是两个整数 [列, 行]，现在是 {action['location']!r}")
     if "direction" in action and not (
@@ -148,7 +169,9 @@ def _check_action(where: str, action: Any, protocol: CopilotProtocol) -> list[st
         if key in action and not _is_rect(action[key]):
             issues.append(f"{where}：{key} 必须是四个整数 [x, y, 宽, 高]，宽和高不能为 0，现在是 {action[key]!r}")
     if "distance" in action and not (
-        isinstance(action["distance"], list) and len(action["distance"]) == 2 and all(map(_is_number, action["distance"]))
+        isinstance(action["distance"], list)
+        and len(action["distance"]) == 2
+        and all(map(_is_number, action["distance"]))
     ):
         issues.append(f"{where}：distance 必须是两个数 [x, y]，现在是 {action['distance']!r}")
     if "skill_usage" in action and not (is_int(action["skill_usage"]) and 0 <= action["skill_usage"] <= 3):
@@ -162,10 +185,11 @@ def _check_action(where: str, action: Any, protocol: CopilotProtocol) -> list[st
 def check_copilot(
     copilot: dict[str, Any],
     protocol: CopilotProtocol,
-    action_ids: list[int],
+    action_where: list[str],
     oper_ids: list[int],
 ) -> list[str]:
-    """按作业协议检查作业。action_ids、oper_ids 是各条目在草稿里的原始下标，用于报告位置。"""
+    """按作业协议检查作业。action_where 是各动作报告问题时的位置（草稿里的原始位置，补上的动作另有写法），
+    oper_ids 是干员条目在草稿里的原始下标。"""
     issues = []
     if not _is_name(copilot.get("stage_name")):
         issues.append("/stage_name：必填，必须是非空字符串")
@@ -191,6 +215,6 @@ def check_copilot(
             issues.append(f"/groups/{g}：群组里至少要有一名干员")
         for j, oper in enumerate(group["opers"]):
             issues += _check_oper(f"/groups/{g}/opers/{j}", oper)
-    for i, action in zip(action_ids, copilot["actions"]):
-        issues += _check_action(f"/actions/{i}", action, protocol)
+    for where, action in zip(action_where, copilot["actions"]):
+        issues += _check_action(where, action, protocol)
     return issues

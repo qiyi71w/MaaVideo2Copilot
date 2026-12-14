@@ -1,21 +1,26 @@
 import json
+from dataclasses import replace
 
 import pytest
 
-from maavideo2copilot.draft import Thresholds, compile_draft
+from maavideo2copilot.draft import Threshold, Thresholds, compile_draft
 from maavideo2copilot.observation import (
     Candidate,
     DeployEvent,
     DeploymentObservation,
     Difficulty,
+    DifficultyBasis,
+    DifficultyDecision,
     Direction,
     Estimate,
     Evidence,
     Flag,
+    PossibleCut,
     Source,
     SpeedState,
     SpeedToggle,
     TimeSpan,
+    UnitKind,
 )
 
 RESOURCES = {"maa": "a" * 40, "gamedata": "b" * 40}
@@ -28,6 +33,9 @@ def evidence(t: float, note: str = "部署") -> tuple[Evidence, ...]:
     return (Evidence(image=f"evidence/{t:06.1f}.png", note=note, video_time=t),)
 
 
+PRE_BATTLE = evidence(5.0, "开战前画面")
+
+
 def cands(*pairs) -> tuple[Candidate, ...]:
     return tuple(Candidate(value, confidence) for value, confidence in pairs)
 
@@ -35,7 +43,7 @@ def cands(*pairs) -> tuple[Candidate, ...]:
 def deploy(t: float, name: str, *, operator=None, direction=None, flags=(), location=(1, 1)) -> DeployEvent:
     return DeployEvent(
         video_time=t,
-        operator=operator if operator is not None else cands((name, 0.99)),
+        name=operator if operator is not None else cands((name, 0.99)),
         skill=cands((2, 0.99)),
         elite=cands((2, 0.4), (1, 0.35)),
         location=cands((location, 0.99)),
@@ -45,17 +53,20 @@ def deploy(t: float, name: str, *, operator=None, direction=None, flags=(), loca
     )
 
 
-def observe(deployments, *, toggles=(), initial=1, roster=(), source=FULL_SOURCE) -> DeploymentObservation:
+def observe(
+    deployments, *, toggles=(), initial=1, roster=(), source=FULL_SOURCE, difficulty=None, cuts=()
+) -> DeploymentObservation:
     return DeploymentObservation(
         source=source,
         battle=TimeSpan(12.0, 104.0),
         stage=Estimate(cands(("act56side_ex04", 0.97)), evidence(10.0, "转场标题")),
-        difficulty=Estimate(cands((Difficulty.RAID, 0.95)), evidence(10.0, "转场标题")),
+        difficulty=difficulty or DifficultyDecision(Difficulty.RAID, DifficultyBasis.RAID_BUTTON, PRE_BATTLE),
         roster=tuple(roster),
         initial_speed=SpeedState(initial, evidence(12.0, "倍速指示")),
         speed_toggles=tuple(SpeedToggle(t, evidence(t, "倍速切换")) for t in toggles),
         deployments=tuple(deployments),
         battle_end=Evidence("evidence/end.png", "第一张结算画面", 104.0),
+        possible_cuts=tuple(cuts),
     )
 
 
@@ -142,6 +153,11 @@ def test_not_in_roster_item_offers_recognized_names_then_undeployed_roster():
     ]
 
 
+# 边界测试用一组写明的阈值（各字段都是 0.9、0.2），和校准出来的默认值无关。
+BAR = Threshold(min_confidence=0.9, min_margin=0.2)
+STRICT = Thresholds(name=BAR, skill=BAR, location=BAR, direction=BAR, other=BAR)
+
+
 @pytest.mark.parametrize(
     ("direction", "pending"),
     [
@@ -166,7 +182,7 @@ def test_not_in_roster_item_offers_recognized_names_then_undeployed_roster():
     ],
 )
 def test_threshold_boundaries(direction, pending):
-    draft = compile_(observe([deploy(18.0, "塔露拉", direction=direction)]))
+    draft = compile_(observe([deploy(18.0, "塔露拉", direction=direction)]), thresholds=STRICT)
     assert bool(items_at(draft, "/actions/0/direction")) == pending
     expected = direction[0].value.value if direction else None
     assert draft["copilot"]["actions"][0]["direction"] == expected
@@ -181,15 +197,43 @@ def test_threshold_boundaries(direction, pending):
     ids=["top", "margin"],
 )
 def test_reason_shows_values_just_below_a_threshold_without_rounding_them_up(direction, reason):
-    draft = compile_(observe([deploy(18.0, "塔露拉", direction=direction)]))
+    draft = compile_(observe([deploy(18.0, "塔露拉", direction=direction)]), thresholds=STRICT)
     assert [p["reason"] for p in items_at(draft, "/actions/0/direction")] == [reason]
 
 
-def test_thresholds_are_configurable():
+def test_thresholds_are_configurable_per_field():
     obs = observe([deploy(18.0, "塔露拉", direction=cands((Direction.UP, 0.6), (Direction.RIGHT, 0.45)))])
-    assert items_at(compile_(obs), "/actions/0/direction")
-    relaxed = compile_(obs, thresholds=Thresholds(min_confidence=0.5, min_margin=0.1))
-    assert not items_at(relaxed, "/actions/0/direction")
+    assert items_at(compile_(obs, thresholds=STRICT), "/actions/0/direction")
+    relaxed = Threshold(min_confidence=0.5, min_margin=0.1)
+    assert items_at(compile_(obs, thresholds=replace(STRICT, location=relaxed)), "/actions/0/direction")
+    assert not items_at(compile_(obs, thresholds=replace(STRICT, direction=relaxed)), "/actions/0/direction")
+
+
+def free(event, **changes):
+    return replace(event, direction_free=True, **changes)
+
+
+def test_rotation_symmetric_operator_gets_the_most_likely_direction_without_an_item():
+    split = cands((Direction.UP, 0.6), (Direction.RIGHT, 0.45))
+    obs = observe([free(deploy(18.0, "塞雷娅", direction=split)), free(deploy(30.0, "米格鲁", direction=()))])
+    draft = compile_(obs, thresholds=STRICT)
+    assert [a.get("direction") for a in draft["copilot"]["actions"][:2]] == ["Up", "Right"]
+    assert not [p for p in draft["pending"] if p["pointer"].endswith("/direction")]
+
+
+def test_free_direction_is_still_asked_while_the_unit_itself_is_unsettled():
+    split = cands((Direction.UP, 0.6), (Direction.RIGHT, 0.45))
+    either = cands((UnitKind.OPERATOR, 0.5), (UnitKind.SUMMON, 0.5))
+    obs = observe(
+        [
+            free(deploy(18.0, "", operator=cands(("塞雷娅", 0.6)), direction=split)),  # 名字拿不准
+            free(deploy(30.0, "塞雷娅", direction=split, flags=[Flag.NOT_IN_ROSTER])),  # 不在编队名单内
+            free(deploy(45.0, "塞雷娅", direction=split), kind=either),  # 类别分不开
+        ],
+        roster=("米格鲁",),
+    )
+    draft = compile_(obs, thresholds=STRICT)
+    assert all(items_at(draft, f"/actions/{i}/direction") for i in range(3))
 
 
 def test_doc_names_stage_operators_source_and_tool():
@@ -204,6 +248,29 @@ def test_doc_names_stage_operators_source_and_tool():
     bare = compile_(observe([deploy(18.0, "塔露拉")], source=Source(video="sample.mp4")))["copilot"]["doc"]
     assert "由工具生成" in bare["details"]
     assert "来源" not in bare["details"] and "sample.mp4" not in bare["details"]
+
+
+@pytest.mark.parametrize(
+    ("decision", "value", "note", "images"),
+    [
+        (DifficultyDecision(Difficulty.RAID, DifficultyBasis.RAID_BUTTON, PRE_BATTLE), 2, "拍到了“开始突袭”的画面", 1),
+        (
+            DifficultyDecision(Difficulty.NORMAL, DifficultyBasis.NORMAL_PRE_BATTLE, PRE_BATTLE),
+            1,
+            "拍到了普通的开战前画面",
+            1,
+        ),
+        (DifficultyDecision(Difficulty.NORMAL, DifficultyBasis.NO_PRE_BATTLE), 1, "没有拍到开战前画面，按普通", 0),
+        (DifficultyDecision(Difficulty.BOTH, DifficultyBasis.ARGUMENT), 3, "由参数 --difficulty 指定", 0),
+    ],
+    ids=["raid-button", "normal-screen", "no-screen", "argument-both"],
+)
+def test_difficulty_is_written_with_its_basis_and_never_pending(decision, value, note, images):
+    draft = compile_(observe([deploy(18.0, "塔露拉")], difficulty=decision))
+    assert draft["copilot"]["difficulty"] == value
+    assert draft["difficulty_basis"]["note"] == note
+    assert len(draft["difficulty_basis"]["evidence"]) == images
+    assert not items_at(draft, "/difficulty")
 
 
 def test_every_action_has_evidence():
@@ -236,3 +303,36 @@ def test_skill_usage_is_always_pending_and_skill_takes_top_candidate():
     [usage] = items_at(draft, "/opers/0/skill_usage")
     assert usage["kind"] == "field" and usage["candidates"] == []
     assert not items_at(draft, "/opers/0/skill")
+
+
+def possible_cut(start: float) -> PossibleCut:
+    end = round(start + 0.2, 3)
+    before = Evidence(f"cut-{start:05.1f}-before.jpg", "突变前最后一张画面，框出击杀数", start)
+    after = Evidence(f"cut-{start:05.1f}-after.jpg", "突变后第一张画面，框出击杀数", end)
+    return PossibleCut(start, end, f"{start}–{end} 之间画面突变，击杀数从 3 变成 9", (before, after))
+
+
+def test_possible_cut_is_a_review_item_at_the_position_between_actions():
+    # 动作：0 塔露拉（18.0）、1 德克萨斯（30.0）、2 冻河（45.0）、3 倍速（60.0）、4 SkillDaemon。
+    obs = observe(
+        [deploy(18.0, "塔露拉"), deploy(30.0, "德克萨斯"), deploy(45.0, "冻河")],
+        toggles=(60.0,),
+        cuts=(possible_cut(30.0), possible_cut(70.0)),
+    )
+    draft = compile_(obs)
+    reviews = [p for p in draft["pending"] if p["kind"] == "review"]
+    # 突变前那一刻的部署排在前面；最后一个动作之后的突变指向 SkillDaemon 之前
+    assert [(p["pointer"], p["chosen"], p["actions"]) for p in reviews] == [
+        ("/actions/2", None, []),
+        ("/actions/4", None, []),
+    ]
+    first = reviews[0]
+    assert [c["value"] for c in first["candidates"]] == ["none_missing", "inserted"]
+    assert all(c["confidence"] is None for c in first["candidates"])
+    assert "击杀数从 3 变成 9" in first["reason"] and "可能剪掉了一段" in first["reason"]
+    assert [(e["image"], e["video_time"]) for e in first["evidence"]] == [
+        ("cut-030.0-before.jpg", 30.0),
+        ("cut-030.0-after.jpg", 30.2),
+    ]
+    # 动作本身不变：核对型待确认项不改作业
+    assert draft["copilot"]["actions"] == compile_(observe(obs.deployments, toggles=(60.0,)))["copilot"]["actions"]

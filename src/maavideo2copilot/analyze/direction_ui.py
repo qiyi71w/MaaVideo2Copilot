@@ -10,9 +10,14 @@ from dataclasses import dataclass
 import cv2
 import numpy as np
 
-# 1280×720 下菱形的大致尺寸（原型视频上约 340×280），用来排除别的白色线条。
-_WIDTH_RANGE = (250, 450)
-_HEIGHT_RANGE = (200, 380)
+# 1280×720 下菱形的大致尺寸，用来排除别的白色线条。原型视频上约 340×280；离镜头近的格子上更大，选定方向后箭头伸出菱形，
+# 量出来还会再大一些：108962 Mon3tr 放在画面下方的 [8,5] 时约 434×386，宽到 455；99560 蓝毒放在 [7,7] 时选定后约
+# 434×432。高度超过 _TALL 的只在宽度至少是高度的 _TALL_ASPECT 倍时接受：评估视频上这一段的真菱形宽高比约 1.0，
+# 误认成菱形的竖直线条宽高比在 0.9 以下。离镜头更近的格子上菱形可能还会超出上限（评估视频里量到过约 540×480）。
+_WIDTH_RANGE = (250, 480)
+_HEIGHT_RANGE = (200, 440)
+_TALL = 420
+_TALL_ASPECT = 0.95
 _MIN_EDGE_GAP = 80  # 同一族两条边之间至少相隔的像素
 
 
@@ -84,6 +89,8 @@ def find_direction_ui(frame: np.ndarray) -> DirectionUi | None:
     vs = np.array(vertices)
     width, height = np.ptp(vs[:, 0]), np.ptp(vs[:, 1])
     if not (_WIDTH_RANGE[0] <= width <= _WIDTH_RANGE[1] and _HEIGHT_RANGE[0] <= height <= _HEIGHT_RANGE[1]):
+        return None
+    if height > _TALL and width < _TALL_ASPECT * height:
         return None
     cx, cy = vs.mean(axis=0)
     return DirectionUi((float(cx), float(cy)), tuple((float(x), float(y)) for x, y in vs))

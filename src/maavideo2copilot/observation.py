@@ -22,10 +22,20 @@ class Direction(StrEnum):
 
 
 class Difficulty(IntEnum):
-    """作业的难度字段：1 普通，2 突袭。"""
+    """作业的难度字段：1 普通，2 突袭，3 兼容（普通和突袭都可用）。"""
 
     NORMAL = 1
     RAID = 2
+    BOTH = 3
+
+
+class DifficultyBasis(StrEnum):
+    """难度的依据，原样写进草稿和报告。"""
+
+    RAID_BUTTON = "拍到了“开始突袭”的画面"
+    NORMAL_PRE_BATTLE = "拍到了普通的开战前画面"
+    NO_PRE_BATTLE = "没有拍到开战前画面，按普通"
+    ARGUMENT = "由参数 --difficulty 指定"
 
 
 class Flag(StrEnum):
@@ -33,6 +43,38 @@ class Flag(StrEnum):
 
     REDEPLOY = "redeploy"  # 同一名干员离场后再次部署
     NOT_IN_ROSTER = "not_in_roster"  # 识别出的干员不在编队名单内
+    # 有拖卡界面和费用骤降，但检测器、待部署区卡片和“剩余可放置角色”都没有确认这次部署
+    UNCONFIRMED = "unconfirmed"
+
+
+class UnitKind(StrEnum):
+    """部署的单位的类别。"""
+
+    OPERATOR = "operator"  # 干员
+    SUMMON = "summon"  # 召唤物
+    DEVICE = "device"  # 关卡装置
+
+
+@dataclass(frozen=True)
+class Unit:
+    """本局可能部署的一种召唤物或关卡装置。"""
+
+    name: str
+    kind: UnitKind  # SUMMON 或 DEVICE
+    costs: tuple[int, ...] = ()  # 数据里的部署费用（各阶段），用来和费用降幅比对
+    directional: bool = False  # 攻击范围随朝向变化，部署时会出现朝向选择界面（见 resources.Token）
+
+
+@dataclass(frozen=True)
+class DeploySignals:
+    """部署时刻前后的画面读数：区分同名的干员、召唤物和关卡装置，以及判断同名冲突要不要提示。None 表示没读到。"""
+
+    # 拖下去那张卡的信息面板上是召唤物图标（召唤物面板）。召唤物和关卡装置的面板都是这个图标，干员的面板是职业图标，
+    # 所以 True 表示不是干员、False 表示是干员
+    summon_panel: bool | None = None
+    cost_drop: int | None = None  # 费用降幅：骤降前的读数减去骤降后的读数
+    remaining_change: int | None = None  # “剩余可放置角色”在部署前后的变化：-1、0 或 +1（+1 说明不是部署）
+    operator_card_waiting: bool | None = None  # 部署这一刻，同名干员的卡还在待部署区
 
 
 @dataclass(frozen=True)
@@ -56,22 +98,42 @@ class Candidate(Generic[T]):
 
 @dataclass(frozen=True)
 class Estimate(Generic[T]):
-    """一个对局级字段的候选和证据，用于关卡和难度。"""
+    """一个对局级字段的候选和证据，用于关卡。"""
 
     candidates: tuple[Candidate[T], ...]
     evidence: tuple[Evidence, ...]
 
 
 @dataclass(frozen=True)
+class DifficultyDecision:
+    """作业的难度和它的依据。难度有安全的默认值（普通），不列为待确认项。"""
+
+    value: Difficulty
+    basis: DifficultyBasis
+    evidence: tuple[Evidence, ...] = ()  # 开战前画面；没拍到或由参数指定时为空
+
+
+@dataclass(frozen=True)
 class DeployEvent:
-    video_time: float  # 部署时刻：费用骤降的那一帧
-    operator: tuple[Candidate[str], ...]
-    skill: tuple[Candidate[int], ...]  # 几技能，1–3
+    """一次部署。部署的可以是干员、召唤物或关卡装置：name 是名字，kind 是类别。"""
+
+    video_time: float  # 部署时刻：费用骤降的那一帧；没有费用骤降的部署取拖卡界面结束后的第一帧
+    name: tuple[Candidate[str], ...]
+    skill: tuple[Candidate[int], ...]  # 几技能，1–3；没有技能的干员只有一个把握 1.0 的 0；只对干员有意义
     elite: tuple[Candidate[int], ...]  # 精英化阶段，只用于内部判断朝向
     location: tuple[Candidate[tuple[int, int]], ...]  # 格子 (列, 行)，行号自上而下
     direction: tuple[Candidate[Direction], ...]
     evidence: tuple[Evidence, ...]
     flags: frozenset[Flag] = field(default_factory=frozenset)
+    kind: tuple[Candidate[UnitKind], ...] = (Candidate(UnitKind.OPERATOR, 1.0),)  # 名字最可能的那个单位的类别
+    role: tuple[Candidate[str], ...] = ()  # 干员的职业，按作业 role 的写法（如 "medic"）；同名冲突时写进动作
+    # 部署前找到了朝向选择界面。没找到时，没有方向的召唤物和关卡装置朝向写“无”；攻击范围随朝向变化的单位仍要选朝向，
+    # 朝向列为待确认项
+    direction_ui: bool = True
+    signals: DeploySignals = DeploySignals()
+    # 认得准的干员，攻击范围在四个方向旋转下完全相同，技能和天赋也和朝向无关（见 Identifier.direction_free）：朝向不影响执行，草稿写最可能的朝向、
+    # 不列待确认项
+    direction_free: bool = False
 
     def __post_init__(self):
         if not self.evidence:
@@ -111,6 +173,21 @@ class TimeSpan:
 
 
 @dataclass(frozen=True)
+class PossibleCut:
+    """对局里可能剪掉了一段的位置：前后两张扫描画面之间画面整体突变、击杀数一下子多了好几个，又没有画面状态变化
+    可以解释。草稿在这里列一个核对型待确认项，问这里有没有少了动作。"""
+
+    start: float  # 突变前最后一张画面的视频时间
+    end: float  # 突变后第一张画面的视频时间
+    reason: str  # 给用户看的说明：读数怎样变化
+    evidence: tuple[Evidence, ...]  # 突变前后的画面
+
+    def __post_init__(self):
+        if not self.evidence:
+            raise ValueError(f"{self.start} 秒处可能剪掉了一段的位置没有证据")
+
+
+@dataclass(frozen=True)
 class Source:
     video: str  # 视频文件名
     bv: str | None = None
@@ -123,9 +200,11 @@ class DeploymentObservation:
     source: Source
     battle: TimeSpan  # 对局的视频时间段
     stage: Estimate[str]  # 候选值直接写进作业的 stage_name
-    difficulty: Estimate[Difficulty]
+    difficulty: DifficultyDecision
     roster: tuple[str, ...]  # 编队名单，没拍到编队界面时为空
     initial_speed: SpeedState
     speed_toggles: tuple[SpeedToggle, ...]
     deployments: tuple[DeployEvent, ...]
     battle_end: Evidence  # 第一张结算画面
+    units: tuple[Unit, ...] = ()  # 本局识别身份时用到的召唤物和关卡装置候选；名字和干员相同时是同名冲突
+    possible_cuts: tuple[PossibleCut, ...] = ()  # 可能剪掉了一段的位置

@@ -87,7 +87,7 @@ def draft():
 @pytest.fixture
 def page(tmp_path, draft):
     """像 analyze 的输出目录一样：证据图和报告放在同一层。"""
-    for items in draft["evidence"]:
+    for items in [*draft["evidence"], draft["difficulty_basis"]["evidence"]]:
         for item in items:
             (tmp_path / item["image"]).write_bytes(b"jpeg")
     assert write_report(tmp_path, draft) == REPORT_FILE
@@ -161,12 +161,36 @@ def test_text_from_the_video_is_escaped(page):
     assert "「<b>德克萨斯</b>」" in page.text["p2"]
 
 
+def difficulty_gloss(page: Page) -> str:
+    """对局信息里难度取值的中文含义。干员表也在这一节里，它的几技能、技能用法也带含义，排在难度后面，去掉。"""
+    return page.classes["battle", "gloss"].removesuffix(page.classes.get(("opers", "gloss"), ""))
+
+
 def test_battle_information_and_resource_versions(page, draft):
     info = page.text["battle"]
     for value in (draft["resources"]["maa"], draft["resources"]["gamedata"], "sample.mp4", "BV1xx411c7mD", "示例作者"):
         assert value in info
     assert "0:11.4–1:47.8" in info
-    assert "突袭" in info
+    assert difficulty_gloss(page) == "突袭"
+    assert "依据：拍到了“开始突袭”的画面" in info
+    assert page.images["battle"] == ["pre-battle.jpg"]
+
+
+def test_difficulty_without_pre_battle_screen_shows_its_basis_and_no_image(tmp_path, draft):
+    draft["copilot"]["difficulty"] = 1
+    draft["difficulty_basis"] = {"note": "没有拍到开战前画面，按普通", "evidence": []}
+    write_report(tmp_path, draft)
+    page = Page((tmp_path / REPORT_FILE).read_text("utf-8"))
+    assert difficulty_gloss(page) == "普通"
+    assert "依据：没有拍到开战前画面，按普通" in page.text["battle"]
+    assert page.images["battle"] == []
+
+
+def test_compatible_difficulty_is_glossed(tmp_path, draft):
+    draft["copilot"]["difficulty"] = 3
+    draft["difficulty_basis"] = {"note": "用 --difficulty 指定", "evidence": []}
+    write_report(tmp_path, draft)
+    assert difficulty_gloss(Page((tmp_path / REPORT_FILE).read_text("utf-8"))) == "兼容"
 
 
 @pytest.mark.parametrize("pending", [True, False], ids=["with-pending", "without-pending"])
@@ -177,3 +201,77 @@ def test_guide_gives_a_finalize_command_that_runs_where_the_report_is(tmp_path, 
     write_report(tmp_path, draft)
     guide = Page((tmp_path / REPORT_FILE).read_text("utf-8")).text["guide"]
     assert "在这份报告所在的目录里运行 mv2c finalize draft.json --out 作业.json" in guide
+
+
+def summon_draft(waiting: bool) -> dict:
+    """凯尔希、召唤物 Mon3tr、障碍物（没有朝向选择界面）和一个分不开类别的 Mon3tr。"""
+    from test_summon_identity import CRATE, MON3TR, UP, compile_, event, identify, observe, summon_event
+
+    from maavideo2copilot.observation import DeploySignals
+
+    unsure = identify("Mon3tr", signals=DeploySignals(cost_drop=12))
+    return compile_(
+        observe(
+            event(20.0, "凯尔希", direction=UP),
+            summon_event(30.0, waiting),
+            event(40.0, identify("障碍物", units=(CRATE,)), direction_ui=False),
+            event(50.0, unsure, direction=UP),
+            units=(MON3TR, CRATE),
+        )
+    )
+
+
+def test_summon_deploys_category_items_and_hints_are_shown(tmp_path):
+    draft = summon_draft(waiting=True)
+    write_report(tmp_path, draft)
+    page = Page((tmp_path / REPORT_FILE).read_text("utf-8"))
+    assert "部署召唤物 Mon3tr" in page.text["a2"]
+    assert "部署关卡装置 障碍物" in page.text["a3"] and "朝向None 无" in page.text["a3"]
+    assert "职业（role）medic" in page.text["a4"]
+    (category,) = [p for p in draft["pending"] if p["kind"] == "category"]
+    pid = category["id"]
+    assert "第 4 个动作（部署 Mon3tr，格子 [1, 1]）：部署的是干员还是召唤物" in page.text[pid]
+    assert [row[0] for row in page.rows[pid][1:]] == ['"operator" 干员', '"summon" 召唤物']
+    assert '草稿里现在按 "operator" 干员 写' in page.text[pid]
+    assert pid in page.anchors["a4"]
+    assert '"summon"（召唤物）' in page.text["guide"]
+    # 提示区：每条提示链接到它涉及的动作，动作也链接回提示
+    (hint,) = draft["hints"]
+    assert "第 2 个动作（部署召唤物 Mon3tr，格子 [1, 1]）" in page.text[hint["id"]]
+    assert hint["message"] in page.text["hints"]
+    assert "a2" in page.anchors[hint["id"]] and hint["id"] in page.anchors["a2"]
+
+
+def test_hints_section_without_hints(tmp_path):
+    write_report(tmp_path, summon_draft(waiting=False))
+    page = Page((tmp_path / REPORT_FILE).read_text("utf-8"))
+    assert "没有提示。" in page.text["hints"]
+
+
+def test_review_item_shows_its_position_frames_and_choices(tmp_path):
+    from test_draft_compiler import compile_, deploy, observe, possible_cut
+
+    draft = compile_(
+        observe([deploy(18.0, "塔露拉"), deploy(30.0, "德克萨斯"), deploy(45.0, "冻河")], cuts=(possible_cut(30.0),))
+    )
+    write_report(tmp_path, draft)
+    html = (tmp_path / REPORT_FILE).read_text("utf-8")
+    page = Page(html)
+    (review,) = [p for p in draft["pending"] if p["kind"] == "review"]
+    pid = review["id"]
+    # 待确认项：指向两个动作之间，附前后画面，候选是没有漏掉和已补上
+    assert "第 2 个动作和第 3 个动作之间：可能剪掉了一段，有没有少了动作" in page.text[pid]
+    assert [row[0] for row in page.rows[pid][1:]] == [
+        '"none_missing" 没有漏掉动作',
+        '"inserted" 已在这里补上漏掉的动作',
+    ]
+    assert [unquote(src) for src in page.images[pid]] == ["cut-030.0-before.jpg", "cut-030.0-after.jpg"]
+    assert "0:30.0 突变前最后一张画面" in page.text[pid] and "0:30.2 突变后第一张画面" in page.text[pid]
+    assert "草稿里现在" not in page.text[pid]
+    # 时间线：这个位置在第 2、3 个动作之间，和待确认项互相链接；不算在第 3 个动作的待确认项里
+    cut = f"cut-{pid}"
+    assert html.index('id="a2"') < html.index(f'id="{cut}"') < html.index('id="a3"')
+    assert "0:30.0–0:30.2" in page.text[cut]
+    assert pid in page.anchors[cut] and cut in page.anchors[pid]
+    assert pid not in page.anchors["a3"]
+    assert '"inserted"（已补上）' in page.text["guide"] and "actions" in page.text["guide"]

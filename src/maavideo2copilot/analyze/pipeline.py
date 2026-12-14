@@ -1,18 +1,20 @@
-"""analyze 的流水线：视频输入 → 画面状态与 HUD → 视频准入（对局切分、开局、跳剪）→ 关卡 → 倍速 → 编队名单 → 部署
-→ 部署观测 → 草稿。"""
+"""analyze 的流水线：视频输入 → 画面状态与 HUD → 视频准入（对局切分、开局、跳剪）→ 关卡 → 难度 → 倍速 → 编队名单
+→ 部署 → 部署观测 → 草稿。"""
 
+import functools
 import json
+import re
 import sys
 from collections import Counter
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
 from maavideo2copilot.analyze import evidence
 from maavideo2copilot.analyze.admission import (
     NO_TITLE,
-    TITLE_AFTER_START,
     AdmissionFrame,
+    SuspectedCut,
     admit,
     opening_titles,
     seconds,
@@ -25,10 +27,14 @@ from maavideo2copilot.analyze.projection import tile_centers
 from maavideo2copilot.analyze.report import write_report
 from maavideo2copilot.analyze.screen import (
     BATTLE_SCREENS,
+    KILLS_REGION,
+    RAID_BUTTON,
     SPEED_BUTTON_REGION,
+    START_BUTTON_REGION,
     TITLE_REGION,
     EliteIcons,
     Reading,
+    RoleIcons,
     Screen,
     ScreenReader,
 )
@@ -38,14 +44,19 @@ from maavideo2copilot.observation import (
     Candidate,
     DeploymentObservation,
     Difficulty,
+    DifficultyBasis,
+    DifficultyDecision,
     Estimate,
     Evidence,
+    PossibleCut,
     Source,
     SpeedState,
     SpeedToggle,
     TimeSpan,
+    Unit,
+    UnitKind,
 )
-from maavideo2copilot.resources import Resources, StageInfo
+from maavideo2copilot.resources import Resources, StageInfo, UnknownOperator
 
 SCAN_FPS = 5  # 平时的扫描帧率
 _FORMATION_GAP = 1.0  # 同一段编队界面相邻两个扫描帧之间最长的空档（秒）
@@ -74,20 +85,13 @@ def _progress(message: str) -> None:
 
 
 def scan(video: Video, reader: ScreenReader) -> list[Scanned]:
-    """低帧率扫描全片，判定每帧的画面状态并读出 HUD；每个对局开局前后读关卡标题。"""
+    """低帧率扫描全片，判定每帧的画面状态并读出 HUD 和关卡标题。战斗画面上也读标题：连续几关剪在一起时，
+    下一关的开场标题会直接叠在战斗画面上（见 admission.split_battles）。"""
     step = max(1, round(video.fps / SCAN_FPS))
     result = []
-    battle_start = None  # 当前这一段连续战斗画面的开始时间
     total = video.frame_count // step
     for n, (index, frame, change) in enumerate(video.scan(step)):
-        t = video.time(index)
-        want_title = battle_start is None or t - battle_start <= TITLE_AFTER_START
-        reading = reader.read(frame, want_title=want_title)
-        if reading.screen not in BATTLE_SCREENS:
-            battle_start = None
-        elif battle_start is None:
-            battle_start = t
-        result.append(Scanned(index, t, reading, change))
+        result.append(Scanned(index, video.time(index), reader.read(frame, want_title=True), change))
         if n % 100 == 0:
             _progress(f"扫描画面 {n}/{total}")
     return result
@@ -105,6 +109,8 @@ def admission_frames(samples: Sequence[Scanned]) -> list[AdmissionFrame]:
             level=s.reading.level,
             title=s.title,
             speed_active=s.reading.speed.active if s.reading.speed else None,
+            remaining=s.reading.remaining,
+            cards=s.reading.cards,
         )
         for s in samples
     ]
@@ -142,7 +148,6 @@ def speed_timeline(samples: Sequence[Scanned]) -> SpeedTimeline | None:
 class StageGuess:
     infos: dict[str, StageInfo]  # 关卡 id（不含突袭后缀）-> 关卡信息
     stage: tuple[Candidate[str], ...]
-    difficulty: tuple[Candidate[Difficulty], ...]
     title: Scanned  # 用作证据的标题帧
 
 
@@ -160,25 +165,17 @@ def guess_stage(samples: Sequence[Scanned], start: Scanned, resources: Resources
         )
     infos: dict[str, StageInfo] = {}
     weights: Counter[str] = Counter()
-    raid: set[str] = set()
     for _, stages in matched:
         bases: dict[str, StageInfo] = {}
         for info in stages:
-            base = info.stage_id.removesuffix(_RAID_SUFFIX)
-            bases.setdefault(base, info)
-            if info.stage_id.endswith(_RAID_SUFFIX):
-                raid.add(base)
+            bases.setdefault(info.stage_id.removesuffix(_RAID_SUFFIX), info)
         for base, info in bases.items():
             infos.setdefault(base, info)
             weights[base] += 1 / len(matched) / len(bases)
     stage = tuple(Candidate(base, round(w, 3)) for base, w in weights.most_common())
     top = stage[0].value
-    if top in raid:
-        difficulty = (Candidate(Difficulty.NORMAL, 0.5), Candidate(Difficulty.RAID, 0.5))
-    else:
-        difficulty = (Candidate(Difficulty.NORMAL, 1.0),)
     best = next(s for s, stages in matched if top in _bases(stages))
-    return StageGuess(infos, stage, difficulty, best)
+    return StageGuess(infos, stage, best)
 
 
 def _title_stages(reading: Reading, resources: Resources) -> list[StageInfo]:
@@ -227,24 +224,76 @@ def last_formation(samples: Sequence[Scanned], start: Scanned) -> list[Scanned]:
     return run
 
 
-def analyze(video: Video, out_dir: Path, source: Source, resources: Resources, battle: int | None = None) -> dict:
-    """分析一个通关视频，把草稿、报告和证据图写进 out_dir，返回草稿。battle 是 --battle 指定的对局编号（从 1 开始）。
+def shows_stage(reading: Reading, stage: StageInfo) -> bool:
+    """开战前画面上的关卡详情是不是这一关：读到的代号一行里有这一关的代号（后面不紧跟数字或连字符，免得把 1-11 当成
+    1-1），关卡名一行里有这一关的名字。详情页只显示基础代号，普通和突袭共用。"""
+    code = re.search(re.escape(stage.code) + r"(?![0-9-])", reading.pre_battle_code or "")
+    return code is not None and stage.name in (reading.pre_battle_name or "")
+
+
+def judge_difficulty(
+    samples: Sequence[Scanned], start: Scanned, stage: StageInfo, chosen: Difficulty | None = None
+) -> tuple[Difficulty, DifficultyBasis, Scanned | None]:
+    """作业的难度、依据和用作证据的开战前画面帧。stage 是本对局的关卡，chosen 是 --difficulty 指定的难度，优先于画面。
+
+    看对局开始前、显示的正是本关的最后一帧开战前画面（中间隔着战斗画面的属于前一个对局）：按钮是“开始突袭”时是突袭，
+    否则是普通。别的关卡的、读不出是哪一关的开战前画面都不算。没拍到本关的开战前画面时按普通。
+    视频里只看得到打的那一种难度，所以不会判成兼容。
+    """
+    if chosen is not None:
+        return chosen, DifficultyBasis.ARGUMENT, None
+    last = None
+    for s in samples:
+        if s.index >= start.index:
+            break
+        if s.reading.screen in BATTLE_SCREENS:
+            last = None
+        elif s.reading.screen == Screen.PRE_BATTLE and shows_stage(s.reading, stage):
+            last = s
+    if last is None:
+        return Difficulty.NORMAL, DifficultyBasis.NO_PRE_BATTLE, None
+    if last.reading.start_button == RAID_BUTTON:
+        return Difficulty.RAID, DifficultyBasis.RAID_BUTTON, last
+    return Difficulty.NORMAL, DifficultyBasis.NORMAL_PRE_BATTLE, last
+
+
+def analyze(
+    video: Video,
+    out_dir: Path,
+    source: Source,
+    resources: Resources,
+    battle: int | None = None,
+    difficulty: Difficulty | None = None,
+) -> dict:
+    """分析一个通关视频，把草稿、报告和证据图写进 out_dir，返回草稿。battle 是 --battle 指定的对局编号（从 1 开始），
+    difficulty 是 --difficulty 指定的难度（不指定时按开战前画面判断）。
 
     视频或选中的对局不受支持时抛出 UnsupportedVideo；有多个对局又没有指定、或指定的编号不存在时抛出 BattleChoiceNeeded。
     """
     ocr = resources.ocr_models()
-    reader = ScreenReader(TextRecognizer(ocr.rec, ocr.keys), EliteIcons(resources.elite_icons()))
+    reader = ScreenReader(
+        TextRecognizer(ocr.rec, ocr.keys), EliteIcons(resources.elite_icons()), RoleIcons(resources.role_icons())
+    )
     samples = scan(video, reader)
     detector = OperatorDetector(resources.detector_model())
     chosen = admit(admission_frames(samples), lambda k: len(detector(video.frame(samples[k].index))), battle)
     start, end = samples[chosen.first], samples[chosen.end]
-    battle_samples = [s for s in samples if start.index <= s.index < end.index]
+    # 对局的画面和准入的口径一样：Battle.end 是结算画面时不算进对局，没有结算画面时它是最后一个战斗帧，算进对局
+    stop = chosen.end if end.reading.screen == Screen.SETTLEMENT else chosen.end + 1
+    battle_samples = samples[chosen.first : stop]
 
     guess = guess_stage(samples, start, resources)
     title_image = evidence.mark_region(video.frame(guess.title.index), TITLE_REGION)
     title_evidence = (
         Evidence(evidence.save(out_dir, "stage-title.jpg", title_image), "开场标题：关卡代号", guess.title.time),
     )
+    stage_info = guess.infos[guess.stage[0].value]
+    level, basis, pre_battle = judge_difficulty(samples, start, stage_info, difficulty)
+    difficulty_evidence: tuple[Evidence, ...] = ()
+    if pre_battle is not None:
+        image = _save_frame(video, out_dir, "pre-battle.jpg", pre_battle, START_BUTTON_REGION)
+        note = f"开战前画面：按钮是“{pre_battle.reading.start_button}”"
+        difficulty_evidence = (Evidence(image, note, pre_battle.time),)
 
     speeds = speed_timeline(battle_samples)
     if speeds is None:
@@ -276,9 +325,26 @@ def analyze(video: Video, out_dir: Path, source: Source, resources: Resources, b
     identifier = Identifier(resources)
     roster = identifier.roster([s.reading.roster for s in last_formation(samples, start)])
     _progress(f"编队名单：{'、'.join(roster)}" if roster else "没有读到编队名单，不核对干员是否在编队内")
-    geometry = stage_geometry(resources, guess.infos[guess.stage[0].value])
-    finder = DeployFinder(video, reader, detector, geometry, out_dir, identifier, roster)
-    deployments = finder.find([Sample(s.index, s.time, s.reading.screen, s.reading.cost) for s in battle_samples])
+    geometry = stage_geometry(resources, stage_info)
+    devices = stage_devices(resources, stage_info)
+    finder = DeployFinder(
+        video,
+        reader,
+        detector,
+        geometry,
+        out_dir,
+        identifier,
+        roster,
+        devices,
+        functools.cache(summons_of(resources)),
+        stage_preplaced(resources, stage_info),
+    )
+    deployments = finder.find(
+        [
+            Sample(s.index, s.time, s.reading.screen, s.reading.cost, s.reading.remaining, s.reading.cards)
+            for s in battle_samples
+        ]
+    )
 
     end_note = (
         "第一张结算画面" if end.reading.screen == Screen.SETTLEMENT else "视频里没有结算画面，用最后一个战斗帧代替"
@@ -287,17 +353,69 @@ def analyze(video: Video, out_dir: Path, source: Source, resources: Resources, b
         source=source,
         battle=TimeSpan(start.time, end.time),
         stage=Estimate(guess.stage, title_evidence),
-        difficulty=Estimate(guess.difficulty, title_evidence),
+        difficulty=DifficultyDecision(level, basis, difficulty_evidence),
         roster=roster,
         initial_speed=initial_speed,
         speed_toggles=toggles,
         deployments=tuple(deployments),
         battle_end=Evidence(_save_frame(video, out_dir, "battle-end.jpg", end), end_note, end.time),
+        units=tuple(finder.units),
+        possible_cuts=tuple(_possible_cut(video, out_dir, samples, n, cut) for n, cut in enumerate(chosen.cuts, 1)),
     )
     draft = compile_draft(observation, resources.versions, load_protocol(resources).minimum_required)
     (out_dir / DRAFT_FILE).write_text(json.dumps(draft, ensure_ascii=False, indent=2) + "\n", "utf-8")
     write_report(out_dir, draft)
     return draft
+
+
+def stage_devices(resources: Resources, info: StageInfo) -> tuple[Unit, ...]:
+    """本关待部署区里的关卡装置（单关文件的 tokenCards，含编队时才选的卡）。"""
+    return tuple(
+        Unit(c.token.name, UnitKind.DEVICE, c.token.costs, c.token.directional)
+        for c in resources.stage_level(info).token_cards
+    )
+
+
+def stage_preplaced(resources: Resources, info: StageInfo) -> dict[tuple[int, int], Unit]:
+    """本关预先摆在地图上的关卡装置（单关文件的 tokenInsts）：格子 -> 装置。"""
+    return {
+        i.location: Unit(i.token.name, UnitKind.DEVICE, i.token.costs, i.token.directional)
+        for i in resources.stage_level(info).token_insts
+    }
+
+
+def summons_of(resources: Resources) -> Callable[[str], tuple[Unit, ...]]:
+    """按干员名查这名干员（各形态）的召唤物。"""
+
+    def summons(name: str) -> tuple[Unit, ...]:
+        units: list[Unit] = []
+        for form in resources.operators(name):
+            try:
+                tokens = resources.summons(form.char_id)
+            except UnknownOperator:  # MAA 有、游戏数据里还没有的干员
+                continue
+            units += [Unit(t.name, UnitKind.SUMMON, t.costs, t.directional) for t in tokens]
+        return tuple(dict.fromkeys(units))
+
+    return summons
+
+
+def _possible_cut(video: Video, out_dir: Path, samples: Sequence[Scanned], n: int, cut: SuspectedCut) -> PossibleCut:
+    """准入找到的可能剪掉了一段的位置，附上突变前后的画面，框出击杀数。"""
+    before, after = samples[cut.before], samples[cut.after]
+    evidence = (
+        Evidence(
+            _save_frame(video, out_dir, f"cut-{n:02d}-before.jpg", before, KILLS_REGION),
+            "突变前最后一张画面，框出击杀数",
+            before.time,
+        ),
+        Evidence(
+            _save_frame(video, out_dir, f"cut-{n:02d}-after.jpg", after, KILLS_REGION),
+            "突变后第一张画面，框出击杀数",
+            after.time,
+        ),
+    )
+    return PossibleCut(before.time, after.time, cut.note, evidence)
 
 
 def _save_frame(

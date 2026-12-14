@@ -5,7 +5,7 @@ import http.client
 import json
 import re
 import urllib.request
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -41,14 +41,23 @@ class Sample:
     notes: str
     corrections: tuple[Correction, ...]
 
+    @property
+    def unverifiable(self) -> frozenset[str]:
+        """标签更正写了 null 的位置：部署的格子或朝向在画面上无法唯一认定，评估不比较（见 compare.reference_deploys）。"""
+        return frozenset(c.pointer for c in self.corrections if c.value is None)
+
 
 @dataclass(frozen=True)
 class Case:
-    """准备好的样本：视频路径和应用过标签更正的人写作业。"""
+    """准备好的样本：视频路径、应用过标签更正的人写作业，以及这份作业里可以部署的召唤物和关卡装置的名字、
+    干员表里没有技能的干员的名字、干员表里朝向不影响执行的干员的名字。"""
 
     sample: Sample
     video: Path
     reference: dict[str, Any]
+    units: frozenset[str] = frozenset()
+    skill_less: frozenset[str] = frozenset()
+    symmetric: frozenset[str] = frozenset()
 
 
 def _text(item: dict[str, Any], key: str, where: str) -> str:
@@ -180,8 +189,15 @@ def prepare(
     video_root: Path | None,
     protocol: CopilotProtocol,
     fetch: Callable[[int], Any] = fetch_copilot,
+    units: Callable[[Any], Collection[str]] = lambda copilot: (),
+    skill_less: Callable[[Any], Collection[str]] = lambda copilot: (),
+    symmetric: Callable[[Any], Collection[str]] = lambda copilot: (),
 ) -> list[Case]:
-    """读清单，找到各样本的视频，取得人写作业并应用标签更正；有任何问题都在运行 analyze 之前报出。"""
+    """读清单，找到各样本的视频，取得人写作业并应用标签更正；有任何问题都在运行 analyze 之前报出。
+    units 给出一份作业里可以部署的召唤物和关卡装置的名字（draft.finalize.copilot_units），用来判断部署的类别；
+    skill_less 给出干员表里没有技能的干员的名字（draft.finalize.skill_less_operators），这些干员不比较几技能；
+    symmetric 给出干员表里朝向不影响执行的干员的名字（analyze.identity.symmetric_operators），工具没有问朝向时
+    这些干员的朝向不比较。"""
     try:
         text = manifest.read_text("utf-8")
     except (OSError, UnicodeDecodeError) as e:
@@ -200,8 +216,10 @@ def prepare(
         except ManifestError as e:
             raise ManifestError(f"样本 {sample.id}：{e}") from None
         try:
-            reference_deploys(reference, protocol)
+            names = frozenset(units(reference))
+            no_skills = frozenset(skill_less(reference))
+            reference_deploys(reference, protocol, names, no_skills, sample.unverifiable)
         except InvalidReference as e:
             raise ManifestError(f"样本 {sample.id} 的人写作业不能用来比较：{e}") from None
-        cases.append(Case(sample, video, reference))
+        cases.append(Case(sample, video, reference, names, no_skills, frozenset(symmetric(reference))))
     return cases

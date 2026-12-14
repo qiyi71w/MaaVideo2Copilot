@@ -38,11 +38,18 @@ OCR_KEYS = "resource/PaddleOCR/rec/keys.txt"
 COPILOT_PROTOCOL = "docs/zh-cn/protocol/copilot-schema.md"
 # 精英化图标模板（1280×720 画面上的大小），按精英 0、1、2 排列。
 ELITE_ICONS = tuple(f"resource/template/Roguelike/base/RoguelikeRecruitElite{e}.png" for e in range(3))
+# 待部署区卡片左上角的职业图标模板（1280×720 画面上的大小）。召唤物和关卡装置的卡是 Drone 图标。
+ROLE_ICONS = {
+    role.lower(): f"resource/template/Battle/OperRole/BattleOperRole{role}.png"
+    for role in ("Caster", "Drone", "Medic", "Pioneer", "Sniper", "Special", "Support", "Tank", "Warrior")
+}
 
 _EXCEL = "zh_CN/gamedata/excel/"
 CHARACTER_TABLE = _EXCEL + "character_table.json"
 CHAR_PATCH_TABLE = _EXCEL + "char_patch_table.json"
 SKILL_TABLE = _EXCEL + "skill_table.json"
+# 单关文件：路径是关卡总表里的 levelId 加 .json，用到时才下载。
+LEVEL_DIR = "zh_CN/gamedata/levels/"
 
 MAA = Upstream(
     key="maa",

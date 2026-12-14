@@ -11,7 +11,7 @@ from typing import Any
 
 from maavideo2copilot.analyze import DRAFT_FILE
 from maavideo2copilot.draft.protocol import CopilotProtocol
-from maavideo2copilot.evaluate.compare import CATEGORIES, FIELDS, SILENT_ERROR, compare
+from maavideo2copilot.evaluate.compare import CATEGORIES, FIELDS, SILENT_ERROR, UNVERIFIABLE_FIELDS, compare
 from maavideo2copilot.evaluate.manifest import Case, Sample
 
 RESULT_FILE = "evaluation.json"
@@ -63,6 +63,9 @@ def evaluate(
         if path.is_symlink():
             raise OutputConflict(f"输出目录里的 {path} 是符号链接；评估只写在输出目录里，不经过链接写入")
     totals = {f: dict.fromkeys(CATEGORIES, 0) for f in FIELDS}
+    no_direction_ui = 0
+    direction_symmetric = 0
+    unverifiable = dict.fromkeys(UNVERIFIABLE_FIELDS, 0)
     samples: list[dict[str, Any]] = []
     failed: list[dict[str, Any]] = []
     for n, case in enumerate(cases, 1):
@@ -86,10 +89,16 @@ def evaluate(
             progress(f"  analyze 失败，退出码 {code}")
         else:
             draft = json.loads((out / rel / DRAFT_FILE).read_text("utf-8"))
-            result = compare(draft, case.reference, protocol)
+            result = compare(
+                draft, case.reference, protocol, case.units, case.skill_less, case.sample.unverifiable, case.symmetric
+            )
             for field, counts in result["fields"].items():
                 for category, count in counts.items():
                     totals[field][category] += count
+            no_direction_ui += result["direction_not_compared"]
+            direction_symmetric += result["direction_symmetric"]
+            for field, count in result["reference_unverifiable"].items():
+                unverifiable[field] += count
             entry["pending"] = len(draft["pending"])
             entry["resources"] = draft["resources"]
             entry.update(result)
@@ -100,6 +109,9 @@ def evaluate(
         "samples": samples,
         "failed": failed,
         "totals": totals,
+        "direction_not_compared": no_direction_ui,
+        "direction_symmetric": direction_symmetric,
+        "reference_unverifiable": unverifiable,
         "silent_errors": silent,
         "zero_silent_errors": not failed and silent == 0,
     }
@@ -113,6 +125,20 @@ def summary_lines(result: dict[str, Any]) -> list[str]:
     for field in FIELDS:
         counts = result["totals"][field]
         lines.append(f"  {FIELD_LABELS[field]}：" + " / ".join(str(counts[c]) for c in CATEGORIES))
+    if result["direction_not_compared"]:
+        lines.append(f"没有朝向选择界面、朝向不比较的召唤物和关卡装置部署：{result['direction_not_compared']} 个")
+    if result["direction_symmetric"]:
+        lines.append(
+            f"攻击范围旋转对称、技能和天赋和朝向无关、工具没有问朝向的干员部署（朝向不比较）：{result['direction_symmetric']} 个"
+        )
+        for s in samples:
+            if s.get("direction_symmetric"):
+                lines.append(f"  {s['id']}：{s['direction_symmetric']} 个")
+    if any(result["reference_unverifiable"].values()):
+        lines.append("参照无法核对、未比较的字段：" + _unverifiable(result["reference_unverifiable"]))
+        for s in samples:
+            if any(s.get("reference_unverifiable", {}).values()):
+                lines.append(f"  {s['id']}：" + _unverifiable(s["reference_unverifiable"]))
     not_compared = [s["id"] for s in samples if s["analyze_exit_code"] == 0 and not s["compared"]]
     if not_compared:
         lines.append(f"部署对应不上、其他字段未比较的样本：{'、'.join(not_compared)}")
@@ -133,3 +159,7 @@ def summary_lines(result: dict[str, Any]) -> list[str]:
             f"零静默错误：不成立（静默错误 {result['silent_errors']} 个，analyze 失败的样本 {len(failed)} 个）"
         )
     return lines
+
+
+def _unverifiable(counts: dict[str, int]) -> str:
+    return "，".join(f"{FIELD_LABELS[field]} {n} 个" for field, n in counts.items() if n)

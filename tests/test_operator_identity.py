@@ -15,6 +15,8 @@ from maavideo2copilot.observation import (
     DeployEvent,
     DeploymentObservation,
     Difficulty,
+    DifficultyBasis,
+    DifficultyDecision,
     Estimate,
     Evidence,
     Flag,
@@ -25,7 +27,7 @@ from maavideo2copilot.observation import (
 from maavideo2copilot.resources import GAMEDATA, Operator, ResourceCache, Skill, UnknownOperator, open_resources
 from maavideo2copilot.resources import upstream as up
 
-# 名字 -> [(char_id, position, 技能名, 各精英阶段的等级上限)]。阿米娅有近战、远程两种形态。
+# 名字 -> [(char_id, position, 技能名, 各精英阶段的等级上限)]。阿米娅有近战、远程两种形态；Lancet-2 没有技能。
 OPERATORS = {
     "冻河": [("char_a", "RANGED", ["冰河之息", "寒潮"], (50, 80, 90))],
     "塔露拉": [("char_b", "MELEE", ["焚烬", "灼痕", "寒潮"], (50, 80, 90))],
@@ -36,6 +38,7 @@ OPERATORS = {
         ("char_f", "MELEE", ["影霄", "铳影"], (50, 80, 90)),
     ],
     "歌蕾蒂娅": [("char_g", "MELEE", ["攻防一体", "潮涌", "怒潮凛冬"], (50, 80, 90))],
+    "Lancet-2": [("char_h", "RANGED", [], (30,))],
 }
 # 职业特性额外允许放置的位置：歌蕾蒂娅是钩索师，特性“可以放置于远程位”。
 TRAITS = {"char_g": frozenset({"RANGED"})}
@@ -79,7 +82,7 @@ def compile_one(identity, roster=()):
     evidence = (Evidence("deploy-01-panel.jpg", "信息面板", 18.0),)
     event = DeployEvent(
         video_time=18.0,
-        operator=identity.operator,
+        name=identity.name,
         skill=identity.skill,
         elite=identity.elite,
         location=(Candidate((1, 1), 0.99),),
@@ -91,7 +94,7 @@ def compile_one(identity, roster=()):
         source=Source("sample.mp4"),
         battle=TimeSpan(12.0, 104.0),
         stage=Estimate((Candidate("act56side_ex04", 1.0),), evidence),
-        difficulty=Estimate((Candidate(Difficulty.RAID, 1.0),), evidence),
+        difficulty=DifficultyDecision(Difficulty.RAID, DifficultyBasis.RAID_BUTTON),
         roster=tuple(roster),
         initial_speed=SpeedState(1, evidence),
         speed_toggles=(),
@@ -107,8 +110,8 @@ def pending_at(draft, pointer):
 
 def test_clear_panel_gives_operator_and_skill_number():
     identity = identify("德克萨斯", "冲锋号令·γ型")
-    assert identity.operator[0] == Candidate("德克萨斯", 0.99)
-    assert identity.operator[0].confidence - identity.operator[1].confidence >= 0.2  # 缄默德克萨斯 只是相近
+    assert identity.name[0] == Candidate("德克萨斯", 0.99)
+    assert identity.name[0].confidence - identity.name[1].confidence >= 0.2  # 缄默德克萨斯 只是相近
     assert values(identity.skill) == [1]
     draft = compile_one(identity)
     assert draft["copilot"]["actions"][0]["name"] == "德克萨斯"
@@ -126,10 +129,20 @@ def test_skill_name_is_matched_only_within_the_operators_own_skills():
 
 
 def test_misread_skill_name_becomes_pending_with_the_right_number_among_candidates():
-    identity = identify("冻河", "冰河之")
+    # 只读出“冰河之息”的一半：把握 0.99 × 0.5，低于几技能的阈值
+    identity = identify("冻河", "冰之")
     draft = compile_one(identity)
     [item] = pending_at(draft, "/opers/0/skill")
     assert 1 in [c["value"] for c in item["candidates"]]
+
+
+def test_skill_less_operator_gets_skill_zero_and_no_skill_items():
+    # 面板上没有技能名可读：几技能直接是 0，草稿里技能用法也写 0，两项都不列待确认项。
+    identity = identify("Lancet-2", "")
+    assert identity.skill == (Candidate(0, 1.0),)
+    draft = compile_one(identity)
+    assert draft["copilot"]["opers"] == [{"name": "Lancet-2", "skill": 0, "skill_usage": 0, "generated": True}]
+    assert not pending_at(draft, "/opers/0/skill") and not pending_at(draft, "/opers/0/skill_usage")
 
 
 def test_operator_not_in_roster_is_pending_with_roster_names_as_candidates():
@@ -145,7 +158,7 @@ def test_operator_not_in_roster_is_pending_with_roster_names_as_candidates():
 
 def test_name_not_in_operator_data_is_pending():
     identity = identify("某位新干员", "新技能")
-    assert identity.operator == () and identity.skill == ()
+    assert identity.name == () and identity.skill == ()
     draft = compile_one(identity)
     assert draft["copilot"]["actions"][0]["name"] is None
     assert pending_at(draft, "/actions/0/name")[0]["candidates"] == []
@@ -163,7 +176,7 @@ class WithNewOperator(Catalog):
 
 def test_operator_missing_from_game_data_keeps_its_name_without_skill_or_elite_candidates():
     identity = Identifier(WithNewOperator()).identify(panels("新干员", "新技能"))
-    assert values(identity.operator) == ["新干员"]
+    assert values(identity.name) == ["新干员"]
     assert identity.skill == () and identity.elite == ()
 
 
@@ -176,7 +189,7 @@ def test_game_data_download_failure_while_identifying_fails_analyze_without_a_dr
     (ResourceCache().file_path(GAMEDATA, open_resources().gamedata_sha, table)).unlink()
     fake.stop()  # 缺的表补下载不了
 
-    def identifying(video, staging, source, resources, battle=None):
+    def identifying(video, staging, source, resources, battle=None, difficulty=None):
         Identifier(resources).identify(panels("德克萨斯", "剑雨"))
         (staging / "draft.json").write_text("{}", "utf-8")
         return {"copilot": {"actions": [], "stage_name": "act56side_ex04"}, "pending": []}
@@ -236,8 +249,14 @@ def test_switched_card_only_counts_from_the_direction_ui_of_the_final_drag():
     final = final_card(reads, 30)
     assert [i for i, _ in final] == [30, 31, 32]
     identity = Identifier(Catalog()).identify([t for _, t in final])
-    assert identity.operator == (Candidate("塔露拉", 0.99),)
+    assert identity.name == (Candidate("塔露拉", 0.99),)
     assert values(identity.skill) == [1]
+    # 拖动时技能名一栏换成“拖回中心区域取消”：同一张卡在朝向选择 UI 出现前的读数也算，技能名从那里来。
+    held = [(i, panels("塔露拉", "焚烬", frames=1)[0]) for i in range(20, 30)]
+    dragged = [(i, panels("塔露拉", "拖回中心区域取消", frames=1)[0]) for i in range(33, 36)]
+    final = final_card(reads[:6] + held + dragged, 33)
+    assert [i for i, _ in final] == [*range(20, 30), 33, 34, 35]
+    assert values(Identifier(Catalog()).identify([t for _, t in final]).skill) == [1]
     # 没找到朝向选择 UI 时用全部读数：混了两张卡，干员名列为待确认项。
     ident = Identifier(Catalog())
     mixed = ident.identify([t for _, t in final_card(reads, None)], one_card=False)
@@ -249,7 +268,7 @@ def test_switched_card_only_counts_from_the_direction_ui_of_the_final_drag():
     assert "塔露拉" in [c["value"] for c in item["candidates"]]
     # 只是读丢了前缀（相像的名字）不算换卡。
     truncated = panels("缄默德克萨斯", "暗锋", frames=6) + panels("德克萨斯", "暗锋", frames=1)
-    assert ident.identify(truncated, one_card=False).operator[0].value == "缄默德克萨斯"
+    assert ident.identify(truncated, one_card=False).name[0].value == "缄默德克萨斯"
 
 
 def test_roster_keeps_names_read_in_most_formation_frames():

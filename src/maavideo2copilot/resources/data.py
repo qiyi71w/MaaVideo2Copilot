@@ -1,6 +1,8 @@
 """在一组固定 SHA 上查询关卡地图、干员、技能和模型。"""
 
 import json
+import re
+from collections.abc import Iterable
 from dataclasses import dataclass
 from functools import cached_property
 from pathlib import Path
@@ -19,6 +21,7 @@ BUILDABLE_POSITIONS: dict[int, frozenset[str]] = {
 }
 # 职业特性里写明可以额外放置的位置，例如钩索师、推击手是近战干员，特性写着“可以放置于远程位”。
 _TRAIT_POSITIONS = {"可以放置于远程位": "RANGED", "可以放置于近战位": "MELEE"}
+_LEVEL_SEGMENT = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.#-]*")  # levelId 里的一段路径；不允许 .. 和空段
 
 
 @dataclass(frozen=True)
@@ -65,6 +68,44 @@ class Skill:
 
 
 @dataclass(frozen=True)
+class Token:
+    """召唤物或关卡装置的数据条目。名字取自 MAA 的单位数据，费用取自游戏数据。"""
+
+    token_id: str  # 如 token_10002_kalts_mon3tr、trap_341_dsjtzd
+    name: str
+    costs: tuple[int, ...]  # 各阶段的部署费用
+    # 攻击范围随朝向变化（按四个方向旋转后不完全相同）。这样的单位部署时会出现朝向选择界面；范围旋转后不变或没有攻击
+    # 范围的单位（棋子、障碍物、自爆榴弹）没有朝向选择界面。
+    directional: bool = False
+
+
+@dataclass(frozen=True)
+class TokenCard:
+    """单关文件 predefines.tokenCards 的一项：本关待部署区里的关卡装置卡。"""
+
+    token: Token
+    count: int  # 初始数量
+    hidden: bool  # 编队时才选的卡（游戏数据里 hidden 为 true）
+
+
+@dataclass(frozen=True)
+class TokenInst:
+    """单关文件 predefines.tokenInsts 的一项：预先摆在地图上的关卡装置。"""
+
+    token: Token
+    location: tuple[int, int]  # 格子 (列, 行)，与作业和关卡地图一样行号自上而下
+    hidden: bool
+
+
+@dataclass(frozen=True)
+class StageLevel:
+    """单关文件里的关卡装置。"""
+
+    token_cards: tuple[TokenCard, ...]
+    token_insts: tuple[TokenInst, ...]
+
+
+@dataclass(frozen=True)
 class OcrModels:
     det: Path
     rec: Path
@@ -74,6 +115,51 @@ class OcrModels:
 def _load_json(path: Path) -> Any:
     with path.open("rb") as f:
         return json.load(f)
+
+
+def _phase_costs(entry: dict[str, Any]) -> tuple[int, ...]:
+    """游戏数据条目各阶段的部署费用；某阶段没写费用时跳过。"""
+    costs = []
+    for phase in entry.get("phases") or []:
+        frames = phase.get("attributesKeyFrames") or []
+        cost = frames[0].get("data", {}).get("cost") if frames else None
+        if isinstance(cost, int):
+            costs.append(cost)
+    return tuple(costs)
+
+
+def range_turns(cells: Iterable[Iterable[int]]) -> bool:
+    """攻击范围（格子偏移）转 90 度以后和原来不同：朝向会改变它覆盖的格子。"""
+    shape = {(dx, dy) for dx, dy in cells}
+    return {(-dy, dx) for dx, dy in shape} != shape
+
+
+# 技能和天赋说明里和方向有关的词（宁可多算：多算只会多问一次朝向）。从游戏数据里攻击范围旋转对称的干员的说明中整理，
+# 再补上同义的说法。单独的“后”“前”太常见（“部署后”“之前”），不算。
+FACING_WORDS = (
+    "方向",
+    "朝向",
+    "前方",
+    "向前",
+    "正前",
+    "前面",
+    "面前",
+    "前排",
+    "身前",
+    "身后",
+    "背后",
+    "后方",
+    "后面",
+    "向后",
+    "后排",
+    "两侧",
+    "侧面",
+    "侧方",
+    "左右",
+    "直线",
+)
+_FACING_WORDS = re.compile("|".join(FACING_WORDS))
+_TAG = re.compile(r"<[^>]*>")
 
 
 class Resources:
@@ -193,6 +279,66 @@ class Resources:
         """干员各精英阶段的等级上限，按精英 0、精英 1……排列。"""
         return tuple(phase["maxLevel"] for phase in self._character(char_id)["phases"])
 
+    def skills_use_facing(self, char_id: str) -> bool:
+        """技能（各等级）或天赋（各候选）和朝向有关：改用的攻击范围转 90 度后不同，或者说明文字里有和方向有关的词
+        （FACING_WORDS；有的效果没有单独的攻击范围，例如“朝部署方向推动”“向前方喷洒”“身后一格”）。"""
+        character = self._character(char_id)
+        entries = [
+            level
+            for entry in character["skills"]
+            for level in self._skill_table.get(entry.get("skillId"), {}).get("levels") or []
+        ]
+        entries += [c for talent in character.get("talents") or [] for c in talent.get("candidates") or []]
+        for entry in entries:
+            range_id = entry.get("rangeId")
+            if range_id and range_turns(self.attack_range(range_id)):
+                return True
+            text = entry.get("description")
+            if isinstance(text, str) and _FACING_WORDS.search(_TAG.sub("", text)):
+                return True
+        return False
+
+    def costs(self, char_id: str) -> tuple[int, ...]:
+        """干员、召唤物或关卡装置各阶段的部署费用（游戏数据里的基础值）。"""
+        return _phase_costs(self._character(char_id))
+
+    def _token(self, token_id: str) -> Token | None:
+        """召唤物或关卡装置的条目；两份数据都没有这个 id 时返回 None。攻击范围先取 MAA 单位数据的 rangeId，
+        没有时取游戏数据各阶段的 rangeId；攻击范围表里查不到的范围不算。"""
+        entry = self._battle_data["chars"].get(token_id) or self._characters.get(token_id)
+        if entry is None:
+            return None
+        character = self._characters.get(token_id, {})
+        range_ids = entry.get("rangeId") or [p.get("rangeId") for p in character.get("phases") or []]
+        ranges = self._battle_data["ranges"]
+        directional = any(range_turns(ranges[r]) for r in dict.fromkeys(range_ids) if r in ranges)
+        return Token(token_id, entry["name"], _phase_costs(character), directional)
+
+    def summons(self, char_id: str) -> list[Token]:
+        """干员的召唤物（游戏数据的 displayTokenDict）。数据里查不到条目的召唤物不列出。"""
+        tokens = (self._token(t) for t in self._character(char_id).get("displayTokenDict") or {})
+        return [t for t in tokens if t is not None]
+
+    def stage_level(self, stage: StageInfo) -> StageLevel:
+        """关卡的单关文件里的关卡装置：待部署区的装置卡（tokenCards）和预先摆在地图上的装置（tokenInsts）。"""
+        if not all(_LEVEL_SEGMENT.fullmatch(part) for part in stage.level_id.split("/")):
+            raise ResourceError(f"关卡 {stage.stage_id} 的 levelId 不是合法的路径：{stage.level_id!r}")
+        data = _load_json(self._gamedata(up.LEVEL_DIR + stage.level_id + ".json", validate.level))
+        predefines = data.get("predefines") or {}
+        height = len(data["mapData"]["map"])
+        cards, insts = [], []
+        for entry in predefines.get("tokenCards") or []:
+            token = self._token(entry["inst"]["characterKey"])
+            if token is not None:
+                cards.append(TokenCard(token, entry.get("initialCnt") or 0, bool(entry.get("hidden"))))
+        for entry in predefines.get("tokenInsts") or []:
+            token = self._token(entry["inst"]["characterKey"])
+            if token is not None:
+                # 单关文件的行号自下而上，地图数组和作业的行号自上而下。
+                cell = (entry["position"]["col"], height - 1 - entry["position"]["row"])
+                insts.append(TokenInst(token, cell, bool(entry.get("hidden"))))
+        return StageLevel(tuple(cards), tuple(insts))
+
     def detector_model(self) -> Path:
         """干员检测器 operators_det.onnx。"""
         return self._maa(up.DETECTOR_MODEL, validate.onnx_model)
@@ -208,6 +354,10 @@ class Resources:
     def elite_icons(self) -> tuple[Path, ...]:
         """MAA 的精英化图标模板（PNG），按精英 0、1、2 排列。"""
         return tuple(self._maa(rel, validate.icon) for rel in up.ELITE_ICONS)
+
+    def role_icons(self) -> dict[str, Path]:
+        """MAA 的待部署区卡片职业图标模板（PNG）：职业名小写（"medic" 等，召唤物和关卡装置是 "drone"）-> 路径。"""
+        return {role: self._maa(rel, validate.icon) for role, rel in up.ROLE_ICONS.items()}
 
     def copilot_protocol(self) -> str:
         """MAA 作业协议文档（Markdown）。"""
