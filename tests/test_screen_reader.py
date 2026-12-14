@@ -347,6 +347,18 @@ def test_no_cards_without_a_role_icon_in_the_bottom_right(icons):
     assert RoleIcons(icons).cards(FRAME) == []
 
 
+class EdgeIcons(NoIcons):
+    """职业图标认在画面右边缘和下边缘（误检）：费用、数量角标的裁图有一部分或全部在画面外。"""
+
+    def cards(self, frame):
+        return [screen.CardIcon("tank", 1257, 597, 0.8), screen.CardIcon("medic", 1100, 700, 1.0)]
+
+
+def test_card_icons_at_the_frame_edge_leave_cut_off_readings_unread(icons):
+    cards = ScreenReader(CardOcr(), elite_icons=None, role_icons=EdgeIcons()).cards(strip(icons, []))
+    assert [(c.role, c.cost, c.count) for c in cards] == [("tank", None, None), ("medic", None, None)]
+
+
 def panel_with(icons, role):
     """信息面板左上角放大 2 倍的白色图标（模板反色、去掉四周的边）。"""
     img = FRAME.copy()

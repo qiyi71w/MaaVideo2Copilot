@@ -326,7 +326,16 @@ def analyze(
     geometry = stage_geometry(resources, stage_info)
     devices = stage_devices(resources, stage_info)
     finder = DeployFinder(
-        video, reader, detector, geometry, out_dir, identifier, roster, devices, functools.cache(summons_of(resources))
+        video,
+        reader,
+        detector,
+        geometry,
+        out_dir,
+        identifier,
+        roster,
+        devices,
+        functools.cache(summons_of(resources)),
+        stage_preplaced(resources, stage_info),
     )
     deployments = finder.find(
         [
@@ -363,6 +372,14 @@ def stage_devices(resources: Resources, info: StageInfo) -> tuple[Unit, ...]:
         Unit(c.token.name, UnitKind.DEVICE, c.token.costs, c.token.directional)
         for c in resources.stage_level(info).token_cards
     )
+
+
+def stage_preplaced(resources: Resources, info: StageInfo) -> dict[tuple[int, int], Unit]:
+    """本关预先摆在地图上的关卡装置（单关文件的 tokenInsts）：格子 -> 装置。"""
+    return {
+        i.location: Unit(i.token.name, UnitKind.DEVICE, i.token.costs, i.token.directional)
+        for i in resources.stage_level(info).token_insts
+    }
 
 
 def summons_of(resources: Resources) -> Callable[[str], tuple[Unit, ...]]:

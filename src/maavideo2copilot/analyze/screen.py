@@ -411,6 +411,15 @@ class RoleIcons:
         return s, y
 
 
+def _inside(frame: np.ndarray, box: tuple[int, int, int, int], min_width: int, min_height: int) -> np.ndarray | None:
+    """box（x0, y0, x1, y1）在画面内的部分；截到画面内以后比 min_width × min_height 小时为 None。"""
+    height, width = frame.shape[:2]
+    x0, y0, x1, y1 = max(0, box[0]), max(0, box[1]), min(width, box[2]), min(height, box[3])
+    if x1 - x0 < min_width or y1 - y0 < min_height:
+        return None
+    return frame[y0:y1, x0:x1]
+
+
 def _red_share(image: np.ndarray) -> float:
     """一块画面里红色像素的比例。"""
     if image.size == 0:
@@ -487,22 +496,22 @@ class ScreenReader:
         return int(found[1]) if found and text.score >= _REMAINING_SCORE else None
 
     def cards(self, frame: np.ndarray) -> tuple[Card, ...]:
-        """待部署区的卡片，从左到右。各项相对卡片左上角职业图标的位置按图标的缩放换算。"""
+        """待部署区的卡片，从左到右。各项相对卡片左上角职业图标的位置按图标的缩放换算。费用的裁图被画面边缘截掉
+        一部分、数量角标的裁图太小（图标贴着画面右边或下边，多半是误检）时，这一项读不出（None）。"""
         height, width = frame.shape[:2]
         cards = []
         for icon in self._roles.cards(frame):
             s, x, y = icon.scale, icon.x, icon.y
-            cost = frame[max(0, y - 2) : y + round(26 * s), x + round(29 * s) : x + round(69 * s)]
-            count = frame[
-                y + round(95 * s) : min(height, y + round(122 * s)), x + round(45 * s) : min(width, x + round(90 * s))
-            ]
+            cost_box = (x + round(29 * s), max(0, y - 2), x + round(69 * s), y + round(26 * s))
+            cost = _inside(frame, cost_box, cost_box[2] - cost_box[0], cost_box[3] - cost_box[1])
+            count = _inside(frame, (x + round(45 * s), y + round(95 * s), x + round(90 * s), y + round(122 * s)), 8, 8)
             body = frame[y + round(30 * s) : y + round(80 * s), max(0, x - round(20 * s)) : x + round(76 * s)]
             key = (icon.role, x // 10)
             cards.append(
                 Card(
                     role=icon.role,
-                    cost=self._card_text(("cost", *key), cost, self._card_cost),
-                    count=self._card_text(("count", *key), count, self._card_count) if count.shape[0] >= 8 else None,
+                    cost=None if cost is None else self._card_text(("cost", *key), cost, self._card_cost),
+                    count=None if count is None else self._card_text(("count", *key), count, self._card_count),
                     cooldown=_red_share(body) >= _COOLDOWN_RED,
                     box=(
                         max(0, x - round(26 * s)),

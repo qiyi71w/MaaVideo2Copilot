@@ -5,7 +5,7 @@
 from dataclasses import dataclass, replace
 
 import pytest
-from test_deploy_direction import SIDE, canvas
+from test_deploy_direction import SIDE, canvas, with_diamond
 from test_summon_flow import choose, deploy_event, draft_of, finalize, rejected
 
 from maavideo2copilot.analyze.deploy import DeployFinder, Sample, StageGeometry, card_change
@@ -322,6 +322,7 @@ class F:
     icon: bool | None = None
     white: tuple = ()
     boxes: tuple = ()
+    diamond: tuple[int, int] | None = None  # 侧视机位上朝向选择 UI 的菱形中心所在的格子
 
 
 def side(cost, name, icon=True, **kw):
@@ -348,6 +349,8 @@ class Timeline:
             for tile in f.white:
                 x, y = (round(v) for v in SCREEN[tile])
                 img[y - 40 : y + 10, x - 20 : x + 20] = 255
+        elif f.diamond is not None:
+            img = with_diamond(img, (f.diamond[0] + 4, f.diamond[1] + 3))
         img[0, 0] = (i % 256, i // 256, 7)
         return img
 
@@ -368,7 +371,8 @@ class Timeline:
         return self.at(img).icon
 
     def panel(self, img):
-        return PanelText(Text(self.at(img).name, 0.99), None, 60, ())
+        name = self.at(img).name
+        return PanelText(Text(name, 0.99) if name else None, None, 60, ())
 
     def detector(self, img):
         f = self.at(img)
@@ -380,7 +384,7 @@ class Timeline:
 BARRICADE = Unit("路障", UnitKind.DEVICE, (0,))  # 0 费关卡装置
 
 
-def run(res, frames, tmp_path, fps=10.0, scan=2, roster=()):
+def run(res, frames, tmp_path, fps=10.0, scan=2, roster=(), devices=(), preplaced=None):
     tl = Timeline(frames, fps)
     tmp_path.mkdir(parents=True, exist_ok=True)
     stage_map = res.stage_map(res.find_stages("act56side_ex04#f#")[0])
@@ -392,8 +396,9 @@ def run(res, frames, tmp_path, fps=10.0, scan=2, roster=()):
         tmp_path,
         Identifier(res),
         tuple(roster),
-        [*stage_devices(res, stage_map.info), BARRICADE],
+        [*stage_devices(res, stage_map.info), BARRICADE, *devices],
         summons_of(res),
+        preplaced or {},
     )
     samples = [
         Sample(i, i / fps, f.screen, f.cost, f.remaining, f.cards if f.screen == Screen.BATTLE else None)
@@ -563,3 +568,100 @@ def test_deleted_unconfirmed_deploy_does_not_decide_the_skill(res):
     next(p for p in chosen["pending"] if p["pointer"] == "/actions/0")["chosen"] = "delete"
     copilot = finalize(chosen)
     assert copilot["opers"][0]["skill"] == 3 and len(copilot["actions"]) == 2
+
+
+# ---- 预置装置和没有骤降的部署 ----
+#
+# 预置装置（tokenInsts）：指挥终端在 (1, 1)，翻板在 (2, 1)；翻板同时也是待部署区里的卡（tokenCards）。
+
+TERMINAL = Unit("指挥终端", UnitKind.DEVICE, (5,))
+FLIP = Unit("翻板", UnitKind.DEVICE, (3,))
+PREPLACED = {(1, 1): TERMINAL, (2, 1): FLIP}
+FLIP_CARDS = ((Card(DRONE, 3, 4, False),), (Card(DRONE, 3, 3, True),))
+CRATE_CARDS = ((crate(10),), (crate(9, True),))
+
+
+def drag(name, cost, diamond=None, remaining=(None, None), cards=(None, None), boxes=(), icon=True):
+    """拖卡（或点开地图上的单位）：常规机位 2 秒，侧视机位 1.5 秒，放下后常规机位 4 秒。cost 是（前, 后）。"""
+    return timeline(
+        (20, F(cost=cost[0], remaining=remaining[0], cards=cards[0])),
+        (15, side(cost[0], name, icon=icon, diamond=diamond, remaining=remaining[0])),
+        (40, F(cost=cost[1], remaining=remaining[1], cards=cards[1], boxes=boxes)),
+    )
+
+
+def preplaced_run(res, frames, tmp_path):
+    return run(res, frames, tmp_path, devices=[FLIP], preplaced=PREPLACED)
+
+
+def test_opening_a_preplaced_device_is_not_a_deploy(res, tmp_path):
+    # 点开指挥终端放技能：费用降 20，终端启动后检测器框出血条；面板名字是预置装置，又不是可部署单位
+    frames = drag("指挥终端", (40, 20), diamond=(1, 1), boxes=((1, 1),))
+    assert preplaced_run(res, frames, tmp_path) == []
+
+
+def test_unread_name_on_a_preplaced_tile_with_remaining_up_is_not_a_deploy(res, tmp_path):
+    frames = drag(None, (40, 20), diamond=(1, 1), remaining=(2, 3), boxes=((1, 1),))
+    assert preplaced_run(res, frames, tmp_path) == []
+
+
+def test_unread_name_on_a_preplaced_tile_without_signals_is_kept_for_deletion(res, tmp_path):
+    (event,) = preplaced_run(res, drag(None, (40, 20), diamond=(1, 1), boxes=((1, 1),)), tmp_path)
+    assert Flag.UNCONFIRMED in event.flags
+
+
+@pytest.mark.parametrize("name", ["冻河", None])
+def test_real_deploy_onto_a_flip_board_tile_is_kept(res, tmp_path, name):
+    # 翻板上可以站干员：菱形中心落在翻板的格子上，剩余可放置角色减 1
+    frames = drag(name, (20, 4), diamond=(2, 1), remaining=(8, 7), boxes=((2, 1),), icon=False)
+    (event,) = preplaced_run(res, frames, tmp_path)
+    assert Flag.UNCONFIRMED not in event.flags and event.location[0].value == (2, 1)
+
+
+def test_name_of_both_a_card_and_a_preplaced_device_is_told_apart_by_tile_and_signals(res, tmp_path):
+    # 只有点开的线索：菱形中心在同名预置装置（翻板）的格子上
+    assert preplaced_run(res, drag("翻板", (20, 17), diamond=(2, 1)), tmp_path / "a") == []
+    # 只有部署的线索：菱形中心在别的格子上，翻板的卡数量减 1
+    (event,) = preplaced_run(res, drag("翻板", (20, 17), diamond=(1, 0), cards=FLIP_CARDS), tmp_path / "b")
+    assert Flag.UNCONFIRMED not in event.flags
+    # 两边的线索都有：保留部署，列删除候选
+    (event,) = preplaced_run(res, drag("翻板", (20, 17), diamond=(2, 1), cards=FLIP_CARDS), tmp_path / "c")
+    assert Flag.UNCONFIRMED in event.flags
+
+
+def test_remaining_count_up_takes_away_the_detector_confirmation(res, tmp_path):
+    (event,) = run(res, drag("冻河", (20, 4), diamond=(2, 1), remaining=(8, 9), boxes=((2, 1),), icon=False), tmp_path)
+    assert event.signals.remaining_change == 1 and Flag.UNCONFIRMED in event.flags
+
+
+def test_deploy_at_the_cost_cap_is_found_by_its_card(res, tmp_path):
+    # 费用封顶在 99（或者部署时返还费用）：没有骤降，拖障碍物之后那张 5 费的卡数量减 1
+    (event,) = run(res, drag("障碍物", (99, 99), cards=CRATE_CARDS), tmp_path)
+    assert event.name[0].value == "障碍物" and event.signals.cost_drop == 0
+    assert Flag.UNCONFIRMED not in event.flags
+
+
+def test_drag_split_by_an_unreadable_frame_is_one_deploy_with_the_cost_drop(res, tmp_path):
+    # 拖卡中间夹着一帧读不出的画面：前半段侧视机位不属于骤降，卡片的变化仍是骤降那次部署的，不另算没有骤降的部署
+    frames = timeline(
+        (20, F(cost=20, cards=CRATE_CARDS[0])),
+        (6, side(20, "障碍物")),
+        (2, F(Screen.OTHER, cost=None)),
+        (6, side(20, "障碍物")),
+        (40, F(cost=15, cards=CRATE_CARDS[1])),
+    )
+    (event,) = run(res, frames, tmp_path)
+    assert event.signals.cost_drop == 5
+
+
+@pytest.mark.parametrize(
+    ("name", "cards", "remaining"),
+    [
+        ("冻河", (CRATE_CARDS[0],) * 2, (None, None)),  # 点开场上的干员，卡片没有变化
+        ("障碍物", (CRATE_CARDS[0],) * 2, (None, None)),  # 拖卡之后卡片没有变化
+        ("凯尔希", CRATE_CARDS, (None, None)),  # 变的卡和面板上的单位费用对不上
+        ("障碍物", CRATE_CARDS, (5, 6)),  # 剩余可放置角色加 1
+    ],
+)
+def test_no_drop_without_a_matching_card_change_is_not_a_deploy(res, tmp_path, name, cards, remaining):
+    assert run(res, drag(name, (99, 99), cards=cards, remaining=remaining, icon=False), tmp_path) == []

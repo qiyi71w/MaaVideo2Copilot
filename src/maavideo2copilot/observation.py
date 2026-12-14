@@ -73,7 +73,7 @@ class DeploySignals:
     # 所以 True 表示不是干员、False 表示是干员
     summon_panel: bool | None = None
     cost_drop: int | None = None  # 费用降幅：骤降前的读数减去骤降后的读数
-    remaining_change: int | None = None  # “剩余可放置角色”在部署前后的变化：-1 或 0
+    remaining_change: int | None = None  # “剩余可放置角色”在部署前后的变化：-1、0 或 +1（+1 说明不是部署）
     operator_card_waiting: bool | None = None  # 部署这一刻，同名干员的卡还在待部署区
 
 
