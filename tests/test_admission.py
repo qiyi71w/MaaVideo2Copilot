@@ -76,10 +76,24 @@ def test_video_starting_mid_battle_is_rejected_as_missing_opening():
     assert "击杀数是 7" in str(e.value)
 
 
-def test_operators_on_field_at_first_battle_frame_mean_missing_opening_even_with_zero_kills():
+def test_detector_box_at_first_battle_frame_does_not_reject_when_the_opening_title_was_read():
+    # 开场淡入的暗帧上检测器误框出 1 个“干员”；开场标题证明拍到了开局
     seq = frames((T, 10), (B, 40), (S, 5))
+    assert admit(seq, lambda k: 1) == Battle(10, 50)
+
+
+def test_operators_on_field_without_opening_title_mean_missing_opening_even_with_zero_kills():
+    seq = frames((T, 10, {"title": None}), (B, 40), (S, 5))
     with pytest.raises(UnsupportedVideo, match="场上检测到 1 名干员"):
         admit(seq, lambda k: 1)
+
+
+def test_nonzero_kills_with_opening_title_still_mean_missing_opening():
+    seq = frames((T, 10), (B, 40, {"kills": 3}), (S, 5))
+    with pytest.raises(UnsupportedVideo, match="没拍到对局开局") as e:
+        admit(seq, lambda k: 1)
+    assert "击杀数是 3；开局时应该是 0" in str(e.value)
+    assert "干员" not in str(e.value)
 
 
 def test_operators_are_counted_on_the_first_battle_frame():

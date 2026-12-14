@@ -227,16 +227,21 @@ def mark_pauses(frames: Sequence[AdmissionFrame], battle: Battle) -> list[Admiss
 
 
 def opening_problem(frames: Sequence[AdmissionFrame], battle: Battle) -> str | None:
-    """没拍到开局时返回原因：第一个战斗帧上击杀数不是 0、或场上有干员，或者开场标题里没读到关卡代号。"""
+    """没拍到开局时返回原因：第一个战斗帧上击杀数不是 0，或者开场标题里没读到关卡代号。没读到开场标题时，
+    第一个战斗帧上场上有干员也算没拍到开局；读到了开场标题，开局就已经拍到了，检测框不再单独作为理由
+    （检测器偶尔会把开场淡入的暗帧、像血条的场景误认成干员）。"""
     f = frames[battle.first]
     if f.operators is None:
         raise ValueError(f"{f.time} 秒的第一个战斗帧没有检测场上的干员")
-    if f.kills != 0 or f.operators != 0:
+    titled = bool(opening_titles(frames, f))
+    if titled and f.kills != 0:
+        return f"没拍到对局开局：对局的第一个战斗帧（{clock(f.time)}）上击杀数是 {f.kills}；开局时应该是 0"
+    if not titled and (f.kills != 0 or f.operators != 0):
         return (
             f"没拍到对局开局：对局的第一个战斗帧（{clock(f.time)}）上击杀数是 {f.kills}，"
             f"场上检测到 {f.operators} 名干员；开局时两者都应该是 0"
         )
-    if not opening_titles(frames, f):
+    if not titled:
         return NO_TITLE
     return None
 
