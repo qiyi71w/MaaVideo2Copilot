@@ -217,6 +217,14 @@ def test_tile_comes_from_the_drop_moment_without_direction_ui_or_detector(res, t
     assert "[1, 0]" in drop.note and (tmp_path / drop.image).is_file()
 
 
+def test_detector_box_on_an_unchanged_tile_loses_to_the_drop_moment_for_devices(res, tmp_path):
+    # 检测器误框在 (2, 1)（例如鼠标指针附近），放下前后变了的是 (1, 0)：关卡装置的格子取 (1, 0)
+    step = crate_step((2, 1), changed=((1, 0),), detected=True, cards=COUNT_DOWN)
+    (event,) = find(res, [step], tmp_path)
+    assert event.location[0].value == (1, 0)
+    assert (2, 1) not in [c.value for c in event.location]
+
+
 def test_unit_on_undeployable_ground_keeps_its_tile(res, tmp_path):
     # 突袭地图的 (0, 0) 不可部署：召唤物和关卡装置的格子只要求在地图内（望的三技能会把棋子放到这种地面上）
     events = find(res, [crate_step((0, 0), changed=((0, 0),), cards=COUNT_DOWN)], tmp_path)
