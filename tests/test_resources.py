@@ -1,8 +1,8 @@
 import json
 
 import pytest
-
 from fake_upstream import gamedata_files, icon_png, maa_files, onnx_bytes
+
 from maavideo2copilot.cli import main
 from maavideo2copilot.resources import GAMEDATA, MAA, ResourceCache, ResourceError, open_resources
 from maavideo2copilot.resources import upstream as up
@@ -14,7 +14,7 @@ def cache_files(sha: str, upstream: up.Upstream = MAA):
 
 def read_everything(res) -> dict:
     """调用每一种资源查询，返回可比较的结果。"""
-    raid = [s for s in res.find_stages("DS-EX-4") if s.stage_id == "act56side_ex04#f#"][0]
+    raid = next(s for s in res.find_stages("DS-EX-4") if s.stage_id == "act56side_ex04#f#")
     stage = res.stage_map(raid)
     texas = res.operators("德克萨斯")[0]
     ocr = res.ocr_models()
@@ -221,7 +221,7 @@ def test_connection_dropped_mid_download_keeps_old_version(fake, capsys, framing
 
 
 def test_redirect_to_plain_http_is_rejected(fake, capsys):
-    maa_v1, gd_v1 = fake.publish_both("v1")
+    fake.publish_both("v1")
     fake.redirects[up.BATTLE_DATA] = "http://mirror.invalid/battle_data.json"
 
     assert main(["resources", "update"]) == 1

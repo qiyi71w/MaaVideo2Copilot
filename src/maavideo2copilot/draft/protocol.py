@@ -39,6 +39,7 @@ def _role_issue(where: str, owner: dict[str, Any]) -> list[str]:
         return [f"{where}：role 必须是 MAA 认识的职业名之一（{names}，不区分大小写），现在是 {owner['role']!r}"]
     return []
 
+
 _ALTERNATIVES = re.compile(r'^\s*//\s*("[^"]+"(?:\s*\|\s*"[^"]+")+)\s*$', re.MULTILINE)
 _MINIMUM_REQUIRED = re.compile(r'"minimum_required"\s*:\s*"([^"]+)"')
 _VERSION = re.compile(r"v\d+(\.\d+)*(-[0-9A-Za-z.]+)?")
@@ -168,7 +169,9 @@ def _check_action(where: str, action: Any, protocol: CopilotProtocol) -> list[st
         if key in action and not _is_rect(action[key]):
             issues.append(f"{where}：{key} 必须是四个整数 [x, y, 宽, 高]，宽和高不能为 0，现在是 {action[key]!r}")
     if "distance" in action and not (
-        isinstance(action["distance"], list) and len(action["distance"]) == 2 and all(map(_is_number, action["distance"]))
+        isinstance(action["distance"], list)
+        and len(action["distance"]) == 2
+        and all(map(_is_number, action["distance"]))
     ):
         issues.append(f"{where}：distance 必须是两个数 [x, y]，现在是 {action['distance']!r}")
     if "skill_usage" in action and not (is_int(action["skill_usage"]) and 0 <= action["skill_usage"] <= 3):

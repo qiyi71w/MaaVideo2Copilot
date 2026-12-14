@@ -164,9 +164,7 @@ class ResourceCache:
             "updated_at": manifest.updated_at,
             "upstreams": {up.key: {"repo": up.repo, "sha": manifest.shas[up.key]} for up in UPSTREAMS},
         }
-        with tempfile.NamedTemporaryFile(
-            "w", encoding="utf-8", dir=self._tmp_dir(), suffix=".json", delete=False
-        ) as f:
+        with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=self._tmp_dir(), suffix=".json", delete=False) as f:
             json.dump(data, f, ensure_ascii=False, indent=2)
             f.write("\n")
         os.replace(f.name, self.root / MANIFEST_NAME)

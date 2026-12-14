@@ -38,12 +38,7 @@ def _table(path: Path, what: str) -> dict[str, Any]:
 
 
 def _is_plain_filename(name: Any) -> bool:
-    return (
-        isinstance(name, str)
-        and name not in ("", ".", "..")
-        and "/" not in name
-        and "\\" not in name
-    )
+    return isinstance(name, str) and name not in ("", ".", "..") and "/" not in name and "\\" not in name
 
 
 def stage_index(path: Path) -> None:
@@ -81,9 +76,7 @@ def battle_data(path: Path) -> None:
     _check(isinstance(ranges, dict) and len(ranges) > 0, "干员数据缺少攻击范围表")
     for char in chars.values():
         _check(
-            isinstance(char, dict)
-            and isinstance(char.get("name"), str)
-            and isinstance(char.get("rangeId"), list),
+            isinstance(char, dict) and isinstance(char.get("name"), str) and isinstance(char.get("rangeId"), list),
             "干员数据的条目缺少字段",
         )
 

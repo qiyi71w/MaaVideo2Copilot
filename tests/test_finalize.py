@@ -8,13 +8,13 @@ import sys
 from pathlib import Path
 
 import pytest
-
 from fake_upstream import maa_files
+from test_draft_compiler import deploy, observe
+
 from maavideo2copilot.cli import main
 from maavideo2copilot.draft import compile_draft
 from maavideo2copilot.resources import MAA
 from maavideo2copilot.resources import upstream as up
-from test_draft_compiler import deploy, observe
 
 FIXTURE = Path(__file__).parent / "fixtures" / "draft_valid.json"
 
@@ -61,6 +61,7 @@ def run(tmp_path: Path, draft: dict | str, *args: str) -> subprocess.CompletedPr
         capture_output=True,
         text=True,
         timeout=60,
+        check=False,
     )
 
 
@@ -120,7 +121,15 @@ def _set(target, **values):
 
 
 def _add_item(item_id: str, pointer: str, chosen, kind: str = "field"):
-    item = {"id": item_id, "pointer": pointer, "kind": kind, "reason": "", "candidates": [], "evidence": [], "chosen": chosen}
+    item = {
+        "id": item_id,
+        "pointer": pointer,
+        "kind": kind,
+        "reason": "",
+        "candidates": [],
+        "evidence": [],
+        "chosen": chosen,
+    }
     return lambda d: d["pending"].append(dict(item))
 
 
@@ -160,36 +169,69 @@ def _deploy_lancet(**skill):
 
 
 REJECTIONS = {
-    "unresolved-item": (_set(lambda d: pending(d, "p2"), chosen=None), "待确认项 p2（/actions/2/direction）：还没有选定值"),
+    "unresolved-item": (
+        _set(lambda d: pending(d, "p2"), chosen=None),
+        "待确认项 p2（/actions/2/direction）：还没有选定值",
+    ),
     "action-type": (_set(lambda d: action(d, 3), type="Jump"), "/actions/3：动作类型 'Jump' 不在作业协议里"),
-    "direction-edited": (_set(lambda d: action(d, 3), direction="Northeast"), "/actions/3：朝向 'Northeast' 不在作业协议里"),
+    "direction-edited": (
+        _set(lambda d: action(d, 3), direction="Northeast"),
+        "/actions/3：朝向 'Northeast' 不在作业协议里",
+    ),
     "direction-chosen": (_set(lambda d: pending(d, "p2"), chosen="斜上"), "/actions/2：朝向 '斜上' 不在作业协议里"),
     "direction-list": (_set(lambda d: action(d, 3), direction=[]), "/actions/3：朝向 [] 不在作业协议里"),
     "direction-chosen-object": (_set(lambda d: pending(d, "p2"), chosen={}), "/actions/2：朝向 {} 不在作业协议里"),
     "location-shape": (_set(lambda d: action(d, 3), location=[2]), "/actions/3：location 必须是两个整数"),
     "click-rect": (_insert_action({"type": "Click", "rect": []}), "/actions/5：rect 必须是四个整数"),
-    "swipe-end": (_insert_action({"type": "Swipe", "begin": [0, 0, 10, 10], "end": "x"}), "/actions/5：end 必须是四个整数"),
+    "swipe-end": (
+        _insert_action({"type": "Swipe", "begin": [0, 0, 10, 10], "end": "x"}),
+        "/actions/5：end 必须是四个整数",
+    ),
     "camera-distance": (_insert_action({"type": "MoveCamera", "distance": [1]}), "/actions/5：distance 必须是两个数"),
-    "minimum-required": (_set(lambda d: d["copilot"], minimum_required="not-a-version"), "/minimum_required：必填，必须是 MAA 版本号"),
-    "skill-range": (_set(lambda d: d["copilot"]["opers"][2], skill=4), "/opers/2：几技能（skill）必须是 0–3 的整数，现在是 4"),
-    "skill-zero": (_set(lambda d: d["copilot"]["opers"][2], skill=0), "/opers/2：干员 冻河 有 2 个技能，几技能（skill）要写 1–2，现在是 0"),
-    "skill-missing": (lambda d: d["copilot"]["opers"][2].pop("skill"), "/opers/2：干员 冻河 有 2 个技能，几技能（skill）要写 1–2，现在没有写"),
+    "minimum-required": (
+        _set(lambda d: d["copilot"], minimum_required="not-a-version"),
+        "/minimum_required：必填，必须是 MAA 版本号",
+    ),
+    "skill-range": (
+        _set(lambda d: d["copilot"]["opers"][2], skill=4),
+        "/opers/2：几技能（skill）必须是 0–3 的整数，现在是 4",
+    ),
+    "skill-zero": (
+        _set(lambda d: d["copilot"]["opers"][2], skill=0),
+        "/opers/2：干员 冻河 有 2 个技能，几技能（skill）要写 1–2，现在是 0",
+    ),
+    "skill-missing": (
+        lambda d: d["copilot"]["opers"][2].pop("skill"),
+        "/opers/2：干员 冻河 有 2 个技能，几技能（skill）要写 1–2，现在没有写",
+    ),
     "skill-less-skill": (_deploy_lancet(skill=1), "/opers/3：几技能 1 超出干员 Lancet-2 的技能数量 0"),
     "skill-usage": (_set(lambda d: pending(d, "p4"), chosen=7), "/opers/0：技能用法（skill_usage）必须是 0–3 的整数"),
-    "skill-usage-missing": (lambda d: d["copilot"]["opers"][2].pop("skill_usage"), "/opers/2：技能用法（skill_usage）必须是 0–3 的整数，现在是 None"),
+    "skill-usage-missing": (
+        lambda d: d["copilot"]["opers"][2].pop("skill_usage"),
+        "/opers/2：技能用法（skill_usage）必须是 0–3 的整数，现在是 None",
+    ),
     "required-field": (lambda d: action(d, 3).pop("direction"), "/actions/3：Deploy 动作缺少必填字段 direction"),
     "stage-name": (lambda d: d["copilot"].pop("stage_name"), "/stage_name：必填"),
     "outside-map": (_set(lambda d: action(d, 3), location=[3, 0]), "/actions/3：格子 [3, 0] 在地图外"),
     "not-buildable": (_set(lambda d: action(d, 1), location=[0, 0]), "/actions/1：格子 [0, 0] 不可部署"),
     "tile-type": (_set(lambda d: action(d, 3), location=[1, 1]), "/actions/3：格子 [1, 1] 是近战位，冻河 是远程干员"),
-    "occupied": (_set(lambda d: action(d, 1), location=[0, 1]), "/actions/2：格子 [0, 1] 已经被 /actions/1 部署的 塔露拉 占用"),
+    "occupied": (
+        _set(lambda d: action(d, 1), location=[0, 1]),
+        "/actions/2：格子 [0, 1] 已经被 /actions/1 部署的 塔露拉 占用",
+    ),
     "not-in-opers": (_set(lambda d: action(d, 3), name="能天使"), "/actions/3：部署的 能天使 不在干员表里"),
     "empty-group": (
-        _all(lambda d: d["copilot"].update(groups=[{"name": "空群组", "opers": []}]), _set(lambda d: action(d, 3), name="空群组")),
+        _all(
+            lambda d: d["copilot"].update(groups=[{"name": "空群组", "opers": []}]),
+            _set(lambda d: action(d, 3), name="空群组"),
+        ),
         "/groups/0：群组里至少要有一名干员",
     ),
     "skill-count": (_set(lambda d: d["copilot"]["opers"][2], skill=3), "/opers/2：几技能 3 超出干员 冻河 的技能数量 2"),
-    "form-skill-count": (_deploy_amiya(1, 3), "/actions/1：格子 [1, 0] 是近战位，阿米娅 能部署在这里的形态只有 2 个技能，几技能 3 超出"),
+    "form-skill-count": (
+        _deploy_amiya(1, 3),
+        "/actions/1：格子 [1, 0] 是近战位，阿米娅 能部署在这里的形态只有 2 个技能，几技能 3 超出",
+    ),
     "form-role": (_deploy_amiya(1, 2, role="caster"), "/actions/1：格子 [1, 0] 是近战位，阿米娅 是远程干员"),
     "action-role": (
         _set(lambda d: action(d, 3), location=[1, 1], role="medic"),
@@ -216,10 +258,19 @@ REJECTIONS = {
         lambda d: d["copilot"]["opers"].append({"name": "德克萨斯", "role": "pioneer", "skill": 2, "skill_usage": 0}),
         "作业 /opers/3：干员 德克萨斯 在干员表里已经有条目（/opers/1）",
     ),
-    "distance-infinite": (_insert_action({"type": "MoveCamera", "distance": [float("inf"), 0]}), "/actions/5：distance 必须是两个数"),
+    "distance-infinite": (
+        _insert_action({"type": "MoveCamera", "distance": [float("inf"), 0]}),
+        "/actions/5：distance 必须是两个数",
+    ),
     "non-finite-number": (lambda d: d["copilot"]["doc"].update(score=float("inf")), "作业里有 JSON 不允许的数值"),
-    "pointer-whole-list": (_add_item("p6", "/actions", []), "待确认项 p6（/actions）：字段型待确认项必须指向某个动作或干员条目里的字段"),
-    "pointer-non-ascii-index": (_set(lambda d: pending(d, "p2"), pointer="/actions/²/direction"), "待确认项 p2（/actions/²/direction）：指向的位置在作业里不存在"),
+    "pointer-whole-list": (
+        _add_item("p6", "/actions", []),
+        "待确认项 p6（/actions）：字段型待确认项必须指向某个动作或干员条目里的字段",
+    ),
+    "pointer-non-ascii-index": (
+        _set(lambda d: pending(d, "p2"), pointer="/actions/²/direction"),
+        "待确认项 p2（/actions/²/direction）：指向的位置在作业里不存在",
+    ),
     "pointers-overlap": (
         _all(_add_item("p6", "/doc", {}), _add_item("p7", "/doc/details", "x")),
         "待确认项 p7（/doc/details）：写回前面的选定值后这个位置已经不存在",
@@ -419,7 +470,9 @@ def test_without_hard_links_copilot_is_written_and_a_file_appearing_meanwhile_is
     ids=["finalize-without-out", "resources-without-action"],
 )
 def test_usage_error_reason_goes_to_stdout(tmp_path, args, reason):
-    proc = subprocess.run([sys.executable, "-m", "maavideo2copilot", *args], capture_output=True, text=True, timeout=60)
+    proc = subprocess.run(
+        [sys.executable, "-m", "maavideo2copilot", *args], capture_output=True, text=True, timeout=60, check=False
+    )
     assert proc.returncode == 2
     assert proc.stdout.startswith("usage: ")
     assert reason in proc.stdout
@@ -427,7 +480,9 @@ def test_usage_error_reason_goes_to_stdout(tmp_path, args, reason):
 
 
 def test_help_still_exits_0():
-    proc = subprocess.run([sys.executable, "-m", "maavideo2copilot", "--help"], capture_output=True, text=True, timeout=60)
+    proc = subprocess.run(
+        [sys.executable, "-m", "maavideo2copilot", "--help"], capture_output=True, text=True, timeout=60, check=False
+    )
     assert proc.returncode == 0
     assert "finalize" in proc.stdout
 
