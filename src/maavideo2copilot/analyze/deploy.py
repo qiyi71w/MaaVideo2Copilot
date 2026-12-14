@@ -655,8 +655,10 @@ class DeployFinder:
         )
         change = readings.card_change(drop.amount)
         if drop.no_drop:
+            # 面板上先后读到几个名字（例如拖卡前点过预置装置）时，哪个名字的卡变了都算；是不是点开了预置装置由
+            # _preplaced_verdict 判断
             if change is None and identity.name:
-                change = readings.changed_card(self._card_fits(identity.name[0].value, units))
+                change = readings.changed_card(self._card_fits([c.value for c in identity.name], units))
             claim = (cards_before.index, change.before) if change else None
             if change is None or claim in self._claimed or signals.remaining_change == 1:
                 why = (
@@ -800,12 +802,17 @@ class DeployFinder:
         )
         return Deployment(event, top)
 
-    def _card_fits(self, name: str, units: Sequence[Unit]) -> Callable[[Card], bool]:
-        """待部署区里可能是这个名字的单位的卡：职业图标对得上（干员按职业，召唤物和关卡装置是 DRONE），费用和数据
-        费用之一对得上（容差和费用降幅一样）。"""
+    def _card_fits(self, names: Sequence[str], units: Sequence[Unit]) -> Callable[[Card], bool]:
+        """待部署区里可能是这些名字之一的单位的卡：职业图标对得上（干员按职业，召唤物和关卡装置是 DRONE），费用和
+        数据费用之一对得上（容差和费用降幅一样）。"""
         options = [
-            *((form.profession.lower(), c) for form, costs in self.identifier.same_name_operators(name) for c in costs),
-            *((DRONE, c) for u in units if u.name == name for c in u.costs),
+            *(
+                (form.profession.lower(), c)
+                for name in names
+                for form, costs in self.identifier.same_name_operators(name)
+                for c in costs
+            ),
+            *((DRONE, c) for u in units if u.name in names for c in u.costs),
         ]
         return lambda card: (
             card.cost is not None

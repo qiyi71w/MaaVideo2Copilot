@@ -727,3 +727,25 @@ def test_unsure_preplaced_name_does_not_drop_a_real_deploy(res, tmp_path):
     )
     (event,) = preplaced_run(res, frames, tmp_path)
     assert "障碍物" in [c.value for c in event.name]
+
+
+# ---- 最终评审修复轮 ----
+
+
+def test_unsure_preplaced_name_does_not_drop_a_real_deploy_at_the_cost_cap(res, tmp_path):
+    # FR-1：和上一条一样先点过指挥终端，但费用一直是 99（没有骤降），只有 5 费障碍物的卡数量减 1
+    frames = timeline(
+        (20, F(cost=99, cards=(crate(10),))),
+        (10, side(99, "指挥终端")),
+        (5, side(99, "障碍物")),
+        (40, F(cost=99, cards=(crate(9, True),))),
+    )
+    (event,) = preplaced_run(res, frames, tmp_path)
+    assert "障碍物" in [c.value for c in event.name]
+    # 只点开指挥终端、卡片没有对得上的变化：不生成部署
+    clicked = timeline(
+        (20, F(cost=99, cards=(crate(10),))),
+        (15, side(99, "指挥终端")),
+        (40, F(cost=99, cards=(crate(10),))),
+    )
+    assert preplaced_run(res, clicked, tmp_path / "b") == []
