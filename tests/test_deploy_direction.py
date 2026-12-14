@@ -306,6 +306,18 @@ def test_direction_ui_size_limits(size, found):
         assert abs(ui.center[0] - cx) < 3 and abs(ui.center[1] - cy) < 3
 
 
+@pytest.mark.parametrize(("shear", "found"), [(0.0, True), (0.4, False)])
+def test_large_diamond_must_be_symmetric(shear, found):
+    # 离镜头近的大菱形左右对称。格子边线拼出的四边形宽高比可能也对，但上下两个顶点错开得多（这里横向错开宽度的 0.35）
+    w, h = 520, 450
+    cx, cy = 640, 360
+    img = canvas()
+    corners = [(w / 2, 0), (0, -h / 2), (-w / 2, 0), (0, h / 2)]
+    quad = np.array([(cx + x + shear * y, cy + y) for x, y in corners], np.int32)
+    cv2.polylines(img, [quad], True, WHITE, 2)
+    assert (find_direction_ui(img) is not None) == found
+
+
 def test_default_range_preview_while_dragging_is_not_a_chosen_frame():
     # 菱形出现后、选定方向前，画面上还留着默认朝向（这里是 Right）的范围预览，但没有箭头
     preview = with_range(reference(), WIDE, RIGHT)

@@ -13,12 +13,15 @@ import numpy as np
 # 1280×720 下菱形的大致尺寸，用来排除别的白色线条。原型视频上约 340×280，离镜头远的格子上扁一些，宽高比到过 1.5。
 # 离镜头近的格子上菱形更大、也更方，选定方向后箭头伸出菱形，量出来还会再大一些：108962 Mon3tr 放在画面下方的 [8,5]
 # 时约 434×386，99560 蓝毒放在 [7,7] 时选定后约 434×432，校准集里最大的约 500×460（宽高比 1.08–1.12）。
-# 宽超过 _WIDE 或高超过 _TALL 的只在宽高比落在 _LARGE_ASPECT 里时接受：校准集上误认成菱形的线条里，竖直线条拟合出的
-# 宽高比在 0.9 以下，横向的特效和格子边线在 1.4 以上。上限比校准集里最大的真菱形大两成左右。
+# 宽超过 _WIDE 或高超过 _TALL 的大菱形还要形状对得上（见 _large_shape）。校准集上误认成菱形的线条里，竖直线条拟合出的
+# 宽高比在 0.9 以下，横向的特效和格子边线在 1.4 以上；真菱形左右对称，上下两个顶点几乎在同一列、左右两个顶点几乎在
+# 同一行（校准集里错开最多约宽度的 0.20、高度的 0.09），格子边线拼出来的四边形歪得多。尺寸上限比校准集里最大的
+# 真菱形大两成左右，错开的限度比校准集里的真菱形宽出约一半。
 _WIDTH_RANGE = (250, 600)
 _HEIGHT_RANGE = (200, 550)
 _WIDE, _TALL = 480, 420
 _LARGE_ASPECT = (0.95, 1.25)
+_LARGE_SKEW = (0.3, 0.15)  # 上下两个顶点横向错开占宽度、左右两个顶点纵向错开占高度的上限
 _MIN_EDGE_GAP = 80  # 同一族两条边之间至少相隔的像素
 
 
@@ -91,7 +94,18 @@ def find_direction_ui(frame: np.ndarray) -> DirectionUi | None:
     width, height = np.ptp(vs[:, 0]), np.ptp(vs[:, 1])
     if not (_WIDTH_RANGE[0] <= width <= _WIDTH_RANGE[1] and _HEIGHT_RANGE[0] <= height <= _HEIGHT_RANGE[1]):
         return None
-    if (width > _WIDE or height > _TALL) and not _LARGE_ASPECT[0] <= width / height <= _LARGE_ASPECT[1]:
+    if (width > _WIDE or height > _TALL) and not _large_shape(vs, width, height):
         return None
     cx, cy = vs.mean(axis=0)
     return DirectionUi((float(cx), float(cy)), tuple((float(x), float(y)) for x, y in vs))
+
+
+def _large_shape(vs: np.ndarray, width: float, height: float) -> bool:
+    """大菱形的形状：宽高比在 _LARGE_ASPECT 里，上下、左右两对顶点的错开不超过 _LARGE_SKEW。"""
+    top, bottom = vs[vs[:, 1].argmin()], vs[vs[:, 1].argmax()]
+    left, right = vs[vs[:, 0].argmin()], vs[vs[:, 0].argmax()]
+    return (
+        _LARGE_ASPECT[0] <= width / height <= _LARGE_ASPECT[1]
+        and abs(top[0] - bottom[0]) <= _LARGE_SKEW[0] * width
+        and abs(left[1] - right[1]) <= _LARGE_SKEW[1] * height
+    )
