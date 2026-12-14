@@ -2,6 +2,7 @@
 
 import json
 import re
+from collections.abc import Iterable
 from dataclasses import dataclass
 from functools import cached_property
 from pathlib import Path
@@ -127,7 +128,7 @@ def _phase_costs(entry: dict[str, Any]) -> tuple[int, ...]:
     return tuple(costs)
 
 
-def _turns(cells: list[list[int]]) -> bool:
+def range_turns(cells: Iterable[Iterable[int]]) -> bool:
     """攻击范围（格子偏移）转 90 度以后和原来不同：朝向会改变它覆盖的格子。"""
     shape = {(dx, dy) for dx, dy in cells}
     return {(-dy, dx) for dx, dy in shape} != shape
@@ -250,6 +251,17 @@ class Resources:
         """干员各精英阶段的等级上限，按精英 0、精英 1……排列。"""
         return tuple(phase["maxLevel"] for phase in self._character(char_id)["phases"])
 
+    def changed_range_ids(self, char_id: str) -> tuple[str, ...]:
+        """技能（各等级）和天赋（各候选）改用的攻击范围 rangeId，取自游戏数据，不重复。"""
+        character = self._character(char_id)
+        ids = [
+            level.get("rangeId")
+            for entry in character["skills"]
+            for level in self._skill_table.get(entry.get("skillId"), {}).get("levels") or []
+        ]
+        ids += [c.get("rangeId") for talent in character.get("talents") or [] for c in talent.get("candidates") or []]
+        return tuple(dict.fromkeys(r for r in ids if r))
+
     def costs(self, char_id: str) -> tuple[int, ...]:
         """干员、召唤物或关卡装置各阶段的部署费用（游戏数据里的基础值）。"""
         return _phase_costs(self._character(char_id))
@@ -263,7 +275,7 @@ class Resources:
         character = self._characters.get(token_id, {})
         range_ids = entry.get("rangeId") or [p.get("rangeId") for p in character.get("phases") or []]
         ranges = self._battle_data["ranges"]
-        directional = any(_turns(ranges[r]) for r in dict.fromkeys(range_ids) if r in ranges)
+        directional = any(range_turns(ranges[r]) for r in dict.fromkeys(range_ids) if r in ranges)
         return Token(token_id, entry["name"], _phase_costs(character), directional)
 
     def summons(self, char_id: str) -> list[Token]:

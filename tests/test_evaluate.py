@@ -9,11 +9,13 @@ from typing import Any
 import pytest
 from fake_upstream import protocol_doc
 
+from maavideo2copilot.analyze.identity import symmetric_operators
 from maavideo2copilot.draft import parse_protocol
 from maavideo2copilot.evaluate import Case, ManifestError, Sample, compare, evaluate, prepare, summary_lines
 from maavideo2copilot.evaluate import manifest as manifest_module
 from maavideo2copilot.evaluate.compare import InvalidReference, reference_deploys
 from maavideo2copilot.evaluate.run import OutputConflict
+from maavideo2copilot.resources import Operator
 
 PROTOCOL = parse_protocol(protocol_doc("v1"))
 RESOURCES = {"maa": "1" * 40, "gamedata": "2" * 40}
@@ -458,3 +460,66 @@ def test_copilot_without_a_location_is_still_rejected(tmp_path):
         prepare(write_manifest(tmp_path, [], labelled), tmp_path / "videos", PROTOCOL)
     cases = prepare(write_manifest(tmp_path, [null("/actions/1/location")], labelled), tmp_path / "videos", PROTOCOL)
     assert cases[0].sample.unverifiable == {"/actions/1/location"}
+
+
+# 攻击范围旋转对称的干员（塞雷娅）：工具没有问朝向时，朝向不同对执行没有影响，不比较。
+SARIA = ("塞雷娅", [5, 3], "Up")
+SARIA_LEFT = ("塞雷娅", [5, 3], "Left")
+
+
+def test_symmetric_operator_direction_written_without_an_item_is_not_compared(tmp_path):
+    result = compare(Draft(SARIA).data, reference(SARIA_LEFT), PROTOCOL, symmetric={"塞雷娅"})
+    assert counts(result, "direction") == {}
+    assert result["direction_symmetric"] == 1
+    (position,) = result["positions"]
+    assert position["direction"]["result"] == "not_compared" and "旋转下完全相同" in position["direction"]["note"]
+    case = Case(sample("s1"), tmp_path / "s1.mp4", reference(SARIA_LEFT), symmetric=frozenset({"塞雷娅"}))
+    summary = evaluate([case], PROTOCOL, tmp_path / "out", fake_analyze({"s1": Draft(SARIA).data}), RESOURCES)
+    assert summary["direction_symmetric"] == 1 and summary["zero_silent_errors"] is True
+    assert summary["totals"]["direction"]["correct"] == 0
+    assert any("旋转对称" in line and "1 个" in line for line in summary_lines(summary))
+
+
+def test_symmetric_operator_direction_listed_as_an_item_is_still_compared():
+    draft = Draft(SARIA).field("/actions/1/direction", "Up", "Right")
+    result = compare(draft.data, reference(SARIA_LEFT), PROTOCOL, symmetric={"塞雷娅"})
+    assert counts(result, "direction") == {"pending_miss": 1}
+    assert result["direction_symmetric"] == 0
+
+
+def test_direction_of_an_operator_whose_range_turns_is_still_compared():
+    result = compare(Draft(SARIA).data, reference(SARIA_LEFT), PROTOCOL, symmetric=set())
+    assert counts(result, "direction") == {"silent_error": 1}
+    assert result["direction_symmetric"] == 0
+
+
+def test_direction_is_compared_when_the_tool_deployed_someone_else():
+    # 工具认成了冻河（参照是对称的塞雷娅）：名字和朝向都照常比较
+    result = compare(Draft(("冻河", [5, 3], "Up")).data, reference(SARIA_LEFT), PROTOCOL, symmetric={"塞雷娅"})
+    assert counts(result, "operator") == {"silent_error": 1}
+    assert counts(result, "direction") == {"silent_error": 1}
+    assert result["direction_symmetric"] == 0
+
+
+# symmetric_operators 用到的游戏数据：塞雷娅各阶段和技能的攻击范围都旋转对称；煌的技能改用前方的范围。
+RANGES = {"cross": ((0, 0), (1, 0), (-1, 0), (0, 1), (0, -1)), "ahead": ((0, 0), (1, 0))}
+OPERATORS = {"塞雷娅": ("char_s", ("cross",) * 3, ("cross",)), "煌": ("char_b", ("cross",) * 3, ("ahead",))}
+
+
+class RangeCatalog:
+    def operators(self, name):
+        if name not in OPERATORS:
+            return []
+        char_id, ranges, _ = OPERATORS[name]
+        return [Operator(char_id, name, "MELEE", "TANK", ranges)]
+
+    def attack_range(self, range_id):
+        return RANGES[range_id]
+
+    def changed_range_ids(self, char_id):
+        return next(changed for cid, _, changed in OPERATORS.values() if cid == char_id)
+
+
+def test_symmetric_operators_use_ranges_of_every_phase_skill_and_talent():
+    copilot = reference(SARIA, ("煌", [4, 4], "Up"), ("新干员", [3, 3], "Up"))
+    assert symmetric_operators(RangeCatalog(), copilot) == {"塞雷娅"}

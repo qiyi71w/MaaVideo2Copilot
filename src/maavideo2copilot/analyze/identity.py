@@ -26,7 +26,7 @@ from maavideo2copilot.draft import DEFAULT_THRESHOLDS
 from maavideo2copilot.draft.compiler import uncertainty
 from maavideo2copilot.draft.protocol import ROLES
 from maavideo2copilot.observation import Candidate, DeploySignals, Flag, Unit, UnitKind
-from maavideo2copilot.resources import Operator, Skill, UnknownOperator
+from maavideo2copilot.resources import Operator, Skill, UnknownOperator, range_turns
 
 _MIN_SIMILARITY = 0.5  # 文字与名字的相似度低于它就不算这个名字
 _MAX_CANDIDATES = 5
@@ -57,6 +57,8 @@ class OperatorCatalog(Protocol):
     def attack_range(self, range_id: str) -> tuple[tuple[int, int], ...]: ...
 
     def costs(self, char_id: str) -> tuple[int, ...]: ...
+
+    def changed_range_ids(self, char_id: str) -> tuple[str, ...]: ...
 
 
 def edit_distance(a: str, b: str) -> int:
@@ -103,8 +105,8 @@ class Identity:
         按一个拿不准的干员排除格子，可能把真正部署的格子排除掉，连这次部署都认不出来。"""
         return (
             not self.flags(roster)
-            and not uncertainty(self.name, DEFAULT_THRESHOLDS)
-            and not uncertainty(self.kind, DEFAULT_THRESHOLDS)
+            and not uncertainty(self.name, DEFAULT_THRESHOLDS.name)
+            and not uncertainty(self.kind, DEFAULT_THRESHOLDS.other)
         )
 
     def tile_positions(self, roster: Sequence[str]) -> frozenset[str]:
@@ -298,7 +300,7 @@ class Identifier:
             similar = match(p.name.text) if p.name else {}
             if similar:
                 name, s = max(similar.items(), key=lambda item: item[1])
-                if p.name.score * s >= DEFAULT_THRESHOLDS.min_confidence:
+                if p.name.score * s >= DEFAULT_THRESHOLDS.name.min_confidence:
                     clear.add(name)
         return any(similarity(a, b) < _MIN_SIMILARITY for a, b in combinations(sorted(clear), 2))
 
@@ -334,13 +336,18 @@ class Identifier:
             totals = [total + text.score * s for total, s in zip(totals, sims, strict=True)]
         scores = [total / frames for total in totals] if frames else totals
         best = max(scores, default=0.0)
-        if best < DEFAULT_THRESHOLDS.min_confidence:
+        if best < DEFAULT_THRESHOLDS.skill.min_confidence:
             return forms
         return [f for f, s in zip(forms, scores, strict=True) if s == best]
 
     def attack_ranges(self, identity: Identity, roster: Sequence[str]) -> tuple[tuple[tuple[int, int], ...], ...]:
         """核对朝向用的攻击范围（格子偏移，按干员朝右给出），见 Identity.range_ids。"""
         return tuple(self._catalog.attack_range(rid) for rid in identity.range_ids(roster))
+
+    def direction_free(self, identity: Identity, roster: Sequence[str]) -> bool:
+        """朝向不影响执行：干员认得准（见 Identity.range_ids），可能的各形态在可能的精英阶段的攻击范围都旋转对称
+        （见 rotation_symmetric）。"""
+        return rotation_symmetric(self._catalog, identity.forms, identity.range_ids(roster))
 
     def _elite(self, panels: Sequence[PanelText], forms: list[Operator]) -> tuple[Candidate[int], ...]:
         """先看图标：和某个模板明显最像、而且这个阶段在等级上可能，就取这个阶段，把握是匹配分。
@@ -375,3 +382,29 @@ class Identifier:
         counts = Counter(n for names in seen for n in names)
         order = dict.fromkeys(n for names in seen for n in names)
         return tuple(n for n in order if counts[n] >= _ROSTER_SHARE * len(frames))
+
+
+def rotation_symmetric(catalog: OperatorCatalog, forms: Sequence[Operator], range_ids: Sequence[str]) -> bool:
+    """攻击范围在四个方向旋转下完全相同：range_ids（各形态在要看的精英阶段的攻击范围），以及各形态的技能、天赋
+    改用的攻击范围（游戏数据），都要旋转后不变；没有要看的攻击范围时不算。模组不在游戏数据里，不看。
+    草稿不问朝向（Identifier.direction_free）和评估不比较朝向（symmetric_operators）都用它判断。"""
+    if not range_ids or any(range_turns(catalog.attack_range(rid)) for rid in range_ids):
+        return False
+    try:
+        changed = [rid for form in forms for rid in catalog.changed_range_ids(form.char_id)]
+    except UnknownOperator:  # MAA 有、游戏数据里还没有的干员，查不到技能和天赋
+        return False
+    return not any(range_turns(catalog.attack_range(rid)) for rid in changed)
+
+
+def symmetric_operators(catalog: OperatorCatalog, copilot: object) -> set[str]:
+    """作业干员表里攻击范围旋转对称的干员的名字（见 rotation_symmetric）：这个名字的各形态在各精英阶段都算。
+    评估时这些干员的朝向对执行没有影响。"""
+    opers = copilot.get("opers") if isinstance(copilot, dict) else None
+    names = {o["name"] for o in opers or [] if isinstance(o, dict) and isinstance(o.get("name"), str)}
+    result = set()
+    for name in names:
+        forms = catalog.operators(name)
+        if forms and rotation_symmetric(catalog, forms, [rid for f in forms for rid in f.range_ids]):
+            result.add(name)
+    return result

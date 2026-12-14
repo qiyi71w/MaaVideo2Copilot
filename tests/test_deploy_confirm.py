@@ -226,6 +226,16 @@ def test_tile_comes_from_the_drop_moment_without_direction_ui_or_detector(res, t
     assert item["candidates"][0]["value"] == [1, 0]
 
 
+def test_tiles_from_the_drop_moment_or_the_detector_alone_stay_pending(res, tmp_path):
+    """不变量：没有朝向选择界面时，只有放下时刻的画面变化、或者只靠检测器的格子，把握最多 0.85，低于草稿的格子阈值，
+    按校准后的默认阈值仍然列为待确认项。"""
+    detector_only = find(res, [Step("冻河", (20, 4), (2, 1), detected=True)], tmp_path / "a")
+    drop_only = find(res, [crate_step((1, 0), changed=((1, 0),), cards=COUNT_DOWN)], tmp_path / "b")
+    for events in (detector_only, drop_only):
+        assert events[0].location[0].confidence == 0.85
+        assert [p for p in draft_of(res, events)["pending"] if p["pointer"] == "/actions/0/location"]
+
+
 def test_detector_box_on_an_unchanged_tile_loses_to_the_drop_moment_for_devices(res, tmp_path):
     # 检测器误框在 (2, 1)（例如鼠标指针附近），放下前后变了的是 (1, 0)：关卡装置的格子取 (1, 0)
     step = crate_step((2, 1), changed=((1, 0),), detected=True, cards=COUNT_DOWN)

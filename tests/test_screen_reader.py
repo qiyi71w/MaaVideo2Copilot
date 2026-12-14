@@ -81,6 +81,58 @@ def test_another_element_right_of_the_name_is_left_out():
     assert text.shape[1] == (30 + 1 + screen._TEXT_PAD) - (7 - screen._TEXT_PAD)
 
 
+# 合成的信息面板（常见布局的位置，整体下移 dy 像素）：白色块依次是职业图标、名字、等级、技能页签、技能名、技能标签。
+# 名字和技能名涂成约定的灰度，假文字识别按裁图里这两块露出了几行作答：露全了读出整个名字，只露出一部分读出半个。
+NAME_SHADE, SKILL_SHADE = 240, 230
+NAME_ROWS, SKILL_ROWS = (188, 206), (418, 432)
+
+
+def panel_frame(dy):
+    img = np.zeros((720, 1280, 3), np.uint8)
+    blocks = [
+        ((100, 165), (20, 80), 255),  # 职业图标
+        (NAME_ROWS, (15, 60), NAME_SHADE),
+        ((217, 242), (60, 110), 255),  # 等级
+        ((385, 399), (100, 140), 255),  # 技能页签
+        (SKILL_ROWS, (100, 200), SKILL_SHADE),
+        ((446, 459), (100, 220), 255),  # 技能标签
+    ]
+    for (y0, y1), (x0, x1), shade in blocks:
+        img[y0 + dy : y1 + dy + 1, x0 : x1 + 1] = shade
+    return img
+
+
+class PanelOcr:
+    def __call__(self, image):
+        for shade, (y0, y1), whole, part in (
+            (NAME_SHADE, NAME_ROWS, "冻河", "冻"),
+            (SKILL_SHADE, SKILL_ROWS, "寒潮", "寒"),
+        ):
+            shown = int((image[..., 0] == shade).any(axis=1).sum())
+            if shown:
+                return Text(whole if shown == y1 - y0 + 1 else part, 0.99)
+        return Text("", 0.0)
+
+
+@pytest.mark.parametrize("dy", [0, 5, 10])
+def test_name_and_skill_are_read_where_the_panel_actually_is(dy):
+    """有些视频的面板整体偏低：读取区域跟着名字行和技能名行走，名字和技能名都读全。"""
+    reader = ScreenReader(PanelOcr(), elite_icons=lambda frame: (), role_icons=NO_ICONS)
+    panel = reader.panel(panel_frame(dy))
+    assert (panel.name.text, panel.skill.text) == ("冻河", "寒潮")
+    x0, y0, x1, y1 = screen.PANEL_NAME_REGION
+    assert panel.name_region == (x0, y0 + dy, x1, y1 + dy)
+    x0, y0, x1, y1 = screen.PANEL_SKILL_REGION
+    assert panel.skill_region == (x0, y0 + dy, x1, y1 + dy)
+
+
+def test_fixed_regions_are_used_when_no_text_line_is_found():
+    reader = ScreenReader(PanelOcr(), elite_icons=lambda frame: (), role_icons=NO_ICONS)
+    panel = reader.panel(FRAME)
+    assert (panel.name, panel.skill) == (None, None)
+    assert (panel.name_region, panel.skill_region) == (screen.PANEL_NAME_REGION, screen.PANEL_SKILL_REGION)
+
+
 class ButtonOcr:
     """开战前画面右下角的按钮读成 button，关卡详情的代号一行读成 code、关卡名读成 name，其他区域什么都读不出。"""
 

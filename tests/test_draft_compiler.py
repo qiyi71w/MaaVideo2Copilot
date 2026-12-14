@@ -1,8 +1,9 @@
 import json
+from dataclasses import replace
 
 import pytest
 
-from maavideo2copilot.draft import Thresholds, compile_draft
+from maavideo2copilot.draft import Threshold, Thresholds, compile_draft
 from maavideo2copilot.observation import (
     Candidate,
     DeployEvent,
@@ -19,6 +20,7 @@ from maavideo2copilot.observation import (
     SpeedState,
     SpeedToggle,
     TimeSpan,
+    UnitKind,
 )
 
 RESOURCES = {"maa": "a" * 40, "gamedata": "b" * 40}
@@ -151,6 +153,11 @@ def test_not_in_roster_item_offers_recognized_names_then_undeployed_roster():
     ]
 
 
+# 边界测试用一组写明的阈值（各字段都是 0.9、0.2），和校准出来的默认值无关。
+BAR = Threshold(min_confidence=0.9, min_margin=0.2)
+STRICT = Thresholds(name=BAR, skill=BAR, location=BAR, direction=BAR, other=BAR)
+
+
 @pytest.mark.parametrize(
     ("direction", "pending"),
     [
@@ -175,7 +182,7 @@ def test_not_in_roster_item_offers_recognized_names_then_undeployed_roster():
     ],
 )
 def test_threshold_boundaries(direction, pending):
-    draft = compile_(observe([deploy(18.0, "塔露拉", direction=direction)]))
+    draft = compile_(observe([deploy(18.0, "塔露拉", direction=direction)]), thresholds=STRICT)
     assert bool(items_at(draft, "/actions/0/direction")) == pending
     expected = direction[0].value.value if direction else None
     assert draft["copilot"]["actions"][0]["direction"] == expected
@@ -190,15 +197,43 @@ def test_threshold_boundaries(direction, pending):
     ids=["top", "margin"],
 )
 def test_reason_shows_values_just_below_a_threshold_without_rounding_them_up(direction, reason):
-    draft = compile_(observe([deploy(18.0, "塔露拉", direction=direction)]))
+    draft = compile_(observe([deploy(18.0, "塔露拉", direction=direction)]), thresholds=STRICT)
     assert [p["reason"] for p in items_at(draft, "/actions/0/direction")] == [reason]
 
 
-def test_thresholds_are_configurable():
+def test_thresholds_are_configurable_per_field():
     obs = observe([deploy(18.0, "塔露拉", direction=cands((Direction.UP, 0.6), (Direction.RIGHT, 0.45)))])
-    assert items_at(compile_(obs), "/actions/0/direction")
-    relaxed = compile_(obs, thresholds=Thresholds(min_confidence=0.5, min_margin=0.1))
-    assert not items_at(relaxed, "/actions/0/direction")
+    assert items_at(compile_(obs, thresholds=STRICT), "/actions/0/direction")
+    relaxed = Threshold(min_confidence=0.5, min_margin=0.1)
+    assert items_at(compile_(obs, thresholds=replace(STRICT, location=relaxed)), "/actions/0/direction")
+    assert not items_at(compile_(obs, thresholds=replace(STRICT, direction=relaxed)), "/actions/0/direction")
+
+
+def free(event, **changes):
+    return replace(event, direction_free=True, **changes)
+
+
+def test_rotation_symmetric_operator_gets_the_most_likely_direction_without_an_item():
+    split = cands((Direction.UP, 0.6), (Direction.RIGHT, 0.45))
+    obs = observe([free(deploy(18.0, "塞雷娅", direction=split)), free(deploy(30.0, "米格鲁", direction=()))])
+    draft = compile_(obs, thresholds=STRICT)
+    assert [a.get("direction") for a in draft["copilot"]["actions"][:2]] == ["Up", "Right"]
+    assert not [p for p in draft["pending"] if p["pointer"].endswith("/direction")]
+
+
+def test_free_direction_is_still_asked_while_the_unit_itself_is_unsettled():
+    split = cands((Direction.UP, 0.6), (Direction.RIGHT, 0.45))
+    either = cands((UnitKind.OPERATOR, 0.5), (UnitKind.SUMMON, 0.5))
+    obs = observe(
+        [
+            free(deploy(18.0, "", operator=cands(("塞雷娅", 0.6)), direction=split)),  # 名字拿不准
+            free(deploy(30.0, "塞雷娅", direction=split, flags=[Flag.NOT_IN_ROSTER])),  # 不在编队名单内
+            free(deploy(45.0, "塞雷娅", direction=split), kind=either),  # 类别分不开
+        ],
+        roster=("米格鲁",),
+    )
+    draft = compile_(obs, thresholds=STRICT)
+    assert all(items_at(draft, f"/actions/{i}/direction") for i in range(3))
 
 
 def test_doc_names_stage_operators_source_and_tool():

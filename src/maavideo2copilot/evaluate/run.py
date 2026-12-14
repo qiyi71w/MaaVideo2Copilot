@@ -64,6 +64,7 @@ def evaluate(
             raise OutputConflict(f"输出目录里的 {path} 是符号链接；评估只写在输出目录里，不经过链接写入")
     totals = {f: dict.fromkeys(CATEGORIES, 0) for f in FIELDS}
     no_direction_ui = 0
+    direction_symmetric = 0
     unverifiable = dict.fromkeys(UNVERIFIABLE_FIELDS, 0)
     samples: list[dict[str, Any]] = []
     failed: list[dict[str, Any]] = []
@@ -88,11 +89,14 @@ def evaluate(
             progress(f"  analyze 失败，退出码 {code}")
         else:
             draft = json.loads((out / rel / DRAFT_FILE).read_text("utf-8"))
-            result = compare(draft, case.reference, protocol, case.units, case.skill_less, case.sample.unverifiable)
+            result = compare(
+                draft, case.reference, protocol, case.units, case.skill_less, case.sample.unverifiable, case.symmetric
+            )
             for field, counts in result["fields"].items():
                 for category, count in counts.items():
                     totals[field][category] += count
             no_direction_ui += result["direction_not_compared"]
+            direction_symmetric += result["direction_symmetric"]
             for field, count in result["reference_unverifiable"].items():
                 unverifiable[field] += count
             entry["pending"] = len(draft["pending"])
@@ -106,6 +110,7 @@ def evaluate(
         "failed": failed,
         "totals": totals,
         "direction_not_compared": no_direction_ui,
+        "direction_symmetric": direction_symmetric,
         "reference_unverifiable": unverifiable,
         "silent_errors": silent,
         "zero_silent_errors": not failed and silent == 0,
@@ -122,6 +127,13 @@ def summary_lines(result: dict[str, Any]) -> list[str]:
         lines.append(f"  {FIELD_LABELS[field]}：" + " / ".join(str(counts[c]) for c in CATEGORIES))
     if result["direction_not_compared"]:
         lines.append(f"没有朝向选择界面、朝向不比较的召唤物和关卡装置部署：{result['direction_not_compared']} 个")
+    if result["direction_symmetric"]:
+        lines.append(
+            f"攻击范围旋转对称、朝向不影响执行、工具没有问朝向的干员部署（朝向不比较）：{result['direction_symmetric']} 个"
+        )
+        for s in samples:
+            if s.get("direction_symmetric"):
+                lines.append(f"  {s['id']}：{s['direction_symmetric']} 个")
     if any(result["reference_unverifiable"].values()):
         lines.append("参照无法核对、未比较的字段：" + _unverifiable(result["reference_unverifiable"]))
         for s in samples:

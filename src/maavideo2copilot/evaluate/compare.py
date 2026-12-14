@@ -27,10 +27,11 @@ PENDING_MISS = "pending_miss"  # 待确认但候选中没有正确值
 SILENT_ERROR = "silent_error"  # 静默错误：没有列为待确认项，而且是错的
 CATEGORIES = (CORRECT, PENDING_HIT, PENDING_MISS, SILENT_ERROR)
 # 逐位对照里不参加比较的字段：召唤物和关卡装置以及没有技能的干员的几技能，工具有“没有朝向选择界面”证据的部署的朝向，
-# 以及参照无法核对（标签更正写了 null）的格子和朝向。
+# 攻击范围旋转对称、工具没有问朝向的干员的朝向，以及参照无法核对（标签更正写了 null）的格子和朝向。
 NOT_COMPARED = "not_compared"
 # 标签更正可以写 null、表示参照无法核对的字段。
 UNVERIFIABLE_FIELDS = ("location", "direction")
+SYMMETRIC_NOTE = "攻击范围在四个方向旋转下完全相同，朝向不影响执行，工具没有问朝向，不比较"
 
 
 class InvalidReference(Exception):
@@ -282,8 +283,10 @@ def compare(
     units: Collection[str] = (),
     skill_less: Collection[str] = (),
     unverifiable: Collection[str] = (),
+    symmetric: Collection[str] = (),
 ) -> dict[str, Any]:
-    """返回 JSON 结构的比较结果：各字段四类计数，以及逐位的对照。units、skill_less、unverifiable 见 reference_deploys。"""
+    """返回 JSON 结构的比较结果：各字段四类计数，以及逐位的对照。units、skill_less、unverifiable 见 reference_deploys；
+    symmetric 是人写作业干员表里攻击范围旋转对称的干员（analyze.identity.symmetric_operators）。"""
     tool = _tool_deploys(draft, protocol)
     ref = reference_deploys(reference, protocol, units, skill_less, unverifiable)
     counts = {f: dict.fromkeys(CATEGORIES, 0) for f in FIELDS}
@@ -299,6 +302,7 @@ def compare(
 
     positions = []
     no_direction_ui = 0
+    direction_symmetric = 0
     for t, r in zip(aligned, ref, strict=True) if aligned is not None else ():
         # 干员一项同时比较名字和类别（干员，还是召唤物或关卡装置）。
         operator = _worst(_judge(t.operator, r.operator), _judge(t.kind, r.is_operator, is_operator))
@@ -311,11 +315,21 @@ def compare(
             skill = SILENT_ERROR
         else:
             skill = _judge(t.skill, r.skill)
+        symmetric_here = (
+            r.is_operator
+            and r.operator in symmetric
+            and t.operator.value == r.operator
+            and t.kind.value == UnitKind.OPERATOR
+            and t.direction.pending is None
+        )
         if r.direction is None:
             facing = NOT_COMPARED  # 参照无法核对，单列数量
         elif t.no_direction_ui(protocol):
             facing = NOT_COMPARED  # 工具有“没有朝向选择界面”的证据，朝向不比较，单列数量
             no_direction_ui += 1
+        elif symmetric_here:
+            facing = NOT_COMPARED  # 朝向不影响执行，工具按规则没有问，单列数量
+            direction_symmetric += 1
         else:
             facing = _judge(t.direction, r.direction, direction)
         place = NOT_COMPARED if r.location is None else _judge(t.location, r.location)
@@ -332,6 +346,8 @@ def compare(
             entry[name] = {"tool": value, "reference": truth, "result": category}
         entry["operator"]["tool_kind"] = t.kind.value
         entry["operator"]["reference_kind"] = UnitKind.OPERATOR.value if r.is_operator else "summon_or_device"
+        if facing == NOT_COMPARED and symmetric_here and r.direction is not None:
+            entry["direction"]["note"] = SYMMETRIC_NOTE
         positions.append(entry)
     return {
         "deploys": {"tool": len(tool), "reference": len(ref)},
@@ -339,6 +355,7 @@ def compare(
         "order_note": note,
         "fields": counts,
         "direction_not_compared": no_direction_ui,
+        "direction_symmetric": direction_symmetric,
         # 参照无法核对的字段：按人写作业的全部部署计，部署对应不上时这些字段同样没有比较。
         "reference_unverifiable": {f: sum(getattr(r, f) is None for r in ref) for f in UNVERIFIABLE_FIELDS},
         "positions": positions,

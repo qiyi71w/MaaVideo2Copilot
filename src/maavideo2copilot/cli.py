@@ -24,6 +24,7 @@ from maavideo2copilot.analyze import (
     analyze,
     battle_list,
 )
+from maavideo2copilot.analyze.identity import symmetric_operators
 from maavideo2copilot.draft import DraftRejected, finalize_draft, load_protocol
 from maavideo2copilot.draft.finalize import copilot_units, skill_less_operators
 from maavideo2copilot.evaluate import (
@@ -280,6 +281,7 @@ def _evaluate(args: argparse.Namespace) -> int:
             protocol,
             units=functools.partial(copilot_units, res, protocol),
             skill_less=functools.partial(skill_less_operators, res),
+            symmetric=functools.partial(symmetric_operators, res),
         )
     except ManifestError as e:
         print(f"错误：{e}")
