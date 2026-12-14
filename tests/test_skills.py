@@ -57,6 +57,21 @@ def test_side_panel_of_a_unit_on_the_field_is_a_select_not_a_deploy(res, tmp_pat
     assert select.evidence and "冻河" in select.evidence[0].note
 
 
+def test_two_units_opened_back_to_back_are_two_selects(res, tmp_path):
+    # 点开冻河放技能，一帧常规机位后又点开凯尔希：扫描帧（每 2 帧一张）全落在侧视机位上，逐帧分成两次点选
+    frames = timeline(
+        (10, F(cost=4)),
+        (3, side(4, "冻河", icon=False)),
+        (1, F(cost=4)),
+        (3, side(4, "凯尔希", icon=False)),
+        (10, F(cost=4)),
+    )
+    finder, samples = finder_of(res, frames, tmp_path)
+    events = [deploy(0.1, "冻河"), deploy(0.2, "凯尔希", location=(2, 1))]
+    reads = finder.selects(samples, events)
+    assert [(r.select.deploy, r.select.start, r.select.end) for r in reads] == [(0, 1.0, 1.2), (1, 1.4, 1.6)]
+
+
 def test_select_goes_to_the_latest_deploy_of_that_name_before_it():
     events = [deploy(10.0, "冻河"), deploy(20.0, "凯尔希"), deploy(30.0, "冻河")]
     assert associate(events, 25.0, "冻河") == 0

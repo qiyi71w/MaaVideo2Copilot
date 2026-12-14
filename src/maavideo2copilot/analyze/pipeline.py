@@ -429,8 +429,8 @@ def follow_up(
             ):
                 continue
             a, b = round((span.last - _HIDDEN_BACK) * fps), round(span.end * fps)
-            read = finder.hidden_select(a, b, events, len(reads) + 1)
-            if read is not None and read.select.deploy == d:
+            read = finder.hidden_select(a, b, events, len(reads) + 1, d)
+            if read is not None:
                 reads.append(read)
     reads.sort(key=lambda r: r.select.start)
     selects = [r.select for r in reads]

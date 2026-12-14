@@ -103,6 +103,7 @@ _DROP_ONLY = 0.85  # 只有放下时刻的画面变化时，格子候选的把�
 _PATCH = 0.3  # 比较格子变化的范围：格心左右各取相邻格心间距的这么多倍，向上取两倍（单位立在格子上方）
 _SELECT_PANELS = 6  # 一次点选最多读几帧信息面板
 _SELECT_NAME = 0.5  # 点选面板上最可能的名字至少有这么大的把握，才拿它对场上的部署
+_SELECT_SPLIT = 0.1  # 两张侧视机位画面之间隔着至少这么久的常规机位画面，算两次点选（秒）
 _SEEN_SPAN = 20.0  # 部署的格子拿不准时，往后最多看多长时间的检测框（秒）
 _SEEN_FRAMES = 8  # 往后看的检测框最多取几张画面
 _READY_SETTLE = 1.0  # 放下以后过这么久才开始看头顶的就绪标记（秒）
@@ -872,31 +873,51 @@ class DeployFinder:
 
     def selects(self, samples: Sequence[Sample], events: Sequence[DeployEvent]) -> list[SelectRead]:
         """扫描帧里的点选场上单位：不属于任何一次部署拖卡（find 记下的 drags）的连续侧视机位扫描帧，面板名字对得上
-        这时场上的一次部署（见 skills.associate）。对不上的（例如拖了卡又放回去）不算。"""
+        这时场上的一次部署（见 skills.associate）。对不上的（例如拖了卡又放回去）不算。一段扫描帧里接连点开了几名
+        单位时（中间的常规机位画面没扫描到），按逐帧的侧视机位分开（见 _panel_segments）。"""
         reads: list[SelectRead] = []
         for run in side_runs(samples):
             if any(a <= s.index <= b for a, b in self.drags for s in run):
                 continue
-            frames = self.video.frames(run[0].index, run[-1].index + 1)
-            read = self._read_select(list(frames), events, len(reads) + 1)
-            if read is not None:
-                reads.append(read)
+            for frames in self._panel_segments(run[0].index, run[-1].index):
+                read = self._read_select(frames, events, len(reads) + 1)
+                if read is not None:
+                    reads.append(read)
         return reads
 
-    def hidden_select(self, start: int, stop: int, events: Sequence[DeployEvent], number: int) -> SelectRead | None:
-        """视频第 start 到 stop 帧（含两端）之间、没扫描到的点选：逐帧找侧视机位的信息面板。很快的点选（点开就放技能）
-        常常整段落在两张扫描帧之间。属于部署拖卡的帧不算。"""
-        frames = [
-            (i, f)
-            for i, f in self.video.frames(start, stop + 1)
-            if not any(a <= i <= b for a, b in self.drags) and self.reader.side_panel(f)
-        ]
-        return self._read_select(frames, events, number) if frames else None
+    def hidden_select(
+        self, start: int, stop: int, events: Sequence[DeployEvent], number: int, want: int
+    ) -> SelectRead | None:
+        """视频第 start 到 stop 帧（含两端）之间、没扫描到的第 want 次部署的点选：逐帧找侧视机位的信息面板。很快的
+        点选（点开就放技能）常常整段落在两张扫描帧之间。属于部署拖卡的帧不算。"""
+        for frames in self._panel_segments(start, stop):
+            read = self._read_select(frames, events, number, want)
+            if read is not None:
+                return read
+        return None
+
+    def _panel_segments(self, start: int, stop: int) -> list[list[tuple[int, np.ndarray]]]:
+        """视频第 start 到 stop 帧（含两端）里不属于部署拖卡的侧视机位画面，按时间连成段：中间隔着至少 _SELECT_SPLIT
+        秒常规机位画面的分成两段（接连点开两名单位）。"""
+        segments: list[list[tuple[int, np.ndarray]]] = []
+        for i, f in self.video.frames(start, stop + 1):
+            if any(a <= i <= b for a, b in self.drags) or not self.reader.side_panel(f):
+                continue
+            if segments and (i - segments[-1][-1][0] - 1) / self.video.fps < _SELECT_SPLIT:
+                segments[-1].append((i, f))
+            else:
+                segments.append([(i, f)])
+        return segments
 
     def _read_select(
-        self, frames: Sequence[tuple[int, np.ndarray]], events: Sequence[DeployEvent], number: int
+        self,
+        frames: Sequence[tuple[int, np.ndarray]],
+        events: Sequence[DeployEvent],
+        number: int,
+        want: int | None = None,
     ) -> SelectRead | None:
-        """一段点选画面（帧号, 画面）：读面板上的名字和技能名，对到场上的部署，看攻击范围高亮定朝向。
+        """一段点选画面（帧号, 画面）：读面板上的名字和技能名，对到场上的部署，看攻击范围高亮定朝向。给了 want 时
+        只要对到第 want 次部署的点选，别的不算、也不记。
         点选时镜头移到被点开的单位上，侧视机位的格心整体平移：按这次部署的格子，把同一份 StageGeometry 的侧视格心
         平移到菱形中心上再看高亮，不另建投影。"""
         if not frames:
@@ -909,6 +930,8 @@ class DeployFinder:
         # 不会对到不在场上的单位。修正部署的名字时（skills.revise）才要求读得准。
         named = identity.name[0].value if identity.name and identity.name[0].confidence >= _SELECT_NAME else None
         deploy = associate(events, when, named)
+        if want is not None and deploy != want:
+            return None
         if deploy is None:
             print(f"  {when:.1f} 秒：侧视机位的面板对不上场上的部署，不算点选", file=sys.stderr)
             return None
