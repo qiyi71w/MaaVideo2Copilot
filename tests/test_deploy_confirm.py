@@ -749,3 +749,15 @@ def test_unsure_preplaced_name_does_not_drop_a_real_deploy_at_the_cost_cap(res, 
         (40, F(cost=99, cards=(crate(10),))),
     )
     assert preplaced_run(res, clicked, tmp_path / "b") == []
+
+
+def test_dismissed_preplaced_device_does_not_take_the_card_change(res, tmp_path):
+    # FR-2：先点开指挥终端，中间一张读不出的画面，再拖路障；费用一直是 99，0 费路障的卡 ×3 → ×2
+    frames = timeline(
+        (20, F(cost=99, cards=Z3)),
+        (10, side(99, "指挥终端")),
+        (2, F(Screen.OTHER, cost=None)),
+        (10, side(99, "路障")),
+        (40, F(cost=99, cards=Z2)),
+    )
+    assert names(preplaced_run(res, frames, tmp_path)) == ["路障"]

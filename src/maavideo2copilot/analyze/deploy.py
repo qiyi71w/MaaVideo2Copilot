@@ -670,7 +670,6 @@ class DeployFinder:
                 )
                 print(f"  {when:.1f} 秒：没有费用骤降，{why}，不算部署", file=sys.stderr)
                 return None
-            self._claimed.add(claim)
 
         ui_center = None
         if run:
@@ -679,6 +678,8 @@ class DeployFinder:
         verdict = self._preplaced_verdict(identity, units, ui_center, signals, change)
         if verdict == _NOT_DEPLOY:
             return None
+        if drop.no_drop:
+            self._claimed.add(claim)  # 算作部署以后才占用这次卡片变化：被否决的预置装置不占用
 
         # 当时被占用的格子：之前部署过、拖卡前仍检测得到的格子（没有可用画面时按仍被占用处理）。干员按拖卡前
         # _BEFORE 秒内的检测框，不放在任何占着的格子上；召唤物和关卡装置（例如落地即爆、常在同一格连续部署的棋子）
