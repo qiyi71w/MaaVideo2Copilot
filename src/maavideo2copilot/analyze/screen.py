@@ -168,8 +168,9 @@ def leading_text(image: np.ndarray) -> np.ndarray | None:
 
 
 def normalize_stage_code(text: str) -> str | None:
-    """把 OCR 读到的文字整理成关卡代号的写法（如 DS-EX-4）；不像关卡代号时返回 None。"""
-    code = text.upper().translate(_DASHES).replace(" ", "")
+    """把 OCR 读到的文字整理成关卡代号的写法（如 DS-EX-4）；不像关卡代号时返回 None。叠在战斗画面上的标题背后
+    花纹多，首尾常多读出一个连字符（如把 DS-EX-7 读成 -DS-EX-7AL），去掉首尾的连字符。"""
+    code = text.upper().translate(_DASHES).replace(" ", "").strip("-")
     return code if _STAGE_CODE.fullmatch(code) else None
 
 

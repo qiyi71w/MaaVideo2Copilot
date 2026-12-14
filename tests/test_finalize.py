@@ -133,6 +133,21 @@ def _all(*mutations):
     return lambda d: [m(d) for m in mutations]
 
 
+def _add_review(item_id: str, pointer: str, chosen, actions: list):
+    """核对型待确认项：pointer 指向一个位置（/actions/N 是第 N 个动作之前）。"""
+    item = {
+        "id": item_id,
+        "pointer": pointer,
+        "kind": "review",
+        "reason": "这里可能剪掉了一段视频，少了动作",
+        "candidates": [{"value": "none_missing", "confidence": None}, {"value": "inserted", "confidence": None}],
+        "evidence": [],
+        "chosen": chosen,
+        "actions": actions,
+    }
+    return lambda d: d["pending"].append(item)
+
+
 def _deploy_amiya(index: int, skill: int, role: str | None = None):
     entry = {"name": "阿米娅", "skill": skill, "skill_usage": 0} | ({"role": role} if role else {})
     return _all(_set(lambda d: action(d, index), name="阿米娅"), lambda d: d["copilot"]["opers"].append(entry))
@@ -201,6 +216,26 @@ REJECTIONS = {
         "待确认项 p7（/doc/details）：写回前面的选定值后这个位置已经不存在",
     ),
     "lone-surrogate": (lambda d: d["copilot"]["doc"].update(details="\ud800"), "作业里有无法用 UTF-8 保存的字符"),
+    "review-unresolved": (_add_review("p6", "/actions/3", None, []), "待确认项 p6（/actions/3）：还没有选定值"),
+    "review-choice": (
+        _add_review("p6", "/actions/3", "keep", []),
+        '待确认项 p6（/actions/3）：chosen 只能是 "none_missing"、"inserted" 之一',
+    ),
+    "review-inserted-nothing": (_add_review("p6", "/actions/3", "inserted", []), '选了 "inserted"，但 actions 是空的'),
+    "review-none-missing-with-actions": (
+        _add_review("p6", "/actions/3", "none_missing", [{"type": "SpeedUp"}]),
+        '选了 "none_missing"，但 actions 里写了 1 个动作',
+    ),
+    "review-past-the-end": (
+        _add_review("p6", "/actions/7", "none_missing", []),
+        "核对型待确认项必须指向作业里的一个位置",
+    ),
+    "review-inserted-action-is-checked": (
+        _add_review(
+            "p6", "/actions/3", "inserted", [{"type": "Deploy", "name": "冻河", "location": [1, 1], "direction": "Up"}]
+        ),
+        "/actions/3 之前补上的第 1 个动作（待确认项 p6）：格子 [1, 1] 是近战位，冻河 是远程干员",
+    ),
 }
 
 
@@ -413,3 +448,43 @@ def test_compiled_draft_finalizes_once_items_are_chosen(tmp_path, shas):
         "SpeedUp",
         "SkillDaemon",
     ]
+
+
+def test_review_item_answered_nothing_missing_finalizes_unchanged(tmp_path, draft):
+    _add_review("p6", "/actions/3", "none_missing", [])(draft)
+    proc, out = finalize(tmp_path, draft)
+    assert proc.returncode == 0, proc.stdout
+    assert json.loads(out.read_text("utf-8"))["actions"] == EXPECTED_ACTIONS
+
+
+def test_inserted_actions_land_where_the_review_item_points_and_other_items_keep_their_actions(tmp_path, draft):
+    # 夹具：p1 删除 /actions/0（倍速），p2 改 /actions/2（德克萨斯）的朝向，p3 删除 /actions/4。
+    # p6 改 /actions/3（冻河）的格子；p7 在冻河之前补上斯卡蒂，p8 在 SkillDaemon 之前补一个倍速动作。
+    _add_item("p6", "/actions/3/location", [2, 1])(draft)
+    skadi = {"type": "Deploy", "name": "斯卡蒂", "location": [1, 1], "direction": "Left"}
+    _add_review("p7", "/actions/3", "inserted", [skadi])(draft)
+    _add_review("p8", "/actions/5", "inserted", [{"type": "SpeedUp"}])(draft)
+    draft["copilot"]["opers"].append({"name": "斯卡蒂", "skill": 1, "skill_usage": 0})
+    proc, out = finalize(tmp_path, draft)
+    assert proc.returncode == 0, proc.stdout
+    copilot = json.loads(out.read_text("utf-8"))
+    assert copilot["actions"] == [
+        {"type": "Deploy", "name": "塔露拉", "location": [1, 0], "direction": "Up"},
+        {"type": "Deploy", "name": "德克萨斯", "location": [0, 1], "direction": "Right"},
+        skadi,
+        {"type": "Deploy", "name": "冻河", "location": [2, 1], "direction": "Right"},
+        {"type": "SpeedUp"},
+        {"type": "SkillDaemon"},
+    ]
+    assert [o["name"] for o in copilot["opers"]] == ["塔露拉", "德克萨斯", "冻河", "斯卡蒂"]
+
+
+def test_several_review_items_at_one_position_keep_their_order(tmp_path, draft):
+    _add_review("p6", "/actions/5", "inserted", [{"type": "SpeedUp"}])(draft)
+    _add_review(
+        "p7", "/actions/5", "inserted", [{"type": "Deploy", "name": "冻河", "location": [2, 1], "direction": "Up"}]
+    )(draft)
+    proc, out = finalize(tmp_path, draft)
+    assert proc.returncode == 0, proc.stdout
+    actions = json.loads(out.read_text("utf-8"))["actions"]
+    assert [a["type"] for a in actions[3:]] == ["SpeedUp", "Deploy", "SkillDaemon"]

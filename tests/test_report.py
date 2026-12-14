@@ -234,3 +234,32 @@ def test_hints_section_without_hints(tmp_path):
     write_report(tmp_path, summon_draft(waiting=False))
     page = Page((tmp_path / REPORT_FILE).read_text("utf-8"))
     assert "没有提示。" in page.text["hints"]
+
+
+def test_review_item_shows_its_position_frames_and_choices(tmp_path):
+    from test_draft_compiler import compile_, deploy, observe, possible_cut
+
+    draft = compile_(
+        observe([deploy(18.0, "塔露拉"), deploy(30.0, "德克萨斯"), deploy(45.0, "冻河")], cuts=(possible_cut(30.0),))
+    )
+    write_report(tmp_path, draft)
+    html = (tmp_path / REPORT_FILE).read_text("utf-8")
+    page = Page(html)
+    (review,) = [p for p in draft["pending"] if p["kind"] == "review"]
+    pid = review["id"]
+    # 待确认项：指向两个动作之间，附前后画面，候选是没有漏掉和已补上
+    assert "第 2 个动作和第 3 个动作之间：可能剪掉了一段，有没有少了动作" in page.text[pid]
+    assert [row[0] for row in page.rows[pid][1:]] == [
+        '"none_missing" 没有漏掉动作',
+        '"inserted" 已在这里补上漏掉的动作',
+    ]
+    assert [unquote(src) for src in page.images[pid]] == ["cut-030.0-before.jpg", "cut-030.0-after.jpg"]
+    assert "0:30.0 突变前最后一张画面" in page.text[pid] and "0:30.2 突变后第一张画面" in page.text[pid]
+    assert "草稿里现在" not in page.text[pid]
+    # 时间线：这个位置在第 2、3 个动作之间，和待确认项互相链接；不算在第 3 个动作的待确认项里
+    cut = f"cut-{pid}"
+    assert html.index('id="a2"') < html.index(f'id="{cut}"') < html.index('id="a3"')
+    assert "0:30.0–0:30.2" in page.text[cut]
+    assert pid in page.anchors[cut] and cut in page.anchors[pid]
+    assert pid not in page.anchors["a3"]
+    assert '"inserted"（已补上）' in page.text["guide"] and "actions" in page.text["guide"]

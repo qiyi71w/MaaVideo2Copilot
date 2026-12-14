@@ -14,6 +14,7 @@ from maavideo2copilot.observation import (
     Estimate,
     Evidence,
     Flag,
+    PossibleCut,
     Source,
     SpeedState,
     SpeedToggle,
@@ -51,7 +52,7 @@ def deploy(t: float, name: str, *, operator=None, direction=None, flags=(), loca
 
 
 def observe(
-    deployments, *, toggles=(), initial=1, roster=(), source=FULL_SOURCE, difficulty=None
+    deployments, *, toggles=(), initial=1, roster=(), source=FULL_SOURCE, difficulty=None, cuts=()
 ) -> DeploymentObservation:
     return DeploymentObservation(
         source=source,
@@ -63,6 +64,7 @@ def observe(
         speed_toggles=tuple(SpeedToggle(t, evidence(t, "倍速切换")) for t in toggles),
         deployments=tuple(deployments),
         battle_end=Evidence("evidence/end.png", "第一张结算画面", 104.0),
+        possible_cuts=tuple(cuts),
     )
 
 
@@ -266,3 +268,36 @@ def test_skill_usage_is_always_pending_and_skill_takes_top_candidate():
     [usage] = items_at(draft, "/opers/0/skill_usage")
     assert usage["kind"] == "field" and usage["candidates"] == []
     assert not items_at(draft, "/opers/0/skill")
+
+
+def possible_cut(start: float) -> PossibleCut:
+    end = round(start + 0.2, 3)
+    before = Evidence(f"cut-{start:05.1f}-before.jpg", "突变前最后一张画面，框出击杀数", start)
+    after = Evidence(f"cut-{start:05.1f}-after.jpg", "突变后第一张画面，框出击杀数", end)
+    return PossibleCut(start, end, f"{start}–{end} 之间画面突变，击杀数从 3 变成 9", (before, after))
+
+
+def test_possible_cut_is_a_review_item_at_the_position_between_actions():
+    # 动作：0 塔露拉（18.0）、1 德克萨斯（30.0）、2 冻河（45.0）、3 倍速（60.0）、4 SkillDaemon。
+    obs = observe(
+        [deploy(18.0, "塔露拉"), deploy(30.0, "德克萨斯"), deploy(45.0, "冻河")],
+        toggles=(60.0,),
+        cuts=(possible_cut(30.0), possible_cut(70.0)),
+    )
+    draft = compile_(obs)
+    reviews = [p for p in draft["pending"] if p["kind"] == "review"]
+    # 突变前那一刻的部署排在前面；最后一个动作之后的突变指向 SkillDaemon 之前
+    assert [(p["pointer"], p["chosen"], p["actions"]) for p in reviews] == [
+        ("/actions/2", None, []),
+        ("/actions/4", None, []),
+    ]
+    first = reviews[0]
+    assert [c["value"] for c in first["candidates"]] == ["none_missing", "inserted"]
+    assert all(c["confidence"] is None for c in first["candidates"])
+    assert "击杀数从 3 变成 9" in first["reason"] and "可能剪掉了一段" in first["reason"]
+    assert [(e["image"], e["video_time"]) for e in first["evidence"]] == [
+        ("cut-030.0-before.jpg", 30.0),
+        ("cut-030.0-after.jpg", 30.2),
+    ]
+    # 动作本身不变：核对型待确认项不改作业
+    assert draft["copilot"]["actions"] == compile_(observe(obs.deployments, toggles=(60.0,)))["copilot"]["actions"]

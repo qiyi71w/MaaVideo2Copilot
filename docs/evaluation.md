@@ -17,7 +17,7 @@ mv2c evaluate eval/samples.json --out 输出目录 --video-root 视频目录 [--
 
 ## 样本清单
 
-仓库里的 [`eval/samples.json`](../eval/samples.json) 是一份核对过的样本清单：20 组配对样本，另有其中两组的变体（720p30 和 1080p60，其中一组还有 2160p60），用来检查分辨率和帧率不同的视频。视频需要自己下载（见[准备视频](#准备视频)）。其中样本 110582 是已知的误判：对局里一个大范围技能同时打倒 3 个敌人，`mv2c analyze` 会把它当成跳剪、返回 3（见[分析通关视频的限制](analyze.md#限制)），所以用整份清单评估时它会列为失败样本，“零静默错误”不成立；看评估结果时把它和其他失败区分开。清单是 UTF-8 编码的 JSON：
+仓库里的 [`eval/samples.json`](../eval/samples.json) 是一份核对过的样本清单：20 组配对样本，另有其中两组的变体（720p30 和 1080p60，其中一组还有 2160p60），用来检查分辨率和帧率不同的视频。视频需要自己下载（见[准备视频](#准备视频)）。其中样本 110582 的对局里，一个大范围技能在画面突变的同时打倒了 3 个敌人：`mv2c analyze` 不拒收，在那里列一个核对型待确认项，问有没有剪掉一段（见[不受支持的视频](analyze.md#不受支持的视频)）；评估时这类核对型待确认项照样算进这个对局的待确认项数量。清单是 UTF-8 编码的 JSON：
 
 ```json
 {
@@ -161,7 +161,7 @@ mv2c evaluate eval/samples.json --out 输出目录 --video-root 视频目录 [--
 | `id`、`copilot`、`bv`、`part`、`battle`、`corrections` | 清单里的内容 |
 | `output` | analyze 输出目录，相对评估的输出目录 |
 | `analyze_exit_code` | analyze 的退出码；非零时另有 `analyze_output`，不再有下面的字段 |
-| `pending` | 这个对局的待确认项数量 |
+| `pending` | 这个对局的待确认项数量，含核对型 |
 | `resources` | 草稿记录的资源版本 |
 | `deploys` | 部署数量：草稿 `tool`、人写作业 `reference` |
 | `compared` | 干员、几技能、格子和朝向是否比较了 |
