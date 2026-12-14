@@ -140,10 +140,22 @@ class _ToolDeploy:
     direction: _Field
     deletable: bool  # 有操作型待确认项，候选里有删除
 
+    @property
+    def name_unknown(self) -> bool:
+        """名字列为待确认项、而且没有候选：名字没有读出来，草稿里的类别也只是默认值，不是判定。"""
+        return self.operator.pending is not None and not self.operator.pending["candidates"]
+
+    @property
+    def name(self) -> Any:
+        """比较部署顺序用的名字：最高候选；名字没有读出来时是 None。"""
+        return None if self.name_unknown else self.operator.value
+
     def consistent(self, ref: _RefDeploy) -> bool:
-        """干员和格子的最高候选或待确认候选里，包含人写作业的值；参照无法核对的格子只看干员。"""
-        return ref.operator in self.operator.options() and (
-            ref.location is None or ref.location in self.location.options()
+        """名字和类别的最高候选或待确认候选里，包含人写作业的值；不看格子。名字没有读出来的部署和任何单位都对得上。"""
+        if self.name_unknown:
+            return True
+        return ref.operator in self.operator.options() and any(
+            (kind == UnitKind.OPERATOR) == ref.is_operator for kind in self.kind.options()
         )
 
     def no_direction_ui(self, protocol: CopilotProtocol) -> bool:
@@ -209,47 +221,51 @@ def _worst(*results: str) -> str:
     return min(results, key=order.index)
 
 
-def _deletions(tool: list[_ToolDeploy], ref: list[_RefDeploy]) -> tuple[int, list[int]]:
-    """有几种删除方式（最多数到 2）：从带删除候选的部署里删掉一部分，剩下的逐位与人写作业一致。
+def _compatible(a: tuple[Any, ...], b: tuple[Any, ...]) -> bool:
+    """两个名字序列只在名字没有读出来（None）的位置上不同。"""
+    return all(x == y or x is None or y is None for x, y in zip(a, b, strict=True))
 
-    只有一种时，同时返回要删除的部署在 tool 里的位置。
+
+def _deletions(tool: list[_ToolDeploy], ref: list[_RefDeploy]) -> tuple[int, bool, list[int]]:
+    """从带删除候选的部署里删掉一部分，使剩下的部署逐位与人写作业一致（_ToolDeploy.consistent）的删法。
+
+    留下的名字序列相同的删法算一种。返回（种数，最多数到 2；有多种时是否只因为名字没有读出来；要删除的部署在 tool
+    里的位置）。有删法时返回其中一种：优先留下名字读出来的部署，再优先格子也对得上的。
     """
-    n, m = len(tool), len(ref)
-    ways = [[0] * (m + 1) for _ in range(n + 1)]
-    ways[0][0] = 1
+    m = len(ref)
+    # states[j]：已经对上人写作业前 j 个部署时，留下的名字序列 -> (得分, 删除的位置)，同一个序列只留得分最高的删法
+    states: list[dict[tuple[Any, ...], tuple[tuple[int, int], list[int]]]] = [{} for _ in range(m + 1)]
+    states[0][()] = ((0, 0), [])
+
+    def put(state: dict, names: tuple[Any, ...], score: tuple[int, int], deleted: list[int]) -> None:
+        if names not in state or state[names][0] < score:
+            state[names] = (score, deleted)
+
     for i, t in enumerate(tool):
-        for j in range(m + 1):
-            if ways[i][j]:
+        after: list[dict] = [{} for _ in range(m + 1)]
+        for j, state in enumerate(states):
+            for names, ((known, placed), deleted) in state.items():
                 if t.deletable:
-                    ways[i + 1][j] = min(2, ways[i + 1][j] + ways[i][j])
+                    put(after[j], names, (known, placed), [*deleted, i])
                 if j < m and t.consistent(ref[j]):
-                    ways[i + 1][j + 1] = min(2, ways[i + 1][j + 1] + ways[i][j])
-    if ways[n][m] != 1:
-        return ways[n][m], []
-    deleted = []
-    j = m
-    for i in range(n, 0, -1):
-        t = tool[i - 1]
-        if t.deletable and ways[i - 1][j]:
-            deleted.append(i - 1)
-        else:
-            j -= 1
-    return 1, deleted[::-1]
-
-
-def _key(deploy: _ToolDeploy | _RefDeploy, by_name: Collection[str]) -> tuple[Any, Any]:
-    """配对用的（名字, 格子）。by_name 里的名字在参照里有格子无法核对的部署，这些名字只按名字配对。"""
-    if isinstance(deploy, _RefDeploy):
-        name, location = deploy.operator, deploy.location
-    else:
-        name, location = deploy.operator.value, deploy.location.value
-    if name in by_name:
-        return name, None
-    return name, tuple(location) if isinstance(location, list) else location
+                    r = ref[j]
+                    hit = r.location is None or r.location in t.location.options()
+                    put(after[j + 1], (*names, t.name), (known + (t.name is not None), placed + hit), deleted)
+        states = after
+    found = states[m]
+    if not found:
+        return 0, False, []
+    seqs = list(found)
+    only_unknown = all(_compatible(a, b) for a in seqs for b in seqs)
+    best = max(found.values(), key=lambda v: v[0])
+    return min(2, len(found)), len(found) > 1 and only_unknown, best[1]
 
 
 def _order(tool: list[_ToolDeploy], ref: list[_RefDeploy]) -> tuple[list[str], str, list[_ToolDeploy] | None]:
-    """部署顺序字段的结果、说明，以及与人写作业逐位对应的工具部署（None 表示无法对应）。"""
+    """部署顺序字段的结果、说明，以及与人写作业逐位对应的工具部署（None 表示无法对应）。
+
+    只按名字和类别比较，格子错误只算在“格子”里。名字没有读出来的部署和任何单位都对得上，但部署顺序因此最多算待确认。
+    """
     n, m = len(tool), len(ref)
     deletable = [t for t in tool if t.deletable]
     if not 0 <= n - m <= len(deletable):
@@ -257,20 +273,39 @@ def _order(tool: list[_ToolDeploy], ref: list[_RefDeploy]) -> tuple[list[str], s
         if deletable:
             note += f"，工具里带删除候选的只有 {len(deletable)} 个"
         return [SILENT_ERROR], note, None
+
+    def unknown(kept: list[_ToolDeploy]) -> str:
+        missing = [str(t.action) for t in kept if t.name_unknown]
+        return f"名字没有读出来的部署（动作下标 {'、'.join(missing)}）按和人写作业对得上处理" if missing else ""
+
     if n == m:
-        by_name = {r.operator for r in ref if r.location is None}
-        tops, truths = [_key(t, by_name) for t in tool], [_key(r, by_name) for r in ref]
+        # 名字读出来的位置上，名字的最高候选能和人写作业一一配对、但先后不同：顺序错了
+        known = [(t.name, r.operator) for t, r in zip(tool, ref, strict=True) if t.name is not None]
+        tops, truths = [k[0] for k in known], [k[1] for k in known]
         if tops != truths and Counter(tops) == Counter(truths):
-            return [SILENT_ERROR], "按干员和格子的最高候选能一一配对，但顺序与人写作业不同", tool
+            return [SILENT_ERROR], "按名字的最高候选能一一配对，但顺序与人写作业不同", tool
         if not deletable:
-            return [CORRECT], "", tool
-    ways, deleted = _deletions(tool, ref)
-    if ways == 1:
+            results = [PENDING_MISS for t in tool if t.name_unknown]
+            return results or [CORRECT], unknown(tool), tool
+    ways, only_unknown, deleted = _deletions(tool, ref)
+    if ways == 1 or only_unknown:
         actions = "、".join(str(tool[i].action) for i in deleted) or "无"
         kept = [t for i, t in enumerate(tool) if i not in deleted]
-        return [PENDING_HIT] * len(deletable), f"删除候选只有一种可行的删法，删除的动作下标：{actions}", kept
+        if ways == 1:
+            note = f"删除候选只有一种可行的删法，删除的动作下标：{actions}"
+        else:
+            note = (
+                f"删除候选有多种可行的删法，只是因为有部署的名字没有读出来；按其中一种比较，删除的动作下标：{actions}"
+            )
+        # 每个带删除候选或名字没有读出来的部署计一次待确认：留下的部署名字没读出来、或删法只能按其中一种时，候选里没有正确值
+        results = [
+            PENDING_MISS if (t.name_unknown and i not in deleted) or ways != 1 else PENDING_HIT
+            for i, t in enumerate(tool)
+            if t.deletable or (t.name_unknown and i not in deleted)
+        ]
+        return results, "；".join(filter(None, (note, unknown(kept)))), kept
     reason = "找不到" if ways == 0 else "有多种"
-    note = f"{reason}从带删除候选的部署里删掉 {n - m} 个、使剩下的部署与人写作业逐位一致的删法"
+    note = f"{reason}从带删除候选的部署里删掉 {n - m} 个、使剩下的部署与人写作业的名字逐位一致的删法"
     # 数量相同时不用删，仍按位置比较其他字段；数量不同又定不下删哪几个时，部署对应不上。
     return [SILENT_ERROR], note, tool if n == m else None
 
@@ -300,8 +335,9 @@ def compare(
     positions = []
     no_direction_ui = 0
     for t, r in zip(aligned, ref, strict=True) if aligned is not None else ():
-        # 干员一项同时比较名字和类别（干员，还是召唤物或关卡装置）。
-        operator = _worst(_judge(t.operator, r.operator), _judge(t.kind, r.is_operator, is_operator))
+        # 干员一项同时比较名字和类别（干员，还是召唤物或关卡装置）。名字没有读出来时，类别只是默认值，只看名字的结果。
+        named = _judge(t.operator, r.operator)
+        operator = named if t.name_unknown else _worst(named, _judge(t.kind, r.is_operator, is_operator))
         if not r.is_operator:
             skill = NOT_COMPARED  # 召唤物和关卡装置没有几技能
         elif r.skill == 0:
