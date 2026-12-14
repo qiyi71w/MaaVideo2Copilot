@@ -618,14 +618,14 @@ def finalize_draft(text: str, open_res: Callable[..., Resources] = open_resource
 def _insert_missing(
     actions: list[Any], action_where: list[str], pending: list[dict[str, Any]], doomed: set[int]
 ) -> None:
-    """把核对型待确认项里补上的动作插到它指向的位置。指向的是原始下标，先减去它前面删掉的动作；同一个位置有几项时，
-    按待确认项的先后排。"""
+    """把核对型待确认项里补上的动作插到它指向的位置。指向的是原始下标，先减去它前面删掉的动作。删掉动作以后几项
+    落在同一个位置时，先按原始下标排（删掉的动作之前补的在之后补的前面），原始下标也相同时按待确认项的先后排。"""
     inserts = []
     for order, item in enumerate(pending):
         if item["kind"] == REVIEW and item["chosen"] == INSERTED:
             n = int(item["pointer"].rsplit("/", 1)[1])
-            inserts.append((n - sum(1 for d in doomed if d < n), order, n, item))
-    for position, _, n, item in sorted(inserts, key=lambda x: x[:2], reverse=True):
+            inserts.append((n - sum(1 for d in doomed if d < n), n, order, item))
+    for position, n, _, item in sorted(inserts, key=lambda x: x[:3], reverse=True):
         added = item["actions"]
         actions[position:position] = added
         action_where[position:position] = [

@@ -562,3 +562,15 @@ def test_several_review_items_at_one_position_keep_their_order(tmp_path, draft):
     assert proc.returncode == 0, proc.stdout
     actions = json.loads(out.read_text("utf-8"))["actions"]
     assert [a["type"] for a in actions[3:]] == ["SpeedUp", "Deploy", "SkillDaemon"]
+
+
+def test_actions_inserted_around_a_deleted_action_keep_their_sides(tmp_path, draft):
+    # 夹具里 p3 删除 /actions/4。先列“在它之后补”（/actions/5 之前），再列“在它之前补”（/actions/4 之前）：
+    # 删除以后两项落在同一个位置，仍按原来的先后排，之前补的在前
+    _add_review("p6", "/actions/5", "inserted", [{"type": "SpeedUp"}])(draft)
+    before = {"type": "Deploy", "name": "冻河", "location": [2, 1], "direction": "Up"}
+    _add_review("p7", "/actions/4", "inserted", [before])(draft)
+    proc, out = finalize(tmp_path, draft)
+    assert proc.returncode == 0, proc.stdout
+    actions = json.loads(out.read_text("utf-8"))["actions"]
+    assert actions[3:] == [before, {"type": "SpeedUp"}, {"type": "SkillDaemon"}]
