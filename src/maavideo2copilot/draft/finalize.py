@@ -474,9 +474,11 @@ class _Semantics:
             x, y = action["location"]
             if not operator:
                 self.check_in_map(where, (x, y))
-                if action.get("direction") == "None" and name in self.directional and name not in self.devices:
+                direction = action.get("direction")
+                facing = self.protocol.directions.get(direction) if isinstance(direction, str) else None
+                if facing == "None" and name in self.directional and name not in self.devices:
                     self.issues.append(
-                        f"{where}：召唤物 {name} 的攻击范围随朝向变化，部署时要选朝向，朝向不能写 None；"
+                        f"{where}：召唤物 {name} 的攻击范围随朝向变化，部署时要选朝向，朝向不能写 None（无）；"
                         "请按视频填 Up、Right、Down 或 Left"
                     )
                 continue

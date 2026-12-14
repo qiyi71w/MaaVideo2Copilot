@@ -344,6 +344,53 @@ def test_finalize_rejects(res, mutate, issue):
     assert any(issue in m for m in issues), issues
 
 
+def _summon_without_direction(res):
+    """凯尔希和她的召唤物 Mon3tr（攻击范围随朝向变化，没找到朝向界面，朝向列为待确认项），还有一个没有朝向的障碍物。"""
+    events = [
+        deploy_event("凯尔希", (2, 0)),
+        deploy_event("Mon3tr", (1, 1), UnitKind.SUMMON, direction=None, t=30.0),
+        deploy_event("障碍物", (1, 0), UnitKind.DEVICE, None, t=40.0),
+    ]
+    return choose(draft_of(res, events))
+
+
+@pytest.mark.parametrize(("direction", "accepted"), [("None", False), ("无", False), ("Left", True), ("左", True)])
+def test_directional_summon_direction_is_checked_in_both_spellings(res, direction, accepted):
+    # FR-6：字段型待确认项的 chosen
+    chosen = _summon_without_direction(res)
+    next(p for p in chosen["pending"] if p["pointer"] == "/actions/1/direction")["chosen"] = direction
+    if accepted:
+        assert finalize(chosen)["actions"][1]["name"] == "Mon3tr"
+    else:
+        assert any("朝向不能写 None" in issue for issue in rejected(chosen))
+    # 核对型待确认项里补上的部署
+    added = _summon_without_direction(res)
+    next(p for p in added["pending"] if p["pointer"] == "/actions/1/direction")["chosen"] = "Up"
+    added["pending"].append(
+        {
+            "id": "fr6",
+            "pointer": "/actions/3",
+            "kind": "review",
+            "reason": "这里可能剪掉了一段视频，少了动作",
+            "candidates": [{"value": "none_missing", "confidence": None}, {"value": "inserted", "confidence": None}],
+            "evidence": [],
+            "chosen": "inserted",
+            "actions": [{"type": "Deploy", "name": "Mon3tr", "location": [0, 1], "direction": direction}],
+        }
+    )
+    if accepted:
+        assert finalize(added)["actions"][3]["name"] == "Mon3tr"
+    else:
+        assert any("朝向不能写 None" in issue for issue in rejected(added))
+
+
+def test_device_without_facing_may_be_written_without_direction_in_chinese(res):
+    chosen = _summon_without_direction(res)
+    next(p for p in chosen["pending"] if p["pointer"] == "/actions/1/direction")["chosen"] = "Up"
+    chosen["copilot"]["actions"][2]["direction"] = "无"
+    assert finalize(chosen)["actions"][2]["direction"] == "无"
+
+
 def test_role_on_the_operator_side_passes_and_is_checked_against_its_forms(res):
     events = [
         deploy_event("凯尔希", (2, 0)),
