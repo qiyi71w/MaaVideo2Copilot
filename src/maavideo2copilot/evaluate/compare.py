@@ -221,44 +221,63 @@ def _worst(*results: str) -> str:
     return min(results, key=order.index)
 
 
-def _compatible(a: tuple[Any, ...], b: tuple[Any, ...]) -> bool:
-    """两个名字序列只在名字没有读出来（None）的位置上不同。"""
-    return all(x == y or x is None or y is None for x, y in zip(a, b, strict=True))
+def _misordered(known: list[Any], truths: list[Any]) -> bool:
+    """读出来的名字（按先后）都在人写作业里，却不能按同样的先后在人写作业里依次找到：有两个名字的先后颠倒了。"""
+    if not Counter(known) <= Counter(truths):
+        return False
+    rest = iter(truths)
+    return not all(name in rest for name in known)
 
 
 def _deletions(tool: list[_ToolDeploy], ref: list[_RefDeploy]) -> tuple[int, bool, list[int]]:
     """从带删除候选的部署里删掉一部分，使剩下的部署逐位与人写作业一致（_ToolDeploy.consistent）的删法。
 
-    留下的名字序列相同的删法算一种。返回（种数，最多数到 2；有多种时是否只因为名字没有读出来；要删除的部署在 tool
-    里的位置）。有删法时返回其中一种：优先留下名字读出来的部署，再优先格子也对得上的。
+    留下的名字序列相同的删法算一种；名字没有读出来的部署按它对上的人写作业名字计入名字序列。只有一种名字序列、
+    但名字没读出来的部署在不同删法里对上的位置不同时，歧义只来自读不出的名字。
+    返回（种数，最多数到 2；有多种时是否只因为名字没有读出来；要删除的部署在 tool 里的位置）。有删法时返回其中一种：
+    优先留下名字读出来的部署，再优先格子也对得上的。
     """
     m = len(ref)
-    # states[j]：已经对上人写作业前 j 个部署时，留下的名字序列 -> (得分, 删除的位置)，同一个序列只留得分最高的删法
-    states: list[dict[tuple[Any, ...], tuple[tuple[int, int], list[int]]]] = [{} for _ in range(m + 1)]
-    states[0][()] = ((0, 0), [])
+    # states[j]：已经对上人写作业前 j 个部署。名字序列 -> [读不出的名字记为 None 的序列, 得分, 删除的位置]。
+    # 每个状态最多留两种名字序列、每种最多留两种 None 序列：只需要知道有没有多种，状态数是 len(tool) × len(ref) 的多项式。
+    State = dict[tuple[Any, ...], list[Any]]
+    states: list[State] = [{} for _ in range(m + 1)]
+    states[0][()] = [[()], (0, 0), []]
 
-    def put(state: dict, names: tuple[Any, ...], score: tuple[int, int], deleted: list[int]) -> None:
-        if names not in state or state[names][0] < score:
-            state[names] = (score, deleted)
+    def put(
+        state: State, names: tuple[Any, ...], raws: list[tuple[Any, ...]], score: tuple[int, int], deleted: list[int]
+    ) -> None:
+        entry = state.get(names)
+        if entry is None:
+            if len(state) < 2:
+                state[names] = [raws[:2], score, deleted]
+            return
+        for raw in raws:
+            if len(entry[0]) < 2 and raw not in entry[0]:
+                entry[0].append(raw)
+        if entry[1] < score:
+            entry[1], entry[2] = score, deleted
 
     for i, t in enumerate(tool):
-        after: list[dict] = [{} for _ in range(m + 1)]
+        after: list[State] = [{} for _ in range(m + 1)]
         for j, state in enumerate(states):
-            for names, ((known, placed), deleted) in state.items():
+            for names, (raws, (known, placed), deleted) in state.items():
                 if t.deletable:
-                    put(after[j], names, (known, placed), [*deleted, i])
+                    put(after[j], names, raws, (known, placed), [*deleted, i])
                 if j < m and t.consistent(ref[j]):
                     r = ref[j]
                     hit = r.location is None or r.location in t.location.options()
-                    put(after[j + 1], (*names, t.name), (known + (t.name is not None), placed + hit), deleted)
+                    resolved = r.operator if t.name is None else t.name
+                    score = (known + (t.name is not None), placed + hit)
+                    put(after[j + 1], (*names, resolved), [(*raw, t.name) for raw in raws], score, deleted)
         states = after
     found = states[m]
     if not found:
         return 0, False, []
-    seqs = list(found)
-    only_unknown = all(_compatible(a, b) for a in seqs for b in seqs)
-    best = max(found.values(), key=lambda v: v[0])
-    return min(2, len(found)), len(found) > 1 and only_unknown, best[1]
+    if len(found) > 1:
+        return 2, False, []
+    ((raws, _, deleted),) = found.values()
+    return min(2, len(raws)), len(raws) > 1, deleted
 
 
 def _order(tool: list[_ToolDeploy], ref: list[_RefDeploy]) -> tuple[list[str], str, list[_ToolDeploy] | None]:
@@ -279,11 +298,10 @@ def _order(tool: list[_ToolDeploy], ref: list[_RefDeploy]) -> tuple[list[str], s
         return f"名字没有读出来的部署（动作下标 {'、'.join(missing)}）按和人写作业对得上处理" if missing else ""
 
     if n == m:
-        # 名字读出来的位置上，名字的最高候选能和人写作业一一配对、但先后不同：顺序错了
-        known = [(t.name, r.operator) for t, r in zip(tool, ref, strict=True) if t.name is not None]
-        tops, truths = [k[0] for k in known], [k[1] for k in known]
-        if tops != truths and Counter(tops) == Counter(truths):
-            return [SILENT_ERROR], "按名字的最高候选能一一配对，但顺序与人写作业不同", tool
+        # 读出来的名字都在人写作业里、先后却和人写作业不同：顺序错了。名字没读出来的部署不参加这项判断。
+        known = [t.name for t in tool if t.name is not None]
+        if _misordered(known, [r.operator for r in ref]):
+            return ([SILENT_ERROR], "读出来的名字都在人写作业里，但先后与人写作业不同", tool)
         if not deletable:
             results = [PENDING_MISS for t in tool if t.name_unknown]
             return results or [CORRECT], unknown(tool), tool

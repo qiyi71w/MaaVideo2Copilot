@@ -3,6 +3,7 @@
 import http.client
 import io
 import json
+import time
 from pathlib import Path
 from typing import Any
 
@@ -186,6 +187,43 @@ def test_unread_name_is_pending_for_operator_and_order(deletable):
     # 这次部署带删除候选时也只计一次：名字没读出来，候选里没有正确值。
     assert counts(result, "order") == {"pending_miss": 1}
     assert counts(result, "location") == {"correct": 2}
+
+
+def test_swap_around_an_unread_name_is_still_a_silent_order_error():
+    # 人写 [A, B, C]，工具 [B, ?, A]：读出来的 B、A 先后颠倒，中间那次读不出名字不能把它掩盖掉。
+    result = compare(unread(Draft(B, C, A), 1).data, reference(A, B, C), PROTOCOL)
+    assert counts(result, "order") == {"silent_error": 1}
+    assert result["compared"] is True
+    # 读出来的名字先后没错时（[A, ?, C]），只因为读不出名字计待确认。
+    result = compare(unread(Draft(A, B, C), 1).data, reference(A, B, C), PROTOCOL)
+    assert counts(result, "order") == {"pending_miss": 1}
+
+
+def test_ambiguous_deletion_is_not_blamed_on_an_unread_name():
+    # 人写两次塔露拉。工具 [德克萨斯（候选有塔露拉，可删）, ?, 塔露拉（可删）]：就算 ? 是塔露拉，删第 1 次或第 3 次
+    # 都行，留下的名字不同（[?, 塔露拉] / [德克萨斯, ?]），歧义不是读不出名字造成的。
+    a_x, a_y = ("塔露拉", [5, 3], "Up"), ("塔露拉", [5, 5], "Up")
+    draft = Draft(("德克萨斯", [5, 3], "Right"), a_y, a_y).field("/actions/1/name", B[0], A[0])
+    draft = unread(draft.deletable(0).deletable(2), 1)
+    result = compare(draft.data, reference(a_x, a_y), PROTOCOL)
+    assert counts(result, "order") == {"silent_error": 1}
+    assert result["compared"] is False
+    # 歧义只来自读不出的名字时（[?, 塔露拉] 删哪一次都只留下塔露拉），两个带删除候选的部署都计待确认。
+    result = compare(unread(Draft(A, A).deletable(0).deletable(1), 0).data, reference(A), PROTOCOL)
+    assert counts(result, "order") == {"pending_miss": 2}
+    assert result["compared"] is True
+
+
+def test_deletion_search_stays_small_with_many_unread_names():
+    # 人写 24 次塔露拉；工具 16 组 [塔露拉（可删）, ?]：可行的删法很多，名字序列只有一种，应当很快算完。
+    draft = Draft(*[A] * 32)
+    for k in range(16):
+        unread(draft.deletable(2 * k), 2 * k + 1)
+    start = time.monotonic()
+    result = compare(draft.data, reference(*[A] * 24), PROTOCOL)
+    assert time.monotonic() - start < 5
+    assert result["compared"] is True
+    assert counts(result, "order") == {"pending_miss": 32}
 
 
 def test_no_possible_deletion_is_a_silent_order_error_and_skips_other_fields():
