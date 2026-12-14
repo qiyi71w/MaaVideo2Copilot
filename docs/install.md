@@ -15,7 +15,7 @@ mv2c --help
 
 | 上游 | 仓库 | “最新”指 | 提供 |
 |---|---|---|---|
-| MAA | `MaaAssistantArknights/MaaAssistantArknights` | `dev-v2` 分支的最新提交 | 关卡地图、干员数据和攻击范围表、干员检测模型 `operators_det.onnx`、PaddleOCR 文字识别模型和字典、精英化图标模板（PNG）、MAA 作业协议文档 |
+| MAA | `MaaAssistantArknights/MaaAssistantArknights` | `dev-v2` 分支的最新提交 | 关卡地图、干员数据和攻击范围表、干员检测模型 `operators_det.onnx`、PaddleOCR 文字识别模型和字典、精英化图标模板和待部署区卡片的职业图标模板（PNG）、MAA 作业协议文档 |
 | 游戏数据 | `Kengxxiao/ArknightsGameData`（zh_CN） | 默认分支的最新提交 | 干员的技能列表和技能名、各精英阶段的等级上限和部署费用、职业描述（写明“可以放置于远程位/近战位”的干员，部署格子按它放宽）、干员的召唤物（`displayTokenDict`）、单关文件里的关卡装置（`tokenCards`、`tokenInsts`） |
 
 文件都通过 HTTPS 按完整的提交 SHA 下载。工具只加载 JSON、文本、ONNX 文件和 PNG 图标；PNG 先按文件头检查尺寸，再解码。

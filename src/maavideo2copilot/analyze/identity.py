@@ -36,9 +36,9 @@ _ROSTER_CONFIDENCE = 0.8  # 编队界面上一张卡的读数至少要有这个�
 _ROSTER_SHARE = 0.5  # 在编队界面这么多比例的帧里都读到，才算进编队名单
 _CONFLICT_CAP = 0.5  # 读数来自两张卡、又分不出拖下去的是哪张时，任一干员名的把握最多这么高
 # 费用降幅和数据费用对得上的范围：骤降前后可能回了 1–2 点费，潜能、天赋也可能降费（望的棋子数据 3 费，实际 2 费），
-# 所以降幅可以比数据少 _COST_BELOW；扫描误读可能多读 _COST_ABOVE。
-_COST_BELOW = 3
-_COST_ABOVE = 1
+# 所以降幅可以比数据少 COST_BELOW；扫描误读可能多读 COST_ABOVE。待部署区卡片上的费用和降幅也按这个范围比对。
+COST_BELOW = 3
+COST_ABOVE = 1
 NO_SIGNALS = DeploySignals()  # 画面上没有读到任何区分类别的信号
 
 
@@ -231,7 +231,7 @@ class Identifier:
     ) -> tuple[Candidate[UnitKind], ...]:
         """名字对应的单位类别。名字只对应一种类别时就是它；跨类别同名时依次排除不可能的类别，每一步都至少留下一种
         （读数和剩下的类别都对不上时不用这个读数）：
-        1. 召唤物面板：是召唤物；面板上明确没有召唤物图标：不是召唤物；
+        1. 召唤物面板（召唤物和关卡装置共用的图标）：不是干员；面板上是职业图标：是干员；
         2. 剩余可放置角色不变：不是干员（干员都占位）；减 1：不是关卡装置（装置都不占位）；
         3. 费用降幅只和一部分类别的数据费用对得上：只留这些类别；
         4. 拍到了编队界面、干员不在编队名单里：不是干员。
@@ -254,7 +254,7 @@ class Identifier:
                     options = kept
 
             if signals.summon_panel is not None:
-                narrow(lambda k: (k == UnitKind.SUMMON) == signals.summon_panel)
+                narrow(lambda k: (k != UnitKind.OPERATOR) == signals.summon_panel)
             if signals.remaining_change == 0:
                 narrow(lambda k: k != UnitKind.OPERATOR)
             elif signals.remaining_change == -1:
@@ -263,7 +263,7 @@ class Identifier:
                 drop = signals.cost_drop
                 if UnitKind.OPERATOR in options:
                     options[UnitKind.OPERATOR] = {c for f in forms for c in self._costs(f)}
-                narrow(lambda k: any(c - _COST_BELOW <= drop <= c + _COST_ABOVE for c in options[k]))
+                narrow(lambda k: any(c - COST_BELOW <= drop <= c + COST_ABOVE for c in options[k]))
             if roster and name not in roster:
                 narrow(lambda k: k != UnitKind.OPERATOR)
         return tuple(Candidate(k, round(1 / len(options), 3)) for k in options) or (Candidate(UnitKind.OPERATOR, 1.0),)
@@ -273,6 +273,10 @@ class Identifier:
             return self._catalog.costs(operator.char_id)
         except UnknownOperator:
             return ()
+
+    def same_name_operators(self, name: str) -> list[tuple[Operator, tuple[int, ...]]]:
+        """叫这个名字的干员（各形态）和各自的部署费用，用来在待部署区里找同名干员的卡。"""
+        return [(form, self._costs(form)) for form in self._catalog.operators(name)]
 
     def _two_cards(self, panels: Sequence[PanelText], match: Callable[[str], dict[str, float]]) -> bool:
         """读数里有没有两个互不相像（相似度低于 _MIN_SIMILARITY）、又都读得有把握的名字。

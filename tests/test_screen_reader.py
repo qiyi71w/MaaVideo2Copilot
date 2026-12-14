@@ -1,11 +1,26 @@
-"""画面状态与 HUD 读数：用按裁图尺寸作答的假文字识别，测试击杀数读不成“数字/数字”时的补读和开战前画面的按钮。"""
+"""画面状态与 HUD 读数：用按裁图尺寸作答的假文字识别，测试击杀数读不成“数字/数字”时的补读、开战前画面的按钮、
+拖卡界面的页签、剩余可放置角色；用合成的职业图标模板测试待部署区卡片和信息面板上的召唤物图标。"""
 
+import cv2
 import numpy as np
 import pytest
 
 from maavideo2copilot.analyze import screen
 from maavideo2copilot.analyze.ocr import Text
-from maavideo2copilot.analyze.screen import Screen, ScreenReader
+from maavideo2copilot.analyze.screen import DRONE, Card, RoleIcons, Screen, ScreenReader
+
+
+class NoIcons:
+    """画面上没有待部署区卡片，信息面板上的图标也认不出。"""
+
+    def cards(self, frame):
+        return []
+
+    def panel(self, frame):
+        return None
+
+
+NO_ICONS = NoIcons()
 
 
 def size(region, pad=0):
@@ -34,13 +49,13 @@ FRAME = np.zeros((720, 1280, 3), np.uint8)
 
 
 def test_kills_with_the_slash_misread_as_one_are_read_again_with_a_border():
-    reading = ScreenReader(FakeOcr("017", "0/7"), elite_icons=None).read(FRAME)
+    reading = ScreenReader(FakeOcr("017", "0/7"), elite_icons=None, role_icons=NO_ICONS).read(FRAME)
     assert (reading.screen, reading.kills) == (Screen.BATTLE, 0)
 
 
 def test_kills_read_on_the_first_try_are_not_read_again():
     ocr = FakeOcr("3/7", "8/7")
-    reading = ScreenReader(ocr, elite_icons=None).read(FRAME)
+    reading = ScreenReader(ocr, elite_icons=None, role_icons=NO_ICONS).read(FRAME)
     assert (reading.screen, reading.kills, ocr.kills_reads) == (Screen.BATTLE, 3, 1)
 
 
@@ -82,20 +97,138 @@ class ButtonOcr:
 
 @pytest.mark.parametrize("button", ["开始突袭", "开始行动"])
 def test_pre_battle_screen_reads_its_start_button(button):
-    reading = ScreenReader(ButtonOcr(button), elite_icons=None).read(FRAME)
+    reading = ScreenReader(ButtonOcr(button), elite_icons=None, role_icons=NO_ICONS).read(FRAME)
     assert (reading.screen, reading.start_button) == (Screen.PRE_BATTLE, button)
 
 
 def test_pre_battle_screen_reads_the_stage_it_shows():
-    reading = ScreenReader(ButtonOcr("开始突袭", "容peration ds—ex-4", " 硬纸箱 "), elite_icons=None).read(FRAME)
+    reading = ScreenReader(
+        ButtonOcr("开始突袭", "容peration ds—ex-4", " 硬纸箱 "), elite_icons=None, role_icons=NO_ICONS
+    ).read(FRAME)
     assert (reading.pre_battle_code, reading.pre_battle_name) == ("容PERATIONDS-EX-4", "硬纸箱")
 
 
 def test_pre_battle_screen_without_readable_stage_has_none():
-    reading = ScreenReader(ButtonOcr("开始突袭"), elite_icons=None).read(FRAME)
+    reading = ScreenReader(ButtonOcr("开始突袭"), elite_icons=None, role_icons=NO_ICONS).read(FRAME)
     assert (reading.pre_battle_code, reading.pre_battle_name) == (None, None)
 
 
 def test_other_text_in_the_button_corner_is_not_a_pre_battle_screen():
-    reading = ScreenReader(ButtonOcr("我", "OPERATIONDS-EX-4", "硬纸箱"), elite_icons=None).read(FRAME)
+    reading = ScreenReader(ButtonOcr("我", "OPERATIONDS-EX-4", "硬纸箱"), elite_icons=None, role_icons=NO_ICONS).read(
+        FRAME
+    )
     assert (reading.screen, reading.start_button, reading.pre_battle_code) == (Screen.TRANSITION, None, None)
+
+
+# ---- 拖卡界面和剩余可放置角色 ----
+
+
+class BattleOcr:
+    """战斗画面：费用 10、击杀数 0/7，信息面板的页签读成 tabs，“剩余可放置角色”一行读成 remaining。"""
+
+    def __init__(self, tabs="", remaining=""):
+        self.answers = {
+            size(screen.COST_REGION): "10",
+            size(screen.KILLS_REGION): "0/7",
+            size(screen.PANEL_TABS_REGION): tabs,
+            size(screen.REMAINING_REGION): remaining,
+        }
+
+    def __call__(self, image):
+        return Text(self.answers.get(image.shape[:2], ""), 0.95)
+
+
+@pytest.mark.parametrize(("tabs", "side"), [("特性", True), ("特性 天赋", True), ("技能", True), ("", False)])
+def test_a_panel_with_only_the_trait_tab_is_a_drag_screen(tabs, side):
+    reading = ScreenReader(BattleOcr(tabs), elite_icons=None, role_icons=NO_ICONS).read(FRAME)
+    assert reading.screen == (Screen.BATTLE_SIDE if side else Screen.BATTLE)
+
+
+@pytest.mark.parametrize(
+    ("text", "remaining"), [("剩余可放置角色：7", 7), ("剩杀可放置角色.8", 8), ("剩余可放置角色：", None), ("17", None)]
+)
+def test_remaining_deployable_count_is_read_on_battle_screens(text, remaining):
+    for tabs in ("", "特性"):
+        reading = ScreenReader(BattleOcr(tabs, text), elite_icons=None, role_icons=NO_ICONS).read(FRAME)
+        assert reading.remaining == remaining
+
+
+# ---- 职业图标：待部署区卡片和信息面板 ----
+
+ROLES = ("caster", "drone", "medic", "sniper")
+
+
+@pytest.fixture
+def icons(tmp_path):
+    """合成的职业图标模板：29×24，浅底上的随机黑色方块图案，各职业互不相像。"""
+    rng = np.random.default_rng(7)
+    paths = {}
+    for role in ROLES:
+        blocks = rng.integers(0, 2, (6, 5), dtype=np.uint8)
+        template = np.where(cv2.resize(blocks, (29, 24), interpolation=cv2.INTER_NEAREST) > 0, 30, 210).astype(np.uint8)
+        paths[role] = tmp_path / f"{role}.png"
+        cv2.imwrite(str(paths[role]), template)
+    return paths
+
+
+def template(icons, role):
+    return cv2.imread(str(icons[role]), cv2.IMREAD_GRAYSCALE)
+
+
+COST_SHADE, COUNT_SHADE = 123, 77  # 卡片上费用和数量角标所在位置的灰度，假文字识别按它作答
+
+
+def strip(icons, cards):
+    """合成的待部署区：cards 是 (职业, 图标左上角 x, y, 冷却)；费用和数量角标的位置涂上约定的灰度。"""
+    img = np.full((720, 1280, 3), 40, np.uint8)
+    for role, x, y, cooldown in cards:
+        if cooldown:
+            img[y + 30 : y + 80, x - 20 : x + 76] = (0, 0, 200)
+        img[y - 2 : y + 26, x + 29 : x + 69] = COST_SHADE
+        img[y + 95 : y + 122, x + 45 : x + 90] = COUNT_SHADE
+        img[y : y + 24, x : x + 29] = cv2.cvtColor(template(icons, role), cv2.COLOR_GRAY2BGR)
+    return img
+
+
+class CardOcr:
+    """费用位置读成 5，数量角标读成 X9，其他读不出。"""
+
+    def __call__(self, image):
+        shade = float(image.mean())
+        return Text("5" if abs(shade - COST_SHADE) < 2 else "X9" if abs(shade - COUNT_SHADE) < 2 else "", 0.95)
+
+
+def test_cards_are_found_by_their_role_icons_from_left_to_right(icons):
+    # 中间那张卡被选中、抬高了 12 像素，仍在同一排
+    frame = strip(icons, [("medic", 990, 590, False), ("drone", 1097, 578, False), ("caster", 1204, 590, True)])
+    found = RoleIcons(icons).cards(frame)
+    assert [(i.role, i.x, i.y) for i in found] == [("medic", 990, 590), ("drone", 1097, 578), ("caster", 1204, 590)]
+
+
+def test_card_readings_take_cost_count_and_cooldown_from_around_the_icon(icons):
+    frame = strip(icons, [("medic", 1097, 590, False), (DRONE, 1204, 590, True)])
+    cards = ScreenReader(CardOcr(), elite_icons=None, role_icons=RoleIcons(icons)).cards(frame)
+    assert [(c.role, c.cost, c.count, c.cooldown) for c in cards] == [("medic", 5, 9, False), (DRONE, 5, 9, True)]
+    assert all(isinstance(c, Card) and c.box[0] < 1280 for c in cards)
+
+
+def test_no_cards_without_a_role_icon_in_the_bottom_right(icons):
+    assert RoleIcons(icons).cards(FRAME) == []
+
+
+def panel_with(icons, role):
+    """信息面板左上角放大 2 倍的白色图标（模板反色、去掉四周的边）。"""
+    img = FRAME.copy()
+    icon = cv2.resize(255 - template(icons, role)[3:-3, 4:-4], None, fx=2.0, fy=2.0, interpolation=cv2.INTER_LINEAR)
+    x0, y0 = screen.PANEL_ICON_REGION[:2]
+    img[y0 + 10 : y0 + 10 + icon.shape[0], x0 + 10 : x0 + 10 + icon.shape[1]] = icon[..., None]
+    return img
+
+
+@pytest.mark.parametrize(("role", "summon"), [(DRONE, True), ("medic", False)])
+def test_summon_icon_on_the_panel_marks_a_summon_panel(icons, role, summon):
+    assert RoleIcons(icons).panel(panel_with(icons, role)) is summon
+
+
+def test_unrecognised_panel_icon_gives_no_reading(icons):
+    assert RoleIcons(icons).panel(FRAME) is None

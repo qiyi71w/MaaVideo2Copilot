@@ -43,6 +43,8 @@ class Flag(StrEnum):
 
     REDEPLOY = "redeploy"  # 同一名干员离场后再次部署
     NOT_IN_ROSTER = "not_in_roster"  # 识别出的干员不在编队名单内
+    # 有拖卡界面和费用骤降，但检测器、待部署区卡片和“剩余可放置角色”都没有确认这次部署
+    UNCONFIRMED = "unconfirmed"
 
 
 class UnitKind(StrEnum):
@@ -60,13 +62,16 @@ class Unit:
     name: str
     kind: UnitKind  # SUMMON 或 DEVICE
     costs: tuple[int, ...] = ()  # 数据里的部署费用（各阶段），用来和费用降幅比对
+    directional: bool = False  # 攻击范围随朝向变化，部署时会出现朝向选择界面（见 resources.Token）
 
 
 @dataclass(frozen=True)
 class DeploySignals:
     """部署时刻前后的画面读数：区分同名的干员、召唤物和关卡装置，以及判断同名冲突要不要提示。None 表示没读到。"""
 
-    summon_panel: bool | None = None  # 拖下去那张卡的信息面板上有召唤物图标（召唤物面板）
+    # 拖下去那张卡的信息面板上是召唤物图标（召唤物面板）。召唤物和关卡装置的面板都是这个图标，干员的面板是职业图标，
+    # 所以 True 表示不是干员、False 表示是干员
+    summon_panel: bool | None = None
     cost_drop: int | None = None  # 费用降幅：骤降前的读数减去骤降后的读数
     remaining_change: int | None = None  # “剩余可放置角色”在部署前后的变化：-1 或 0
     operator_card_waiting: bool | None = None  # 部署这一刻，同名干员的卡还在待部署区

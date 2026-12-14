@@ -10,9 +10,10 @@ from dataclasses import dataclass
 import cv2
 import numpy as np
 
-# 1280×720 下菱形的大致尺寸（原型视频上约 340×280），用来排除别的白色线条。
-_WIDTH_RANGE = (250, 450)
-_HEIGHT_RANGE = (200, 380)
+# 1280×720 下菱形的大致尺寸，用来排除别的白色线条。原型视频上约 340×280；离镜头近的格子上更大（108962 Mon3tr 放在
+# 画面下方的 [8,5] 时约 434×386，选定方向后箭头伸出菱形，量出来宽到 455）。
+_WIDTH_RANGE = (250, 480)
+_HEIGHT_RANGE = (200, 420)
 _MIN_EDGE_GAP = 80  # 同一族两条边之间至少相隔的像素
 
 

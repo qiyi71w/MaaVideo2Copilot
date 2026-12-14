@@ -51,7 +51,9 @@ def res(fake):
 
 
 def test_summons_costs_and_stage_level_come_from_the_pinned_data(res):
-    assert res.summons("char_9108_kalts") == [Token("token_9201_kalts_mon3tr", "Mon3tr", (10, 10, 10))]
+    assert res.summons("char_9108_kalts") == [
+        Token("token_9201_kalts_mon3tr", "Mon3tr", (10, 10, 10), directional=True)
+    ]
     assert res.costs("char_9109_monstr") == (16, 18, 18)
     level = res.stage_level(res.find_stages("act56side_ex04#f#")[0])
     assert level.token_cards == (TokenCard(Token("trap_9301_crate", "障碍物", (5,)), 10, False),)
@@ -150,6 +152,9 @@ class Reader:
 
     def side_panel(self, img):
         return img[0, 1, 0] == 200
+
+    def summon_panel(self, img):
+        return None  # 图标认不出：类别只靠费用降幅和编队名单区分
 
     def panel(self, img):
         seg = self.segments[int(img[0, 3, 0])]

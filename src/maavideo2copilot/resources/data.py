@@ -73,6 +73,9 @@ class Token:
     token_id: str  # 如 token_10002_kalts_mon3tr、trap_341_dsjtzd
     name: str
     costs: tuple[int, ...]  # 各阶段的部署费用
+    # 攻击范围随朝向变化（按四个方向旋转后不完全相同）。这样的单位部署时会出现朝向选择界面；范围旋转后不变或没有攻击
+    # 范围的单位（棋子、障碍物、自爆榴弹）没有朝向选择界面。
+    directional: bool = False
 
 
 @dataclass(frozen=True)
@@ -122,6 +125,12 @@ def _phase_costs(entry: dict[str, Any]) -> tuple[int, ...]:
         if isinstance(cost, int):
             costs.append(cost)
     return tuple(costs)
+
+
+def _turns(cells: list[list[int]]) -> bool:
+    """攻击范围（格子偏移）转 90 度以后和原来不同：朝向会改变它覆盖的格子。"""
+    shape = {(dx, dy) for dx, dy in cells}
+    return {(-dy, dx) for dx, dy in shape} != shape
 
 
 class Resources:
@@ -246,11 +255,16 @@ class Resources:
         return _phase_costs(self._character(char_id))
 
     def _token(self, token_id: str) -> Token | None:
-        """召唤物或关卡装置的条目；两份数据都没有这个 id 时返回 None。"""
+        """召唤物或关卡装置的条目；两份数据都没有这个 id 时返回 None。攻击范围先取 MAA 单位数据的 rangeId，
+        没有时取游戏数据各阶段的 rangeId；攻击范围表里查不到的范围不算。"""
         entry = self._battle_data["chars"].get(token_id) or self._characters.get(token_id)
         if entry is None:
             return None
-        return Token(token_id, entry["name"], _phase_costs(self._characters.get(token_id, {})))
+        character = self._characters.get(token_id, {})
+        range_ids = entry.get("rangeId") or [p.get("rangeId") for p in character.get("phases") or []]
+        ranges = self._battle_data["ranges"]
+        directional = any(_turns(ranges[r]) for r in dict.fromkeys(range_ids) if r in ranges)
+        return Token(token_id, entry["name"], _phase_costs(character), directional)
 
     def summons(self, char_id: str) -> list[Token]:
         """干员的召唤物（游戏数据的 displayTokenDict）。数据里查不到条目的召唤物不列出。"""
@@ -292,6 +306,10 @@ class Resources:
     def elite_icons(self) -> tuple[Path, ...]:
         """MAA 的精英化图标模板（PNG），按精英 0、1、2 排列。"""
         return tuple(self._maa(rel, validate.icon) for rel in up.ELITE_ICONS)
+
+    def role_icons(self) -> dict[str, Path]:
+        """MAA 的待部署区卡片职业图标模板（PNG）：职业名小写（"medic" 等，召唤物和关卡装置是 "drone"）-> 路径。"""
+        return {role: self._maa(rel, validate.icon) for role, rel in up.ROLE_ICONS.items()}
 
     def copilot_protocol(self) -> str:
         """MAA 作业协议文档（Markdown）。"""

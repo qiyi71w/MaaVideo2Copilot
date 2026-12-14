@@ -323,6 +323,9 @@ class FakeReader:
     def side_panel(self, frame):
         return frame[0, 1, 0] == 200
 
+    def summon_panel(self, frame):
+        return False  # 冻河的面板上是职业图标
+
     def panel(self, frame):
         return PanelText(Text("冻河", 0.99), Text("寒潮", 0.99), 85, ())
 

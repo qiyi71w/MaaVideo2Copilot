@@ -33,6 +33,7 @@ from maavideo2copilot.analyze.screen import (
     TITLE_REGION,
     EliteIcons,
     Reading,
+    RoleIcons,
     Screen,
     ScreenReader,
 )
@@ -273,7 +274,9 @@ def analyze(
     视频或选中的对局不受支持时抛出 UnsupportedVideo；有多个对局又没有指定、或指定的编号不存在时抛出 BattleChoiceNeeded。
     """
     ocr = resources.ocr_models()
-    reader = ScreenReader(TextRecognizer(ocr.rec, ocr.keys), EliteIcons(resources.elite_icons()))
+    reader = ScreenReader(
+        TextRecognizer(ocr.rec, ocr.keys), EliteIcons(resources.elite_icons()), RoleIcons(resources.role_icons())
+    )
     samples = scan(video, reader)
     detector = OperatorDetector(resources.detector_model())
     chosen = admit(admission_frames(samples), lambda k: len(detector(video.frame(samples[k].index))), battle)
@@ -328,7 +331,12 @@ def analyze(
     finder = DeployFinder(
         video, reader, detector, geometry, out_dir, identifier, roster, devices, functools.cache(summons_of(resources))
     )
-    deployments = finder.find([Sample(s.index, s.time, s.reading.screen, s.reading.cost) for s in battle_samples])
+    deployments = finder.find(
+        [
+            Sample(s.index, s.time, s.reading.screen, s.reading.cost, s.reading.remaining, s.reading.cards)
+            for s in battle_samples
+        ]
+    )
 
     end_note = (
         "第一张结算画面" if end.reading.screen == Screen.SETTLEMENT else "视频里没有结算画面，用最后一个战斗帧代替"
@@ -353,7 +361,10 @@ def analyze(
 
 def stage_devices(resources: Resources, info: StageInfo) -> tuple[Unit, ...]:
     """本关待部署区里的关卡装置（单关文件的 tokenCards，含编队时才选的卡）。"""
-    return tuple(Unit(c.token.name, UnitKind.DEVICE, c.token.costs) for c in resources.stage_level(info).token_cards)
+    return tuple(
+        Unit(c.token.name, UnitKind.DEVICE, c.token.costs, c.token.directional)
+        for c in resources.stage_level(info).token_cards
+    )
 
 
 def summons_of(resources: Resources) -> Callable[[str], tuple[Unit, ...]]:
@@ -366,7 +377,7 @@ def summons_of(resources: Resources) -> Callable[[str], tuple[Unit, ...]]:
                 tokens = resources.summons(form.char_id)
             except UnknownOperator:  # MAA 有、游戏数据里还没有的干员
                 continue
-            units += [Unit(t.name, UnitKind.SUMMON, t.costs) for t in tokens]
+            units += [Unit(t.name, UnitKind.SUMMON, t.costs, t.directional) for t in tokens]
         return tuple(dict.fromkeys(units))
 
     return summons

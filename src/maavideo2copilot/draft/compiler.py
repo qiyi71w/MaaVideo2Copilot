@@ -24,6 +24,7 @@ from maavideo2copilot.observation import (
     Candidate,
     DeployEvent,
     DeploymentObservation,
+    Direction,
     Evidence,
     Flag,
     Source,
@@ -45,10 +46,17 @@ DEFAULT_THRESHOLDS = Thresholds()
 
 TOOL_MARK = "由工具生成（MaaVideo2Copilot）"
 REDEPLOY_REASON = "同一名干员离场后再次部署；里程碑 1 不生成撤退动作"
+UNCONFIRMED_REASON = (
+    "拖卡界面和费用骤降都有，但检测器没有在格子上看到单位，待部署区的卡片和“剩余可放置角色”也没有看出变化，"
+    "不能确定这次真的部署了；对照证据图和视频决定保留还是删除"
+)
 NOT_IN_ROSTER_REASON = "识别出的干员不在编队名单内"
 KIND_NAMES = {UnitKind.OPERATOR: "干员", UnitKind.SUMMON: "召唤物", UnitKind.DEVICE: "关卡装置"}
 NO_DIRECTION = "None"  # 作业协议里“无”朝向的写法；部署动作必须带朝向
 CATEGORY_DIRECTION_REASON = '没有找到朝向选择界面：部署的是召唤物或关卡装置时填 "None"，是干员时按视频填朝向'
+UNIT_DIRECTION_REASON = (
+    "没有找到朝向选择界面，但这个单位的攻击范围随朝向变化，部署时应该出现过朝向选择界面：按视频填朝向"
+)
 OPENING_SPEED_REASON = "视频开局时已经是 2 倍速，切到 2 倍速的那次操作不在对局内；MAA 开局是 1 倍速，这里补一个倍速动作"
 SKILL_USAGE_REASON = "里程碑 1 不判断技能用法；可选 0 不自动使用、1 好了就用、2 使用 X 次、3 自动判断使用时机"
 
@@ -242,10 +250,22 @@ def compile_draft(
                 extra_reasons=(CATEGORY_DIRECTION_REASON,),
                 extra_values=(NO_DIRECTION,),
             )
+        elif any(u.directional for u in obs.units if u.name == name and u.kind == kind):
+            action["direction"] = b.field(
+                f"{where}/direction",
+                event.direction,
+                event.evidence,
+                extra_reasons=(UNIT_DIRECTION_REASON,),
+                extra_values=tuple(Direction),
+            )
         else:
             action["direction"] = NO_DIRECTION  # 召唤物和关卡装置部署时没有朝向选择界面
-        if Flag.REDEPLOY in event.flags:
-            b.operation(where, REDEPLOY_REASON, event.evidence)
+        operations = [
+            *([REDEPLOY_REASON] if Flag.REDEPLOY in event.flags else []),
+            *([UNCONFIRMED_REASON] if Flag.UNCONFIRMED in event.flags else []),
+        ]
+        if operations:
+            b.operation(where, "；".join(operations), event.evidence)
         maybe_operator = kind == UnitKind.OPERATOR or unsure and any(c.value == UnitKind.OPERATOR for c in event.kind)
         if name is not None and maybe_operator:
             if not unsure and name not in certain:

@@ -30,10 +30,11 @@ OTHER_OPERATORS = [
 ]
 # 游戏数据里的职业描述：钩索师是近战干员，特性写着可以放置于远程位。
 DESCRIPTIONS = {"char_9107_gladiia": "技能可以使敌人产生<@ba.kw>位移</>\n可以放置于远程位"}
-# 召唤物和关卡装置：(id, 名字, position, profession, 各阶段费用)。凯尔希的召唤物 Mon3tr 和干员 Mon3tr 同名。
+# 召唤物和关卡装置：(id, 名字, position, profession, 各阶段费用, 攻击范围)。凯尔希的召唤物 Mon3tr 和干员 Mon3tr 同名。
+# Mon3tr 的攻击范围只有正前方一格，随朝向变化；障碍物的范围只有自己一格，转过来不变。
 TOKENS = [
-    ("token_9201_kalts_mon3tr", "Mon3tr", "MELEE", "TOKEN", [10, 10, 10]),
-    ("trap_9301_crate", "障碍物", "NONE", "TRAP", [5]),
+    ("token_9201_kalts_mon3tr", "Mon3tr", "MELEE", "TOKEN", [10, 10, 10], "1-1"),
+    ("trap_9301_crate", "障碍物", "NONE", "TRAP", [5], "0-1"),
 ]
 # 各阶段的部署费用（游戏数据 phases[].attributesKeyFrames[0].data.cost）；没列的干员不写费用。
 COSTS = {"char_9108_kalts": [16, 18, 18], "char_9109_monstr": [16, 18, 18]}
@@ -141,13 +142,13 @@ def maa_files(tag: str) -> dict[str, bytes]:
     }
     for char_id, name, position, profession, _ in OTHER_OPERATORS:
         chars[char_id] = {"name": name, "position": position, "profession": profession, "rangeId": ["1-1"]}
-    for token_id, name, position, profession, _ in TOKENS:
-        chars[token_id] = {"name": name, "position": position, "profession": profession, "rangeId": ["1-1"]}
+    for token_id, name, position, profession, _, range_id in TOKENS:
+        chars[token_id] = {"name": name, "position": position, "profession": profession, "rangeId": [range_id]}
     return {
         up.STAGE_INDEX: _json(stages),
         up.TILE_DIR + RAID_STAGE_FILE: _json(stage_map("act56side_ex04#f#", 0)),
         up.TILE_DIR + NORMAL_STAGE_FILE: _json(stage_map("act56side_ex04", 1)),
-        up.BATTLE_DATA: _json({"chars": chars, "ranges": {"1-1": [[0, 0], [1, 0]], "3-1": [[0, 0]]}}),
+        up.BATTLE_DATA: _json({"chars": chars, "ranges": {"0-1": [[0, 0]], "1-1": [[0, 0], [1, 0]], "3-1": [[0, 0]]}}),
         up.DETECTOR_MODEL: onnx_bytes(f"det {tag}"),
         up.OCR_DET_MODEL: onnx_bytes(f"ocr-det {tag}"),
         up.OCR_REC_MODEL: onnx_bytes(f"ocr-rec {tag}"),
@@ -207,7 +208,7 @@ def gamedata_files(tag: str) -> dict[str, bytes]:
         if char_id in SUMMONS:
             chars[char_id]["displayTokenDict"] = dict.fromkeys(SUMMONS[char_id], True)
         skills.update({s: {"levels": [{"name": s}]} for s in ids})
-    for token_id, name, _, _, costs in TOKENS:
+    for token_id, name, _, _, costs, _ in TOKENS:
         chars[token_id] = {"name": name, "skills": [], "phases": _phases(costs)}
     skills["skcom_charge_cost[3]"] = {"levels": [{"name": "冲锋号令·γ型"}]}
     skills["skchr_texas_2"] = {"levels": [{"name": f"剑雨 {tag}"}]}

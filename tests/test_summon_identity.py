@@ -135,9 +135,11 @@ def test_roster_without_the_operator_leaves_the_summon():
     assert identity.flags(("凯尔希", "冻河")) == frozenset()
 
 
-def test_signal_contradicting_every_category_is_ignored():
-    # 召唤物面板，但候选里只有干员和关卡装置：这个读数不用，仍分不开
-    assert kinds(identify("Mon3tr", (MON3TR_DEVICE,), DeploySignals(summon_panel=True))) == [OPERATOR, DEVICE]
+def test_summon_icon_is_shared_by_summons_and_devices():
+    # 召唤物和关卡装置的面板都是召唤物图标：只排除干员
+    assert kinds(identify("Mon3tr", (MON3TR_DEVICE,), DeploySignals(summon_panel=True))) == [DEVICE]
+    assert kinds(identify("Mon3tr", (MON3TR, MON3TR_DEVICE), DeploySignals(summon_panel=True))) == [SUMMON, DEVICE]
+    assert kinds(identify("Mon3tr", (MON3TR, MON3TR_DEVICE), DeploySignals(summon_panel=False))) == [OPERATOR]
 
 
 # ---- 草稿编译 ----
