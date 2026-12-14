@@ -79,6 +79,18 @@ class Draft:
         candidates = [{"value": "keep", "confidence": None}, {"value": "delete", "confidence": None}]
         return self._add(f"/actions/{deploy + 1}", "action", candidates)
 
+    def review(self, action: int) -> "Draft":
+        """核对型待确认项：草稿第 action 个动作之前可能剪掉了一段、漏了动作。"""
+        candidates = [{"value": "none_missing", "confidence": None}, {"value": "inserted", "confidence": None}]
+        self._add(f"/actions/{action}", "review", candidates)
+        self.data["pending"][-1]["actions"] = []
+        return self
+
+    def delete_candidate(self, action: int) -> "Draft":
+        """草稿第 action 个动作（原始下标）带保留/删除候选。"""
+        candidates = [{"value": "keep", "confidence": None}, {"value": "delete", "confidence": None}]
+        return self._add(f"/actions/{action}", "action", candidates)
+
     def _add(self, pointer: str, kind: str, candidates: list[dict[str, Any]]) -> "Draft":
         self.data["pending"].append(
             {
@@ -115,18 +127,34 @@ def test_four_categories_per_field():
     assert counts(result, "order") == {"correct": 1}
 
 
-@pytest.mark.parametrize(
-    ("tool", "truth"),
-    [((A,), (A, B)), ((A, B, C), (A, B))],
-    ids=["漏部署", "多部署"],
-)
-def test_deploy_count_mismatch_is_one_silent_order_error_and_skips_other_fields(tool, truth):
-    result = compare(Draft(*tool).data, reference(*truth), PROTOCOL)
-    assert result["compared"] is False
-    assert counts(result, "order") == {"silent_error": 1}
-    for field in ("operator", "skill", "location", "direction"):
-        assert counts(result, field) == {}
-    assert result["positions"] == []
+@pytest.mark.parametrize("checked", [True, False], ids=["间隙里有核对项", "间隙里没有核对项"])
+def test_missing_middle_deploy_is_skipped_and_later_deploys_still_align(checked):
+    # 人写 [A, B, C]，草稿漏了 B：草稿在 C（动作 2）之前列了核对型待确认项时，选“已补上”就能补对。
+    draft = Draft(A, C)
+    if checked:
+        draft.review(2)
+    result = compare(draft.data, reference(A, B, C), PROTOCOL)
+    assert result["compared"] is True
+    assert counts(result, "order") == ({"pending_hit": 1} if checked else {"silent_error": 1})
+    assert [(p["tool_action"], p["reference_action"]) for p in result["positions"]] == [(1, 1), (2, 3)]
+    for field in ("operator", "location", "direction", "skill"):
+        assert counts(result, field) == {"correct": 2}
+    # 核对项在别的间隙（A 之前）时不算。
+    elsewhere = compare(Draft(A, C).review(1).data, reference(A, B, C), PROTOCOL)
+    assert counts(elsewhere, "order") == {"silent_error": 1}
+
+
+@pytest.mark.parametrize("deletable", [True, False], ids=["有删除候选", "没有删除候选"])
+def test_extra_deploy_counts_by_its_delete_candidate_and_the_rest_still_align(deletable):
+    # 人写 [A, B]，草稿多部署了 C。
+    draft = Draft(A, C, B)
+    if deletable:
+        draft.deletable(1)
+    result = compare(draft.data, reference(A, B), PROTOCOL)
+    assert result["compared"] is True
+    assert counts(result, "order") == ({"pending_hit": 1} if deletable else {"silent_error": 1})
+    assert [(p["tool_action"], p["reference_action"]) for p in result["positions"]] == [(1, 1), (3, 2)]
+    assert counts(result, "operator") == {"correct": 2}
 
 
 def test_unique_deletion_counts_deletable_actions_as_pending_hit():
@@ -231,15 +259,15 @@ def test_deletion_search_stays_small_with_many_unread_names():
     assert counts(result, "order") == {"pending_miss": 32}
 
 
-def test_no_possible_deletion_is_a_silent_order_error_and_skips_other_fields():
-    # 多出来的是不能删的德克萨斯，带删除候选的塔露拉删掉后也对不上。
+def test_deploy_without_a_working_deletion_still_aligns_by_name():
+    # 多出来的是不能删的德克萨斯，带删除候选的塔露拉删掉后也对不上：德克萨斯计一次静默错误，其余照常对应。
     draft = Draft(A, B, C).deletable(0)
     result = compare(draft.data, reference(A, C), PROTOCOL)
     assert counts(result, "order") == {"silent_error": 1}
-    assert result["compared"] is False
-    assert result["positions"] == []
+    assert result["compared"] is True
+    assert [(p["tool_action"], p["reference_action"]) for p in result["positions"]] == [(1, 1), (3, 2)]
     for field in ("operator", "skill", "location", "direction"):
-        assert counts(result, field) == {}
+        assert counts(result, field) == {"correct": 2}
 
 
 def test_swap_is_a_silent_order_error_even_with_a_deletion_candidate():
@@ -642,3 +670,294 @@ def test_draft_and_evaluation_share_the_facing_rule_over_phases_skills_and_talen
     for i, name in enumerate(FACING_CASES):
         identity = identifier.identify([PanelText(Text(name, 0.99), Text(f"技能{i}", 0.99), 40, ())] * 3)
         assert identifier.direction_free(identity, ()) is (name == "塞雷娅"), name
+
+
+# 部署以外的动作：两边都按 MAA 协议的写法合成。
+X, Y = "塔露拉", "德克萨斯"
+
+
+def deploy(name: str, location: list[int], **extra: Any) -> dict[str, Any]:
+    return {"type": "Deploy", "name": name, "location": location, "direction": "Up", **extra}
+
+
+def act(kind: str, **fields: Any) -> dict[str, Any]:
+    return {"type": kind, **fields}
+
+
+def usage_entry(name: str, usage: int | tuple[int, int] | None) -> dict[str, Any]:
+    entry: dict[str, Any] = {"name": name, "skill": 1}
+    if isinstance(usage, tuple):
+        entry["skill_usage"], entry["skill_times"] = usage
+    else:
+        entry["skill_usage"] = usage
+    return entry
+
+
+def raw_draft(actions: list[dict[str, Any]], usages: dict[str, Any], kinds: dict[int, str] | None = None) -> Draft:
+    """草稿：动作原样写入，干员表按 usages（干员名 -> 技能用法，或 (技能用法, 次数)）；kinds 是各部署动作的单位类别。"""
+    draft = Draft()
+    draft.data["copilot"]["actions"] = actions
+    draft.data["copilot"]["opers"] = [{**usage_entry(n, u), "generated": True} for n, u in usages.items()]
+    draft.data["generated_opers"] = list(usages)
+    kinds = kinds or {}
+    draft.data["unit_kinds"] = [
+        kinds.get(i, "operator") if a.get("type") == "Deploy" else None for i, a in enumerate(actions)
+    ]
+    return draft
+
+
+def raw_reference(actions: list[dict[str, Any]], usages: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "stage_name": "act56side_ex04",
+        "opers": [usage_entry(n, u) for n, u in usages.items()],
+        "actions": actions,
+    }
+
+
+def results(result: dict[str, Any], kind: str) -> list[str]:
+    return [p["result"] for p in result["action_positions"] if p["type"] == kind]
+
+
+@pytest.mark.parametrize(
+    ("written", "skills"),
+    [(1, 3), (1, 2), ((2, 1), 1), ((2, 3), 3)],
+    ids=["好了就用-三次", "好了就用-两次", "好了就用仅一次-一次", "使用三次-三次"],
+)
+def test_skill_actions_normalize_to_the_same_skill_usage(written, skills):
+    # 人写每次就绪就放的技能动作，工具写技能用法：释放效果相同，技能动作归入技能用法，不单独计分。
+    draft = raw_draft([deploy(X, [5, 3])], {X: written})
+    truth = raw_reference([deploy(X, [5, 3]), *[act("Skill", name=X)] * skills], {X: 0})
+    result = compare(draft.data, truth, PROTOCOL)
+    assert counts(result, "skill_usage") == {"correct": 1}
+    assert counts(result, "skill_action") == {}
+    assert results(result, "Skill") == ["normalized"] * skills
+    # 反过来写（工具写技能动作，人写技能用法）也一样。
+    swapped = compare(
+        raw_draft([deploy(X, [5, 3]), *[act("Skill", name=X)] * skills], {X: 0}).data,
+        raw_reference([deploy(X, [5, 3])], {X: written}),
+        PROTOCOL,
+    )
+    assert counts(swapped, "skill_usage") == {"correct": 1} and counts(swapped, "skill_action") == {}
+
+
+@pytest.mark.parametrize(
+    ("written", "reference_usage", "skills"),
+    [(1, 0, 1), ((2, 1), 0, 2), (1, (2, 1), 0), ((2, 2), 0, 3)],
+    ids=["好了就用-只放一次", "仅一次-放了两次", "好了就用-人写仅一次", "两次-放了三次"],
+)
+def test_different_release_counts_do_not_normalize(written, reference_usage, skills):
+    draft = raw_draft([deploy(X, [5, 3])], {X: written})
+    truth = raw_reference([deploy(X, [5, 3]), *[act("Skill", name=X)] * skills], {X: reference_usage})
+    result = compare(draft.data, truth, PROTOCOL)
+    assert counts(result, "skill_usage") == {"silent_error": 1}
+    # 没有归入技能用法的技能动作按漏掉计分。
+    assert counts(result, "skill_action") == ({"silent_error": skills} if skills else {})
+    assert "normalized" not in results(result, "Skill")
+
+
+def test_mixed_sequence_compares_by_release_effect():
+    # 工具：不自动 + 择时的技能动作 + 之后好了就用；人写：同一个择时技能动作，之后两次就绪就放。
+    draft = raw_draft(
+        [deploy(X, [5, 3]), deploy(Y, [5, 5]), act("Skill", name=X, kills=5), act("SkillUsage", name=X, skill_usage=1)],
+        {X: 0, Y: 0},
+    )
+    truth = raw_reference(
+        [
+            deploy(X, [5, 3]),
+            deploy(Y, [5, 5]),
+            act("Skill", name=X, kills=5),
+            act("Skill", name=X),
+            act("Skill", name=X),
+        ],
+        {X: 0, Y: 0},
+    )
+    result = compare(draft.data, truth, PROTOCOL)
+    assert counts(result, "skill_action") == {"correct": 1}
+    assert counts(result, "skill_usage") == {"correct": 2}
+    assert results(result, "Skill") == ["correct", "normalized", "normalized"]
+    # 择时之后只剩一次即时释放时应写“好了就用仅一次”：工具写成好了就用以外的次数就对不上。
+    once = raw_draft(draft.data["copilot"]["actions"][:3] + [act("SkillUsage", name=X, skill_usage=2)], {X: 0, Y: 0})
+    result = compare(once.data, truth, PROTOCOL)
+    assert counts(result, "skill_usage") == {"correct": 1, "silent_error": 1}
+    assert counts(result, "skill_action") == {"correct": 1, "silent_error": 2}
+    # 释放对象不同也不能归一：人写的两次即时释放是德克萨斯的。
+    other = raw_reference(
+        [
+            deploy(X, [5, 3]),
+            deploy(Y, [5, 5]),
+            act("Skill", name=X, kills=5),
+            act("Skill", name=Y),
+            act("Skill", name=Y),
+        ],
+        {X: 0, Y: 0},
+    )
+    result = compare(draft.data, other, PROTOCOL)
+    assert counts(result, "skill_usage") == {"silent_error": 1, "correct": 1}
+    assert counts(result, "skill_action") == {"correct": 1, "silent_error": 2}
+
+
+def test_skill_usage_listed_as_an_item_counts_as_pending():
+    draft = raw_draft([deploy(X, [5, 3])], {X: None}).field("/opers/0/skill_usage", 1, 2)
+    truth = raw_reference([deploy(X, [5, 3]), act("Skill", name=X), act("Skill", name=X)], {X: 0})
+    result = compare(draft.data, truth, PROTOCOL)
+    assert counts(result, "skill_usage") == {"pending_hit": 1}
+    assert results(result, "Skill") == ["normalized", "normalized"]
+    # 没有候选（用户自己填）时，候选里没有正确值，技能动作按漏掉计分。
+    blank = raw_draft([deploy(X, [5, 3])], {X: None}).field("/opers/0/skill_usage")
+    result = compare(blank.data, truth, PROTOCOL)
+    assert counts(result, "skill_usage") == {"pending_miss": 1}
+    assert counts(result, "skill_action") == {"silent_error": 2}
+
+
+MON3TR = "Mon3tr"
+
+
+def test_retreat_matches_the_unit_and_preplaced_devices_by_tile():
+    # 人写按名字撤召唤物，工具按格子撤；预先摆在地图上的装置两边都按格子撤。
+    truth = raw_reference(
+        [
+            deploy("凯尔希", [5, 3]),
+            deploy(MON3TR, [6, 3]),
+            act("Retreat", name=MON3TR),
+            act("Retreat", location=[2, 2]),
+        ],
+        {"凯尔希": 0},
+    )
+    actions = [deploy("凯尔希", [5, 3]), deploy(MON3TR, [6, 3]), act("Retreat", location=[6, 3])]
+    draft = raw_draft([*actions, act("Retreat", location=[2, 2])], {"凯尔希": 0}, {1: "summon"})
+    result = compare(draft.data, truth, PROTOCOL, units={MON3TR})
+    assert counts(result, "retreat") == {"correct": 2}
+    wrong_tile = raw_draft([*actions, act("Retreat", location=[2, 3])], {"凯尔希": 0}, {1: "summon"})
+    result = compare(wrong_tile.data, truth, PROTOCOL, units={MON3TR})
+    assert counts(result, "retreat") == {"correct": 1, "silent_error": 2}  # 撤错格子：多出一次，漏掉一次
+
+
+def test_same_name_operator_and_summon_are_told_apart_by_role():
+    # 干员 Mon3tr 和凯尔希的召唤物 Mon3tr 都在场上；人写撤的是写了职业的干员 Mon3tr。
+    deploys = [deploy(MON3TR, [4, 4], role="Warrior"), deploy("凯尔希", [5, 3]), deploy(MON3TR, [6, 3])]
+    truth = raw_reference([*deploys, act("Retreat", name=MON3TR, role="warrior")], {MON3TR: 0, "凯尔希": 0})
+    kinds = {2: "summon"}
+    for target, expected in (
+        ({"name": MON3TR, "role": "Warrior"}, {"correct": 1}),
+        ({"location": [4, 4]}, {"correct": 1}),
+        ({"name": MON3TR}, {"silent_error": 2}),  # 不写职业：按召唤物撤
+        ({"location": [6, 3]}, {"silent_error": 2}),
+    ):
+        draft = raw_draft([*deploys, act("Retreat", **target)], {MON3TR: 0, "凯尔希": 0}, kinds)
+        result = compare(draft.data, truth, PROTOCOL, units={MON3TR})
+        assert counts(result, "retreat") == expected, target
+
+
+def test_bullet_time_is_matched_by_the_action_it_precedes():
+    truth = raw_reference(
+        [deploy(X, [5, 3]), act("BulletTime", name=X), deploy(Y, [5, 5]), deploy("冻河", [4, 4])],
+        {X: 0, Y: 0, "冻河": 0},
+    )
+    same = raw_draft(
+        [deploy(X, [5, 3]), act("BulletTime", location=[5, 3]), deploy(Y, [5, 5]), deploy("冻河", [4, 4])],
+        {X: 0, Y: 0, "冻河": 0},
+    )
+    assert counts(compare(same.data, truth, PROTOCOL), "bullet_time") == {"correct": 1}
+    moved = raw_draft(
+        [deploy(X, [5, 3]), deploy(Y, [5, 5]), act("BulletTime", name=X), deploy("冻河", [4, 4])],
+        {X: 0, Y: 0, "冻河": 0},
+    )
+    result = compare(moved.data, truth, PROTOCOL)
+    assert counts(result, "bullet_time") == {"silent_error": 2}
+    # 写错位置的子弹时间带删除候选、原位置（德克萨斯的部署之前）列了核对项时，两项都能纠正。
+    result = compare(moved.delete_candidate(2).review(1).data, truth, PROTOCOL)
+    assert counts(result, "bullet_time") == {"pending_hit": 2}
+
+
+@pytest.mark.parametrize("checked", [True, False], ids=["间隙里有核对项", "间隙里没有核对项"])
+def test_missing_skill_action_is_skipped_and_later_actions_still_align(checked):
+    truth = raw_reference(
+        [deploy(X, [5, 3]), act("Skill", name=X, kills=3), deploy(Y, [5, 5]), act("Retreat", name=X)], {X: 0, Y: 0}
+    )
+    draft = raw_draft([deploy(X, [5, 3]), deploy(Y, [5, 5]), act("Retreat", name=X)], {X: 0, Y: 0})
+    if checked:
+        draft.review(1)
+    result = compare(draft.data, truth, PROTOCOL)
+    assert counts(result, "skill_action") == ({"pending_hit": 1} if checked else {"silent_error": 1})
+    assert counts(result, "retreat") == {"correct": 1}
+    assert counts(result, "order") == {"correct": 1}
+
+
+@pytest.mark.parametrize("deletable", [True, False], ids=["有删除候选", "没有删除候选"])
+def test_extra_skill_action_counts_by_its_delete_candidate(deletable):
+    truth = raw_reference([deploy(X, [5, 3]), deploy(Y, [5, 5]), act("Skill", name=Y)], {X: 0, Y: 0})
+    draft = raw_draft([deploy(X, [5, 3]), act("Skill", name=X), deploy(Y, [5, 5]), act("Skill", name=Y)], {X: 0, Y: 0})
+    if deletable:
+        draft.delete_candidate(1)
+    result = compare(draft.data, truth, PROTOCOL)
+    assert counts(result, "skill_action") == {"correct": 1, ("pending_hit" if deletable else "silent_error"): 1}
+    assert counts(result, "skill_usage") == {"correct": 2}
+
+
+def test_immediate_or_timed_is_only_recorded():
+    # 人写的部署、技能都带时机条件，工具写成即时动作，先后也不同：只记录，不算静默错误。
+    truth = raw_reference(
+        [deploy(X, [5, 3]), deploy(Y, [5, 5], kills=10), act("Skill", name=X, cost_changes=5, pre_delay=300)],
+        {X: 0, Y: 0},
+    )
+    draft = raw_draft([deploy(X, [5, 3]), act("Skill", name=X), deploy(Y, [5, 5])], {X: 0, Y: 0})
+    result = compare(draft.data, truth, PROTOCOL)
+    assert sum(c["silent_error"] for c in result["fields"].values()) == 0
+    assert result["positions"][1]["timing"] == {"tool": "immediate", "reference": "timed"}
+    assert result["timing"] == {"matched": 3, "immediate_vs_timed": 2, "reordered": 1}
+    assert result["action_positions"][0]["note"]
+
+
+def test_other_action_types_are_only_counted():
+    truth = raw_reference([act("SpeedUp"), deploy(X, [5, 3]), act("Output", doc="字幕"), act("SkillDaemon")], {X: 0})
+    result = compare(raw_draft([act("SpeedUp"), deploy(X, [5, 3]), act("SkillDaemon")], {X: 0}).data, truth, PROTOCOL)
+    assert result["other_actions"] == {
+        "tool": {"SkillDaemon": 1, "SpeedUp": 1},
+        "reference": {"Output": 1, "SkillDaemon": 1, "SpeedUp": 1},
+    }
+    assert sum(c["silent_error"] for c in result["fields"].values()) == 0
+
+
+GROUP_COPILOT = {
+    "stage_name": "act56side_ex04",
+    "opers": [{"name": X, "skill": 1, "skill_usage": 0}],
+    "groups": [
+        {"name": "任意群奶", "opers": [{"name": "夜莺", "skill": 3, "skill_usage": 1}, {"name": "白面鸮", "skill": 2}]}
+    ],
+    "actions": [
+        deploy(X, [5, 3]),
+        deploy("任意群奶", [5, 5]),
+        act("Skill", name="任意群奶"),
+    ],
+}
+
+
+def test_operator_group_becomes_comparable_after_label_correction(tmp_path):
+    with pytest.raises(ManifestError, match="干员组"):
+        prepare(write_manifest(tmp_path, [], GROUP_COPILOT), tmp_path / "videos", PROTOCOL)
+    # 只更正部署、技能动作还写着干员组时仍不能比较。
+    fix_deploy = [{"pointer": "/actions/1/name", "value": "夜莺", "reason": "视频里部署的是夜莺"}]
+    with pytest.raises(ManifestError, match="干员组"):
+        prepare(write_manifest(tmp_path, fix_deploy, GROUP_COPILOT), tmp_path / "videos", PROTOCOL)
+    fixes = [*fix_deploy, {"pointer": "/actions/2/name", "value": "夜莺", "reason": "开技能的是夜莺"}]
+    cases = prepare(write_manifest(tmp_path, fixes, GROUP_COPILOT), tmp_path / "videos", PROTOCOL)
+    # 夜莺的几技能（3）和技能用法（好了就用）取自干员组里的条目。
+    draft = raw_draft([deploy(X, [5, 3]), deploy("夜莺", [5, 5])], {X: 0, "夜莺": 1})
+    draft.data["copilot"]["opers"][1]["skill"] = 3
+    result = evaluate(cases, PROTOCOL, tmp_path / "out", fake_analyze({"s1": draft.data}), RESOURCES)
+    sample_result = result["samples"][0]
+    assert counts(sample_result, "skill") == {"correct": 2}
+    assert counts(sample_result, "skill_usage") == {"correct": 2}
+    assert results(sample_result, "Skill") == ["normalized"]
+    assert result["zero_silent_errors"] is True
+
+
+def test_pending_share_of_actions_is_reported_per_battle(tmp_path):
+    # 草稿 4 个动作（倍速、两次部署、摆完挂机），其中 1 个字段列为待确认项。
+    draft = Draft(A, B).field("/actions/2/direction", "Right", "Up")
+    case = Case(sample("s1"), tmp_path / "s1.mp4", reference(A, B))
+    result = evaluate([case], PROTOCOL, tmp_path / "out", fake_analyze({"s1": draft.data}), RESOURCES)
+    assert result["samples"][0]["pending_ratio"] == pytest.approx(1 / 4)
+    lines = summary_lines(result)
+    assert any("待确认项占动作数的比例" in line and "25%" in line for line in lines)
+    assert any("s1：1/4（25%）" in line for line in lines)

@@ -12,7 +12,7 @@ from typing import Any
 
 from maavideo2copilot.draft.finalize import locate
 from maavideo2copilot.draft.protocol import CopilotProtocol, is_int
-from maavideo2copilot.evaluate.compare import InvalidReference, reference_deploys
+from maavideo2copilot.evaluate.compare import InvalidReference, check_reference, operator_entries
 
 COPILOT_SITE = "https://prts.maa.plus/copilot/get/{id}"
 _SAMPLE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
@@ -196,8 +196,8 @@ def prepare(
     """读清单，找到各样本的视频，取得人写作业并应用标签更正；有任何问题都在运行 analyze 之前报出。
     units 给出一份作业里可以部署的召唤物和关卡装置的名字（draft.finalize.copilot_units），用来判断部署的类别；
     skill_less 给出干员表里没有技能的干员的名字（draft.finalize.skill_less_operators），这些干员不比较几技能；
-    symmetric 给出干员表里朝向不影响执行的干员的名字（analyze.identity.symmetric_operators），工具没有问朝向时
-    这些干员的朝向不比较。"""
+    symmetric 给出干员表里朝向不影响执行的干员的名字（analyze.identity.symmetric_operators；经标签更正换上的干员组里的
+    干员也算），工具没有问朝向时这些干员的朝向不比较。"""
     try:
         text = manifest.read_text("utf-8")
     except (OSError, UnicodeDecodeError) as e:
@@ -218,8 +218,9 @@ def prepare(
         try:
             names = frozenset(units(reference))
             no_skills = frozenset(skill_less(reference))
-            reference_deploys(reference, protocol, names, no_skills, sample.unverifiable)
+            check_reference(reference, protocol, names, no_skills, sample.unverifiable)
         except InvalidReference as e:
             raise ManifestError(f"样本 {sample.id} 的人写作业不能用来比较：{e}") from None
-        cases.append(Case(sample, video, reference, names, no_skills, frozenset(symmetric(reference))))
+        symmetric_names = frozenset(symmetric({"opers": list(operator_entries(reference).values())}))
+        cases.append(Case(sample, video, reference, names, no_skills, symmetric_names))
     return cases
