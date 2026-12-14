@@ -342,8 +342,11 @@ def compare(
             skill = NOT_COMPARED  # 召唤物和关卡装置没有几技能
         elif r.skill == 0:
             skill = NOT_COMPARED  # 没有技能的干员
+        elif t.name_unknown:
+            # 名字没有读出来：几技能由用户定稿时在干员表里补上，工具没有写下值，算待确认、候选里没有正确值。
+            skill = PENDING_MISS
         elif t.skill is None:
-            # 草稿的干员表里没有这个名字（名字没有候选，或认成了召唤物、关卡装置）时，也就没有几技能的值和待确认项。
+            # 草稿的干员表里没有这个名字（认成了召唤物、关卡装置）时，也就没有几技能的值和待确认项。
             skill = SILENT_ERROR
         else:
             skill = _judge(t.skill, r.skill)

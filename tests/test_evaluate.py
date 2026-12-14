@@ -233,18 +233,26 @@ def test_operator_with_correct_candidate_is_pending_hit_not_an_order_error():
         assert counts(result, field) == {"correct": 1}
 
 
-def test_missing_skill_without_its_own_pending_item_is_a_silent_error(tmp_path):
-    # 干员名没有候选：草稿的干员表里没有这次部署的条目，也就没有几技能的待确认项。
-    draft = Draft(A).field("/actions/1/name")
-    draft.data["copilot"]["actions"][1]["name"] = None
+def test_unread_name_leaves_skill_pending_without_the_right_value(tmp_path):
+    # 干员名没有候选：草稿的干员表里没有这次部署的条目，几技能由用户定稿时补上，算待确认、候选里没有正确值。
+    draft = unread(Draft(A), 0)
     draft.data["copilot"]["opers"] = []
     draft.data["generated_opers"] = []
     result = compare(draft.data, reference(A, skills={"塔露拉": 2}), PROTOCOL)
-    assert counts(result, "operator") == {"pending_miss": 1}
-    assert counts(result, "skill") == {"silent_error": 1}
+    assert counts(result, "operator") == counts(result, "skill") == {"pending_miss": 1}
     case = Case(sample("s1"), tmp_path / "s1.mp4", reference(A, skills={"塔露拉": 2}))
     summary = evaluate([case], PROTOCOL, tmp_path / "out", fake_analyze({"s1": draft.data}), RESOURCES)
-    assert summary["zero_silent_errors"] is False
+    assert summary["silent_errors"] == 0
+
+
+def test_missing_skill_of_a_named_deploy_is_still_a_silent_error():
+    # 名字有候选（只是列为待确认项），干员表里却没有这名干员的条目：几技能仍是静默错误。
+    draft = Draft(A).field("/actions/1/name", "塔露拉")
+    draft.data["copilot"]["opers"] = []
+    draft.data["generated_opers"] = []
+    result = compare(draft.data, reference(A, skills={"塔露拉": 2}), PROTOCOL)
+    assert counts(result, "operator") == {"pending_hit": 1}
+    assert counts(result, "skill") == {"silent_error": 1}
 
 
 def fake_analyze(drafts: dict[str, dict[str, Any] | int]):
