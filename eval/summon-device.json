@@ -843,6 +843,11 @@
           "pointer": "/actions/9/location",
           "value": null,
           "reason": "约 185.6 秒部署：风雪之眼放下时画面被凛御银灰技能特效遮住，松手后 [0,2] 附近出现带翅膀的标记，落点看不清"
+        },
+        {
+          "pointer": "/actions/5/direction",
+          "value": "Right",
+          "reason": "约 34.3 秒部署圣聆初雪：朝向选择界面上菱形右侧的箭头亮着，攻击范围的橙色斜纹也往右铺（评估证据图 deploy-04-direction.jpg），作业写的 Down 和画面不符"
         }
       ]
     },

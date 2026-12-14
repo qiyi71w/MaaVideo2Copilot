@@ -68,6 +68,9 @@ def test_the_dragged_card_changes(before, after, amount, note):
         ((Card(DRONE, 0, 3, False, BOX),), (Card(DRONE, 2, 3, False, BOX),), 0),
         ((Card(DRONE, 5, 3, False, BOX),), (Card(DRONE, None, 3, False, BOX),), 5),
         ((crate(5),), (crate(3),), 5),  # 数量只认减 1：×5 → ×3 是读错了
+        # 冷却读不出（卡片主体大半在画面外）：读不出变成冷却、未冷却变成读不出，都不是进入冷却
+        ((Card(DRONE, 5, 3, None),), (Card(DRONE, 5, 3, True),), 5),
+        ((Card(DRONE, 5, 3, False),), (Card(DRONE, 5, 3, None),), 5),
     ],
 )
 def test_other_card_changes_do_not_count(before, after, amount):
@@ -661,7 +664,66 @@ def test_drag_split_by_an_unreadable_frame_is_one_deploy_with_the_cost_drop(res,
         ("障碍物", (CRATE_CARDS[0],) * 2, (None, None)),  # 拖卡之后卡片没有变化
         ("凯尔希", CRATE_CARDS, (None, None)),  # 变的卡和面板上的单位费用对不上
         ("障碍物", CRATE_CARDS, (5, 6)),  # 剩余可放置角色加 1
+        # 费用对得上、职业对不上：另一个职业的 5 费卡消失或者进入冷却
+        ("障碍物", ((crate(10), Card("medic", 5, None, False)), (crate(10),)), (None, None)),
+        (
+            "障碍物",
+            ((crate(10), Card("medic", 5, None, False)), (crate(10), Card("medic", 5, None, True))),
+            (None, None),
+        ),
     ],
 )
 def test_no_drop_without_a_matching_card_change_is_not_a_deploy(res, tmp_path, name, cards, remaining):
     assert run(res, drag(name, (99, 99), cards=cards, remaining=remaining, icon=False), tmp_path) == []
+
+
+MEDIC16 = Card("medic", 16, None, False)
+
+
+def card_note(event):
+    return next(e.note for e in event.evidence if e.image.endswith("-cards.jpg"))
+
+
+def test_no_drop_deploy_split_by_an_unreadable_frame_is_one_deploy(res, tmp_path):
+    frames = timeline(
+        (20, F(cost=99, cards=CRATE_CARDS[0])),
+        (6, side(99, "障碍物")),
+        (2, F(Screen.OTHER, cost=None)),
+        (6, side(99, "障碍物")),
+        (40, F(cost=99, cards=CRATE_CARDS[1])),
+    )
+    (event,) = run(res, frames, tmp_path)
+    assert event.signals.cost_drop == 0 and Flag.UNCONFIRMED not in event.flags
+
+
+STRIP = (crate(10), MEDIC16)
+
+
+@pytest.mark.parametrize(
+    "middle",
+    [
+        # 两段侧视机位之间只有读不出的画面
+        ((6, side(99, "障碍物")), (2, F(Screen.OTHER, cost=None)), (6, side(99, "冻河", icon=False))),
+        # 隔了 0.7 秒常规机位；第二次拖卡很快，只落在两张扫描帧之间（帧 35）
+        ((8, side(99, "障碍物")), (7, F(cost=99, cards=(crate(9, True), MEDIC16))), (1, side(99, "冻河", icon=False))),
+    ],
+)
+def test_no_drop_deploy_right_before_a_drop_deploy_stays_separate(res, tmp_path, middle):
+    # 先在 99 费时放障碍物（没有骤降），紧接着拖冻河（费用降 16）：两次部署各有各的面板名字和卡片变化
+    frames = timeline((20, F(cost=99, cards=STRIP)), *middle, (40, F(cost=83, cards=(crate(9, True),))))
+    events = run(res, frames, tmp_path)
+    assert [e.name[0].value for e in events] == ["障碍物", "冻河"]
+    assert [e.signals.cost_drop for e in events] == [0, 16]
+    assert card_note(events[0]) != card_note(events[1])
+
+
+def test_unsure_preplaced_name_does_not_drop_a_real_deploy(res, tmp_path):
+    # 拖卡前点过指挥终端：面板多数帧读作“指挥终端”，最后几帧才是障碍物；费用降 5，障碍物的卡数量减 1
+    frames = timeline(
+        (20, F(cost=20, cards=(crate(10),))),
+        (10, side(20, "指挥终端")),
+        (5, side(20, "障碍物")),
+        (40, F(cost=15, cards=(crate(9, True),))),
+    )
+    (event,) = preplaced_run(res, frames, tmp_path)
+    assert "障碍物" in [c.value for c in event.name]

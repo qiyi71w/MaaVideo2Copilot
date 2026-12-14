@@ -356,7 +356,10 @@ class EdgeIcons(NoIcons):
 
 def test_card_icons_at_the_frame_edge_leave_cut_off_readings_unread(icons):
     cards = ScreenReader(CardOcr(), elite_icons=None, role_icons=EdgeIcons()).cards(strip(icons, []))
-    assert [(c.role, c.cost, c.count) for c in cards] == [("tank", None, None), ("medic", None, None)]
+    assert [(c.role, c.cost, c.count, c.cooldown) for c in cards] == [
+        ("tank", None, None, None),
+        ("medic", None, None, None),
+    ]
 
 
 def panel_with(icons, role):

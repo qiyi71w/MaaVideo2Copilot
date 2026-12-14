@@ -44,6 +44,7 @@ from maavideo2copilot.analyze.identity import COST_ABOVE, COST_BELOW, Identifier
 from maavideo2copilot.analyze.ocr import Text
 from maavideo2copilot.analyze.screen import (
     COST_REGION,
+    DRONE,
     PANEL_LEVEL_REGION,
     REMAINING_REGION,
     Card,
@@ -52,6 +53,8 @@ from maavideo2copilot.analyze.screen import (
     ScreenReader,
 )
 from maavideo2copilot.analyze.video import Video
+from maavideo2copilot.draft import DEFAULT_THRESHOLDS
+from maavideo2copilot.draft.compiler import uncertainty
 from maavideo2copilot.observation import (
     Candidate,
     DeployEvent,
@@ -159,12 +162,6 @@ def _fits(card: Card, amount: int) -> bool:
     return card.cost == 0 if amount == 0 else card.cost - COST_BELOW <= amount <= card.cost + COST_ABOVE
 
 
-def costs_fit(costs: Iterable[int]) -> Callable[[Card], bool]:
-    """卡片上的费用和单位的数据费用（costs，各阶段）之一对得上，容差和费用降幅一样。"""
-    costs = tuple(costs)
-    return lambda card: card.cost is not None and any(c - COST_BELOW <= card.cost <= c + COST_ABOVE for c in costs)
-
-
 def _same_card(before: Card, after: Card) -> bool:
     """部署前后可能是同一张卡：费用都读出来时相同，位置都知道时横向相差不到半张卡。
     费用读不出（None）时只看位置；费用变了（例如被机制改变）时不算同一张卡。"""
@@ -216,7 +213,7 @@ def changed_card(
                     return CardChange("卡片消失", b, None)
             elif b.count is not None and a.count is not None and a.count == b.count - 1:
                 return CardChange(f"数量 ×{b.count} → ×{a.count}", b, a)
-            elif a.cooldown and not b.cooldown:
+            elif a.cooldown is True and b.cooldown is False:
                 return CardChange("进入冷却", b, a)
     return None
 
@@ -448,6 +445,9 @@ class DeployFinder:
         self.summons = summons
         self.preplaced = dict(preplaced)
         self.units: list[Unit] = []  # find 用到的全部召唤物和关卡装置候选
+        self._starts: dict[tuple[int, int], Sample | None] = {}  # _drag_start 的结果，按 (骤降前, 骤降后) 的帧号
+        # 已经算给某次部署的卡片变化：(拖卡前读卡片的帧号, 变化前的那张卡)。没有骤降的部署不再用它们
+        self._claimed: set[tuple[int, Card]] = set()
 
     def _units(self, owners: Sequence[str]) -> list[Unit]:
         """一次部署可能的召唤物和关卡装置：owners 各自的召唤物，加上本关的关卡装置。"""
@@ -468,9 +468,11 @@ class DeployFinder:
         deployed: list[Tile] = []
         names: dict[str, None] = {}  # 这一局已部署、确定是干员的名字，按部署顺序
         events = []
+        self._starts = {}
         drops = find_cost_drops([s for s in samples if s.screen in (Screen.BATTLE, Screen.BATTLE_SIDE)])
         dragged = {start.index for d in drops if (start := self._drag_start(d, samples)) is not None}
-        drops = sorted([*drops, *self._no_drop_deploys(samples, dragged, drops)], key=lambda d: d.after.index)
+        self._claimed = self._drop_claims(drops, samples)
+        drops = sorted([*drops, *self._no_drop_deploys(samples, dragged)], key=lambda d: d.after.index)
         for n, drop in enumerate(drops, 1):
             what = "没有费用骤降的拖卡" if drop.no_drop else "费用骤降"
             print(f"分析{what} {n}/{len(drops)}（{drop.after.time:.1f} 秒）", file=sys.stderr, flush=True)
@@ -494,13 +496,21 @@ class DeployFinder:
         self._units(self.roster or list(names))
         return events
 
-    def _no_drop_deploys(
-        self, samples: Sequence[Sample], dragged: set[int], drops: Sequence[CostDrop]
-    ) -> list[CostDrop]:
+    def _drop_claims(self, drops: Sequence[CostDrop], samples: Sequence[Sample]) -> set[tuple[int, Card]]:
+        """各次费用骤降各自的卡片变化（费用和降幅对得上的那张卡）。一次拖卡中间夹着读不出的画面时，前半段侧视机位
+        不属于骤降，它后面看到的卡片变化其实是骤降那次部署的：骤降优先，没有骤降的部署不用这些变化。"""
+        claimed = set()
+        for k, d in enumerate(drops):
+            cut = drops[k + 1].after.index if k + 1 < len(drops) else None
+            readings = around(samples, self._drag_start(d, samples) or d.before, (d.after.index, d.after.time), cut)
+            if (change := readings.card_change(d.amount)) is not None:
+                claimed.add((readings.cards_before.index, change.before))
+        return claimed
+
+    def _no_drop_deploys(self, samples: Sequence[Sample], dragged: set[int]) -> list[CostDrop]:
         """没有费用骤降的部署（0 费单位，费用封顶在 99 或部署时返还费用的单位）的候选：不属于任何费用骤降的一段
         侧视机位画面之后，待部署区里 0 费的卡，或者一张读出了费用的卡发生了变化。点开场上单位也会切到侧视机位，
-        这样的候选由 _examine 用面板名字和卡片费用筛掉。有费用的卡变化以前先有了一次费用骤降（drops）时，变化属于
-        那次骤降的部署：一次拖卡中间夹着读不出的画面时，前半段侧视机位不属于骤降，后半段才属于。
+        这样的候选由 _examine 用面板名字、卡片的职业和费用筛掉，已经算给别的部署的卡片变化也不再用。
         卡片变化只看到下一段侧视机位为止（见 around），_examine 确认时用同一份读数。"""
         result = []
         for run in side_runs(samples):
@@ -510,28 +520,36 @@ class DeployFinder:
             after = next((s for s in samples if s.index > end.index), None)
             cut = next_drag(samples, end.index)
             readings = around(samples, run[0], (end.index, end.time), cut)
-            if after is None:
-                continue
-            if readings.card_change(0) is None:
-                if readings.changed_card(lambda card: card.cost is not None) is None:
-                    continue
-                seen = readings.cards_after
-                if any(end.index < d.after.index <= seen.index for d in drops):
-                    continue
-            result.append(CostDrop(end, after, no_drop=True))
+            if after is not None and readings.changed_card(lambda card: card.cost is not None) is not None:
+                result.append(CostDrop(end, after, no_drop=True))
         return result
 
     def _drag_start(self, drop: CostDrop, samples: Sequence[Sample]) -> Sample | None:
-        """骤降前最后一段连续侧视机位画面的第一帧；这段画面要在骤降前 _DRAG_GAP 秒内结束。"""
-        start = None
-        for s in reversed([s for s in samples if s.index <= drop.before.index]):
-            if drop.before.time - s.time > _DRAG_LOOKBACK:
-                break
-            if s.screen == Screen.BATTLE_SIDE:
-                start = s
-            elif start is not None or drop.before.time - s.time > _DRAG_GAP:
-                break
-        return start
+        """骤降前最后一段连续侧视机位画面的第一帧；这段画面要在骤降前 _DRAG_GAP 秒内结束。
+        这段画面和骤降之间隔着常规机位的扫描帧、而骤降前后没扫描的帧里又有侧视机位时，真正的拖卡是那几帧（拖得快，
+        落在两张扫描帧之间），前面那段是上一次操作：返回 None。"""
+        key = (drop.before.index, drop.after.index)
+        if key not in self._starts:
+            start, gap = None, False
+            for s in reversed([s for s in samples if s.index <= drop.before.index]):
+                if drop.before.time - s.time > _DRAG_LOOKBACK:
+                    break
+                if s.screen == Screen.BATTLE_SIDE:
+                    start = s
+                elif start is not None or drop.before.time - s.time > _DRAG_GAP:
+                    break
+                else:
+                    gap = True
+            if start is not None and gap and self._hidden_drag(drop):
+                start = None
+            self._starts[key] = start
+        return self._starts[key]
+
+    def _hidden_drag(self, drop: CostDrop) -> bool:
+        """骤降前后两次读数之间没扫描的帧里有没有侧视机位（左侧有信息面板）。"""
+        return any(
+            self.reader.side_panel(frame) for _, frame in self.video.frames(drop.before.index + 1, drop.after.index)
+        )
 
     def _read_window(self, drop: CostDrop, drag_start: Sample | None, by_index: dict[int, Sample]) -> _Window:
         """逐帧读一次部署前后的画面。
@@ -638,11 +656,19 @@ class DeployFinder:
         change = readings.card_change(drop.amount)
         if drop.no_drop:
             if change is None and identity.name:
-                change = readings.changed_card(costs_fit(self._costs(identity.name[0].value, units)))
-            if change is None or signals.remaining_change == 1:
-                why = "剩余可放置角色加 1" if change else "费用和面板名字对得上的卡没有变化"
+                change = readings.changed_card(self._card_fits(identity.name[0].value, units))
+            claim = (cards_before.index, change.before) if change else None
+            if change is None or claim in self._claimed or signals.remaining_change == 1:
+                why = (
+                    "职业、费用和面板名字对得上的卡没有变化"
+                    if change is None
+                    else "卡片变化已经算给了别的部署"
+                    if claim in self._claimed
+                    else "剩余可放置角色加 1"
+                )
                 print(f"  {when:.1f} 秒：没有费用骤降，{why}，不算部署", file=sys.stderr)
                 return None
+            self._claimed.add(claim)
 
         ui_center = None
         if run:
@@ -774,10 +800,17 @@ class DeployFinder:
         )
         return Deployment(event, top)
 
-    def _costs(self, name: str, units: Sequence[Unit]) -> tuple[int, ...]:
-        """叫这个名字的可部署单位（干员各形态、这次部署可能的召唤物和关卡装置）的数据费用。"""
-        operators = [c for _, costs in self.identifier.same_name_operators(name) for c in costs]
-        return tuple(dict.fromkeys([*operators, *(c for u in units if u.name == name for c in u.costs)]))
+    def _card_fits(self, name: str, units: Sequence[Unit]) -> Callable[[Card], bool]:
+        """待部署区里可能是这个名字的单位的卡：职业图标对得上（干员按职业，召唤物和关卡装置是 DRONE），费用和数据
+        费用之一对得上（容差和费用降幅一样）。"""
+        options = [
+            *((form.profession.lower(), c) for form, costs in self.identifier.same_name_operators(name) for c in costs),
+            *((DRONE, c) for u in units if u.name == name for c in u.costs),
+        ]
+        return lambda card: (
+            card.cost is not None
+            and any(card.role == role and c - COST_BELOW <= card.cost <= c + COST_ABOVE for role, c in options)
+        )
 
     def _preplaced_at(self, center: tuple[float, float] | None) -> Unit | None:
         """朝向选择 UI 的中心落在哪个预置装置的格子上：侧视机位下离中心最近、距离在 _FREE_DISTANCE 以内的格子。"""
@@ -799,10 +832,12 @@ class DeployFinder:
         """这次拖卡是不是点开了预置装置：_NOT_DEPLOY 不算部署，_UNSURE 保留部署、列删除候选，None 照常判定。
         名字是主判据。预置装置的格子上也可以部署（翻板、高台上站着干员），所以菱形中心落在预置装置的格子上只是一条
         否定线索，不单独丢掉部署。
-        - 名字是预置装置、又不是任何可部署单位（干员、召唤物、tokenCards）：不算部署；
-        - 名字同时是可部署单位和预置装置（例如既是 tokenCards 又是 tokenInsts 的翻板）：菱形中心落在同名预置装置的
-          格子上、剩余可放置角色加 1 说明是点开；菱形中心在别的格子上、剩余可放置角色减 1、卡片变化说明是部署。
-          只有一边的线索时按它判定，两边都有或都没有时分不清；
+        - 名字是预置装置、又不是任何可部署单位（干员、召唤物、tokenCards），而且读得有把握、候选里没有可部署单位：
+          不算部署；
+        - 名字同时是可部署单位和预置装置（例如既是 tokenCards 又是 tokenInsts 的翻板），或者读到的预置装置名字拿不准
+          （把握不够，或者候选里还有可部署单位，例如拖卡前点过预置装置）：菱形中心落在这个预置装置的格子上、剩余可放置
+          角色加 1 说明是点开；菱形中心在别的格子上、剩余可放置角色减 1、卡片变化说明是部署。只有一边的线索时按它
+          判定，两边都有或都没有时分不清；
         - 名字读不出、菱形中心落在预置装置的格子上：有卡片变化或剩余可放置角色减 1 时照常算部署；只有剩余可放置
           角色加 1 时不算部署；都没有时分不清。"""
         on = self._preplaced_at(ui_center)
@@ -817,7 +852,12 @@ class DeployFinder:
         name = identity.name[0].value
         if name not in {u.name for u in self.preplaced.values()}:
             return None
-        if not self.identifier.same_name_operators(name) and all(u.name != name for u in units):
+
+        def deployable(n: str) -> bool:
+            return bool(self.identifier.same_name_operators(n)) or any(u.name == n for u in units)
+
+        sure = not uncertainty(identity.name, DEFAULT_THRESHOLDS.name)
+        if sure and not any(deployable(c.value) for c in identity.name):
             print(f"  面板名字「{name}」是本关的预置装置：点开装置不算部署", file=sys.stderr)
             return _NOT_DEPLOY
         on_same = on is not None and on.name == name
