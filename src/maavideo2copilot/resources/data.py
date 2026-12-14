@@ -2,6 +2,7 @@
 
 import json
 import re
+from collections.abc import Iterable
 from dataclasses import dataclass
 from functools import cached_property
 from pathlib import Path
@@ -127,10 +128,38 @@ def _phase_costs(entry: dict[str, Any]) -> tuple[int, ...]:
     return tuple(costs)
 
 
-def _turns(cells: list[list[int]]) -> bool:
+def range_turns(cells: Iterable[Iterable[int]]) -> bool:
     """攻击范围（格子偏移）转 90 度以后和原来不同：朝向会改变它覆盖的格子。"""
     shape = {(dx, dy) for dx, dy in cells}
     return {(-dy, dx) for dx, dy in shape} != shape
+
+
+# 技能和天赋说明里和方向有关的词（宁可多算：多算只会多问一次朝向）。从游戏数据里攻击范围旋转对称的干员的说明中整理，
+# 再补上同义的说法。单独的“后”“前”太常见（“部署后”“之前”），不算。
+FACING_WORDS = (
+    "方向",
+    "朝向",
+    "前方",
+    "向前",
+    "正前",
+    "前面",
+    "面前",
+    "前排",
+    "身前",
+    "身后",
+    "背后",
+    "后方",
+    "后面",
+    "向后",
+    "后排",
+    "两侧",
+    "侧面",
+    "侧方",
+    "左右",
+    "直线",
+)
+_FACING_WORDS = re.compile("|".join(FACING_WORDS))
+_TAG = re.compile(r"<[^>]*>")
 
 
 class Resources:
@@ -250,6 +279,25 @@ class Resources:
         """干员各精英阶段的等级上限，按精英 0、精英 1……排列。"""
         return tuple(phase["maxLevel"] for phase in self._character(char_id)["phases"])
 
+    def skills_use_facing(self, char_id: str) -> bool:
+        """技能（各等级）或天赋（各候选）和朝向有关：改用的攻击范围转 90 度后不同，或者说明文字里有和方向有关的词
+        （FACING_WORDS；有的效果没有单独的攻击范围，例如“朝部署方向推动”“向前方喷洒”“身后一格”）。"""
+        character = self._character(char_id)
+        entries = [
+            level
+            for entry in character["skills"]
+            for level in self._skill_table.get(entry.get("skillId"), {}).get("levels") or []
+        ]
+        entries += [c for talent in character.get("talents") or [] for c in talent.get("candidates") or []]
+        for entry in entries:
+            range_id = entry.get("rangeId")
+            if range_id and range_turns(self.attack_range(range_id)):
+                return True
+            text = entry.get("description")
+            if isinstance(text, str) and _FACING_WORDS.search(_TAG.sub("", text)):
+                return True
+        return False
+
     def costs(self, char_id: str) -> tuple[int, ...]:
         """干员、召唤物或关卡装置各阶段的部署费用（游戏数据里的基础值）。"""
         return _phase_costs(self._character(char_id))
@@ -263,7 +311,7 @@ class Resources:
         character = self._characters.get(token_id, {})
         range_ids = entry.get("rangeId") or [p.get("rangeId") for p in character.get("phases") or []]
         ranges = self._battle_data["ranges"]
-        directional = any(_turns(ranges[r]) for r in dict.fromkeys(range_ids) if r in ranges)
+        directional = any(range_turns(ranges[r]) for r in dict.fromkeys(range_ids) if r in ranges)
         return Token(token_id, entry["name"], _phase_costs(character), directional)
 
     def summons(self, char_id: str) -> list[Token]:

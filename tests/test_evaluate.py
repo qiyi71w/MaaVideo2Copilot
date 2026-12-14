@@ -7,13 +7,18 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from fake_upstream import protocol_doc
+from fake_upstream import _phases, gamedata_files, maa_files, protocol_doc
 
+from maavideo2copilot.analyze.identity import Identifier, symmetric_operators
+from maavideo2copilot.analyze.ocr import Text
+from maavideo2copilot.analyze.screen import PanelText
 from maavideo2copilot.draft import parse_protocol
 from maavideo2copilot.evaluate import Case, ManifestError, Sample, compare, evaluate, prepare, summary_lines
 from maavideo2copilot.evaluate import manifest as manifest_module
 from maavideo2copilot.evaluate.compare import InvalidReference, reference_deploys
 from maavideo2copilot.evaluate.run import OutputConflict
+from maavideo2copilot.resources import GAMEDATA, MAA, open_resources
+from maavideo2copilot.resources import upstream as up
 
 PROTOCOL = parse_protocol(protocol_doc("v1"))
 RESOURCES = {"maa": "1" * 40, "gamedata": "2" * 40}
@@ -458,3 +463,87 @@ def test_copilot_without_a_location_is_still_rejected(tmp_path):
         prepare(write_manifest(tmp_path, [], labelled), tmp_path / "videos", PROTOCOL)
     cases = prepare(write_manifest(tmp_path, [null("/actions/1/location")], labelled), tmp_path / "videos", PROTOCOL)
     assert cases[0].sample.unverifiable == {"/actions/1/location"}
+
+
+# 攻击范围旋转对称的干员（塞雷娅）：工具没有问朝向时，朝向不同对执行没有影响，不比较。
+SARIA = ("塞雷娅", [5, 3], "Up")
+SARIA_LEFT = ("塞雷娅", [5, 3], "Left")
+
+
+def test_symmetric_operator_direction_written_without_an_item_is_not_compared(tmp_path):
+    result = compare(Draft(SARIA).data, reference(SARIA_LEFT), PROTOCOL, symmetric={"塞雷娅"})
+    assert counts(result, "direction") == {}
+    assert result["direction_symmetric"] == 1
+    (position,) = result["positions"]
+    assert position["direction"]["result"] == "not_compared" and "旋转下完全相同" in position["direction"]["note"]
+    case = Case(sample("s1"), tmp_path / "s1.mp4", reference(SARIA_LEFT), symmetric=frozenset({"塞雷娅"}))
+    summary = evaluate([case], PROTOCOL, tmp_path / "out", fake_analyze({"s1": Draft(SARIA).data}), RESOURCES)
+    assert summary["direction_symmetric"] == 1 and summary["zero_silent_errors"] is True
+    assert summary["totals"]["direction"]["correct"] == 0
+    assert any("旋转对称" in line and "1 个" in line for line in summary_lines(summary))
+
+
+def test_symmetric_operator_direction_listed_as_an_item_is_still_compared():
+    draft = Draft(SARIA).field("/actions/1/direction", "Up", "Right")
+    result = compare(draft.data, reference(SARIA_LEFT), PROTOCOL, symmetric={"塞雷娅"})
+    assert counts(result, "direction") == {"pending_miss": 1}
+    assert result["direction_symmetric"] == 0
+
+
+def test_direction_of_an_operator_whose_range_turns_is_still_compared():
+    result = compare(Draft(SARIA).data, reference(SARIA_LEFT), PROTOCOL, symmetric=set())
+    assert counts(result, "direction") == {"silent_error": 1}
+    assert result["direction_symmetric"] == 0
+
+
+def test_direction_is_compared_when_the_tool_deployed_someone_else():
+    # 工具认成了冻河（参照是对称的塞雷娅）：名字和朝向都照常比较
+    result = compare(Draft(("冻河", [5, 3], "Up")).data, reference(SARIA_LEFT), PROTOCOL, symmetric={"塞雷娅"})
+    assert counts(result, "operator") == {"silent_error": 1}
+    assert counts(result, "direction") == {"silent_error": 1}
+    assert result["direction_symmetric"] == 0
+
+
+# 朝向是否影响执行：合成的 MAA 单位数据和游戏数据经过真实的 Resources 查询。各干员各精英阶段的攻击范围默认都是
+# 自己和上下左右四格（旋转对称）；只有塞雷娅的技能和天赋也都和朝向无关。
+CROSS, AHEAD = [[0, 0], [1, 0], [-1, 0], [0, 1], [0, -1]], [[0, 0], [1, 0]]
+FACING_CASES = {
+    # 名字: (各精英阶段的 rangeId, 技能各等级 (rangeId, 说明), 天赋各候选 (rangeId, 说明))
+    "塞雷娅": (["cross"] * 3, [(None, "恢复周围友方的生命"), ("cross", "攻击周围的敌人")], [("cross", "防御力提高")]),
+    "后期范围": (["cross"] * 3, [(None, "攻击力提高"), ("ahead", "攻击力提高")], []),  # 只有最后一级技能改用前方范围
+    "天赋范围": (["cross"] * 3, [(None, "攻击力提高")], [("ahead", "攻击力提高")]),
+    "精二不同": (["cross", "cross", "ahead"], [(None, "攻击力提高")], []),
+    "推动": (["cross"] * 3, [(None, "将敌人朝<@ba.kw>部署方向</>推动")], []),  # 说明里有方向，没有单独的范围
+    "身后": (["cross"] * 3, [(None, "攻击力提高")], [(None, "自身身后一格内的友方单位防御力提高")]),
+}
+
+
+@pytest.fixture
+def facing_res(fake):
+    maa, gamedata = maa_files("v1"), gamedata_files("v1")
+    battle = json.loads(maa[up.BATTLE_DATA])
+    chars, skills = json.loads(gamedata[up.CHARACTER_TABLE]), json.loads(gamedata[up.SKILL_TABLE])
+    battle["ranges"].update(cross=CROSS, ahead=AHEAD)
+    for i, (name, (phases, levels, talents)) in enumerate(FACING_CASES.items()):
+        char_id, skill_id = f"char_8{i:02d}_facing", f"sk_facing_{i}"
+        battle["chars"][char_id] = {"name": name, "position": "MELEE", "profession": "TANK", "rangeId": phases}
+        skills[skill_id] = {"levels": [{"name": f"技能{i}", "rangeId": r, "description": d} for r, d in levels]}
+        chars[char_id] = {
+            "name": name,
+            "skills": [{"skillId": skill_id}],
+            "phases": _phases(),
+            "talents": [{"candidates": [{"rangeId": r, "description": d} for r, d in talents]}],
+        }
+    maa[up.BATTLE_DATA] = json.dumps(battle).encode()
+    gamedata[up.CHARACTER_TABLE] = json.dumps(chars).encode()
+    gamedata[up.SKILL_TABLE] = json.dumps(skills).encode()
+    return open_resources(fake.publish(MAA, maa), fake.publish(GAMEDATA, gamedata))
+
+
+def test_draft_and_evaluation_share_the_facing_rule_over_phases_skills_and_talents(facing_res):
+    copilot = reference(*((name, [4, 4], "Up") for name in FACING_CASES), ("新干员", [3, 3], "Up"))
+    assert symmetric_operators(facing_res, copilot) == {"塞雷娅"}
+    identifier = Identifier(facing_res)
+    for i, name in enumerate(FACING_CASES):
+        identity = identifier.identify([PanelText(Text(name, 0.99), Text(f"技能{i}", 0.99), 40, ())] * 3)
+        assert identifier.direction_free(identity, ()) is (name == "塞雷娅"), name

@@ -51,11 +51,31 @@ START_BUTTON_REGION = (1090, 632, 1270, 676)  # 开战前画面右下角按钮�
 PRE_BATTLE_CODE_REGION = (760, 78, 1060, 112)
 PRE_BATTLE_NAME_REGION = (760, 110, 1060, 150)
 FIELD_REGION = (160, 120, 1120, 600)  # 战场中央，避开四周的 HUD，用它的亮度判断暂停
-# 拖卡时左侧的信息面板
+# 拖卡时左侧的信息面板。名字行和技能名行按面板实际的位置读取（见 panel_regions）：PANEL_NAME_REGION、PANEL_SKILL_REGION
+# 是常见布局下的读取区域，也是找不到文字行时的退路。
 PANEL_NAME_REGION = (10, 180, 250, 212)  # 干员名
 PANEL_LEVEL_REGION = (58, 212, 125, 250)  # 干员名下方“LV”后面的等级
 PANEL_ELITE_REGION = (5, 205, 60, 255)  # 等级左边的精英化图标
 PANEL_SKILL_REGION = (88, 410, 440, 440)  # “技能”页签下的技能名
+# 有些视频的面板整体偏低、也略小：名字行的下沿在 y≈206（常见）、217 或 221，技能名行的下沿在 y≈432 或 424–426，
+# 固定区域只裁到名字的上半截。在下面的搜索范围里找文字行：上面是职业图标，下面是等级（名字）或技能标签（技能名），
+# 被搜索范围的上下边截断的行不算。
+PANEL_NAME_BAND = (10, 176, 250, 228)
+PANEL_SKILL_BAND = (88, 404, 440, 445)
+# 面板整体再低一些（下移 12–15 行）时，技能名行碰到 PANEL_SKILL_BAND 的下边被截断。这时往下多找一段：技能标签
+# （常见布局下约 438–454）比技能名亮、底色也可能是灰的，所以只认下沿不低于 _SKILL_LINE_LOWEST、高度不超过
+# _SKILL_LINE_TALLEST 的行（技能名约 13–15 行），其余的是标签，或者技能名和标签连在了一起。
+PANEL_SKILL_LOWER_BAND = (88, 404, 440, 465)
+_SKILL_LINE_LOWEST = 450
+_SKILL_LINE_TALLEST = 18
+# 技能名下面的技能标签（彩色底上的白字）比技能名亮：搜索范围碰到标签时，技能名的像素常常不到最亮处的 0.75，
+# 找技能名行时按 0.6 算文字像素。名字行按 0.6 算会把背景里的亮色连进来，仍按 _TEXT_RELATIVE。
+_SKILL_LINE_RELATIVE = 0.6
+# 读取区域相对文字行下沿向上、向下各取多少行；常见布局下正好是 PANEL_NAME_REGION、PANEL_SKILL_REGION
+_NAME_SPAN = (26, 6)
+_SKILL_SPAN = (22, 8)
+_LINE_GAP = 2  # 一行文字里最多隔着这么多行没有文字像素（例如“二”“三”的笔画之间）
+_LINE_HEIGHT = (10, 26)  # 一行文字的高度范围；名字约 17–20 行，技能名约 13–15 行
 PANEL_ICON_REGION = (0, 90, 110, 220)  # 信息面板左上角的图标：干员是职业图标，召唤物和关卡装置是召唤物图标
 REMAINING_REGION = (1060, 560, 1280, 594)  # 费用下方的“剩余可放置角色：N”
 # 编队界面每张干员卡底部的干员名：上排 7 张（最后一张是助战），下排 6 张（右边是“开始行动”）。
@@ -135,6 +155,9 @@ class Reading:
     cards: tuple[Card, ...] | None = None  # 待部署区的卡片，从左到右；只在常规机位读，没找到卡片时是空的
 
 
+Region = tuple[int, int, int, int]  # (x0, y0, x1, y1)
+
+
 @dataclass(frozen=True)
 class PanelText:
     """拖卡时左侧信息面板上读到的内容；读不出的项为 None。"""
@@ -143,21 +166,31 @@ class PanelText:
     skill: Text | None
     level: int | None
     elite: tuple[float, ...]  # 精英化图标与精英 0、1、2 各模板的匹配分（-1–1）
+    name_region: Region = PANEL_NAME_REGION  # 实际读名字的区域
+    skill_region: Region = PANEL_SKILL_REGION  # 实际读技能名的区域
 
 
-def _crop(frame: np.ndarray, region: tuple[int, int, int, int]) -> np.ndarray:
+def _crop(frame: np.ndarray, region: Region) -> np.ndarray:
     x0, y0, x1, y1 = region
     return frame[y0:y1, x0:x1]
 
 
-def leading_text(image: np.ndarray) -> np.ndarray | None:
-    """一块画面里从左边开始的第一段白色文字；找不到时返回 None。"""
+def _text_pixels(image: np.ndarray, relative: float = _TEXT_RELATIVE) -> np.ndarray | None:
+    """一块画面里白色文字的像素：不饱和、至少有其中最亮的不饱和像素的 relative 倍亮；没有不饱和的像素时返回 None。"""
     hsv = cv2.cvtColor(image, cv2.COLOR_BGR2HSV)
     grey = hsv[..., 1] <= _TEXT_SATURATION
     if not grey.any():
         return None
-    level = max(_TEXT_MIN_LEVEL, _TEXT_RELATIVE * float(hsv[..., 2][grey].max()))
-    cols = np.flatnonzero((grey & (hsv[..., 2] >= level)).sum(axis=0) >= 2)
+    level = max(_TEXT_MIN_LEVEL, relative * float(hsv[..., 2][grey].max()))
+    return grey & (hsv[..., 2] >= level)
+
+
+def leading_text(image: np.ndarray) -> np.ndarray | None:
+    """一块画面里从左边开始的第一段白色文字；找不到时返回 None。"""
+    pixels = _text_pixels(image)
+    if pixels is None:
+        return None
+    cols = np.flatnonzero(pixels.sum(axis=0) >= 2)
     if cols.size == 0:
         return None
     breaks = np.flatnonzero(np.diff(cols) > _TEXT_GAP)
@@ -165,6 +198,45 @@ def leading_text(image: np.ndarray) -> np.ndarray | None:
         if end - start + 1 >= _TEXT_MIN_WIDTH:
             return image[:, max(0, start - _TEXT_PAD) : end + 1 + _TEXT_PAD]
     return None
+
+
+def text_lines(frame: np.ndarray, band: Region, relative: float = _TEXT_RELATIVE) -> list[tuple[int, int]]:
+    """搜索范围 band 里完整的白色文字行，从上到下，每行是画面上的（上沿, 下沿）行号，含两端。
+    有文字像素的行（至少两个像素）相隔不超过 _LINE_GAP 行就连成一行；碰到搜索范围上下边的行可能被截断，
+    高度不在 _LINE_HEIGHT 范围里的不是一行字，都不算。"""
+    x0, y0, x1, y1 = band
+    pixels = _text_pixels(frame[y0:y1, x0:x1], relative)
+    if pixels is None:
+        return []
+    rows = np.flatnonzero(pixels.sum(axis=1) >= 2)
+    if rows.size == 0:
+        return []
+    breaks = np.flatnonzero(np.diff(rows) > _LINE_GAP + 1)
+    low, high = _LINE_HEIGHT
+    return [
+        (y0 + int(top), y0 + int(bottom))
+        for top, bottom in zip((rows[0], *rows[breaks + 1]), (*rows[breaks], rows[-1]), strict=True)
+        if top > 0 and bottom < y1 - y0 - 1 and low <= bottom - top + 1 <= high
+    ]
+
+
+def panel_regions(frame: np.ndarray) -> tuple[Region, Region]:
+    """信息面板上读名字和技能名的区域。名字取名字搜索范围里最下面的一行（紧挨着等级），技能名取技能名搜索范围里
+    最上面的一行（紧挨着页签），按行的下沿定区域；找不到时用常见布局下的固定区域。"""
+    names = text_lines(frame, PANEL_NAME_BAND)
+    skills = text_lines(frame, PANEL_SKILL_BAND, _SKILL_LINE_RELATIVE) or [
+        (top, bottom)
+        for top, bottom in text_lines(frame, PANEL_SKILL_LOWER_BAND, _SKILL_LINE_RELATIVE)
+        if bottom <= _SKILL_LINE_LOWEST and bottom - top + 1 <= _SKILL_LINE_TALLEST
+    ]
+    name, skill = PANEL_NAME_REGION, PANEL_SKILL_REGION
+    if names:
+        bottom = names[-1][1]
+        name = (name[0], bottom - _NAME_SPAN[0], name[2], bottom + _NAME_SPAN[1])
+    if skills:
+        bottom = skills[0][1]
+        skill = (skill[0], bottom - _SKILL_SPAN[0], skill[2], bottom + _SKILL_SPAN[1])
+    return name, skill
 
 
 def normalize_stage_code(text: str) -> str | None:
@@ -453,13 +525,16 @@ class ScreenReader:
         return text if text.text.strip() else None
 
     def panel(self, frame: np.ndarray) -> PanelText:
-        """拖卡时左侧信息面板上的干员名、技能名、等级和精英化图标。"""
+        """拖卡时左侧信息面板上的干员名、技能名、等级和精英化图标。名字和技能名按面板实际的位置读（见 panel_regions）。"""
         level = self._text(frame, PANEL_LEVEL_REGION)
+        name_region, skill_region = panel_regions(frame)
         return PanelText(
-            name=self._line(_widen_narrow(leading_text(_crop(frame, PANEL_NAME_REGION)))),
-            skill=self._line(leading_text(_crop(frame, PANEL_SKILL_REGION))),
+            name=self._line(_widen_narrow(leading_text(_crop(frame, name_region)))),
+            skill=self._line(leading_text(_crop(frame, skill_region))),
             level=int(level) if level is not None and level.isdigit() and len(level) <= 2 else None,
             elite=self._elite(frame),
+            name_region=name_region,
+            skill_region=skill_region,
         )
 
     def roster(self, frame: np.ndarray) -> tuple[Text, ...]:

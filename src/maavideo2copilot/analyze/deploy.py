@@ -40,8 +40,6 @@ from maavideo2copilot.analyze.ocr import Text
 from maavideo2copilot.analyze.screen import (
     COST_REGION,
     PANEL_LEVEL_REGION,
-    PANEL_NAME_REGION,
-    PANEL_SKILL_REGION,
     REMAINING_REGION,
     Card,
     PanelText,
@@ -85,9 +83,11 @@ _DROP_CANDIDATES = 5
 _DROP_ONLY = 0.85  # 只有放下时刻的画面变化时，格子候选的把握合计；低于草稿的待确认阈值，格子列为待确认项
 _PATCH = 0.3  # 比较格子变化的范围：格心左右各取相邻格心间距的这么多倍，向上取两倍（单位立在格子上方）
 NO_DIRECTION_UI_NOTE = "没找到朝向选择 UI：这是部署前最后一张侧视机位画面，朝向需要对照视频确认"
+NO_DIRECTION_UI_FREE_NOTE = "没找到朝向选择 UI：这是部署前最后一张侧视机位画面"
 NO_DIRECTION_UI_UNIT_NOTE = (
     "部署前没有朝向选择界面：这是部署前最后一张侧视机位画面；召唤物和关卡装置没有朝向选择时朝向写“无”"
 )
+FREE_DIRECTION_NOTE = "这名干员的攻击范围在四个方向旋转下完全相同，技能和天赋也和朝向无关，朝向不影响执行，不用确认"
 _KIND_NAMES = {UnitKind.OPERATOR: "干员", UnitKind.SUMMON: "召唤物", UnitKind.DEVICE: "关卡装置"}
 
 
@@ -543,7 +543,7 @@ class DeployFinder:
             return None
         index, text = panels[identity.shown]
         img = self.video.frame(index)
-        for region in (PANEL_NAME_REGION, PANEL_LEVEL_REGION, PANEL_SKILL_REGION):
+        for region in (text.name_region, PANEL_LEVEL_REGION, text.skill_region):
             img = evidence.mark_region(img, region)
         path = evidence.save(self.out_dir, f"deploy-{number:02d}-panel.jpg", img)
 
@@ -661,7 +661,8 @@ class DeployFinder:
         directional = bool(identity.name) and any(
             u.directional and u.name == identity.name[0].value and u.kind in kinds for u in units
         )
-        direction, direction_evidence = self._direction(w, run, ui_center, top, identity, directional, number)
+        free = self.identifier.direction_free(identity, self.roster)
+        direction, direction_evidence = self._direction(w, run, ui_center, top, identity, directional, free, number)
 
         confirmations = [
             *(["检测器在格子上看到了单位"] if detected else []),
@@ -707,6 +708,7 @@ class DeployFinder:
             role=identity.role,
             direction_ui=bool(run),
             signals=signals,
+            direction_free=free,
         )
         name = identity.name[0].value if identity.name else "未定"
         what = "/".join(_KIND_NAMES[c.value] for c in identity.kind)
@@ -864,19 +866,25 @@ class DeployFinder:
         tile: Tile | None,
         identity: Identity,
         directional: bool,
+        free: bool,
         number: int,
     ) -> tuple[tuple[Candidate[Direction], ...], Evidence | None]:
         """朝向的候选和证据图。参考帧是朝向选择 UI 最后一段出现的第一帧，之后这一段里的各帧用来找选定的方向。
         箭头围绕格心统计；还没有格子时围绕菱形中心。没找到朝向选择 UI 时没有候选，证据图是骤降前最后一张侧视机位画面：
-        确定是攻击范围不随朝向变化的召唤物或关卡装置时说明“没有朝向选择界面”，其余（干员、类别未定、directional
-        即攻击范围随朝向变化的单位）说明“没找到”，朝向要对照视频确认。"""
+        确定是攻击范围不随朝向变化的召唤物或关卡装置时说明“没有朝向选择界面”，朝向不影响执行的干员（free）说明朝向
+        不影响执行，其余（干员、类别未定、directional 即攻击范围随朝向变化的单位）说明“没找到”，朝向要对照视频确认。"""
         if not run:
             if w.side_frame is None:
                 return (), None
             index, frame = w.side_frame
             path = evidence.save(self.out_dir, f"deploy-{number:02d}-direction.jpg", frame)
             certain_unit = not identity.operator and len(identity.kind) == 1 and not directional
-            note = NO_DIRECTION_UI_UNIT_NOTE if certain_unit else NO_DIRECTION_UI_NOTE
+            if certain_unit:
+                note = NO_DIRECTION_UI_UNIT_NOTE
+            elif free:
+                note = f"{NO_DIRECTION_UI_FREE_NOTE}；{FREE_DIRECTION_NOTE}"
+            else:
+                note = NO_DIRECTION_UI_NOTE
             return (), Evidence(path, note, self.video.time(index))
         indices = [i for i, _ in run[1:]]
         center = self.geo.side.get(tile, ui_center)
@@ -888,7 +896,8 @@ class DeployFinder:
         top = result.candidates[0].value if result.candidates else None
         img = evidence.draw_direction(w.ui_frames[shown], center, DEFAULT_DIRECTION_THRESHOLDS.ring, result, top)
         path = evidence.save(self.out_dir, f"deploy-{number:02d}-direction.jpg", img)
-        return result.candidates, Evidence(path, _direction_note(result, bool(ranges)), self.video.time(shown))
+        note = _direction_note(result, bool(ranges)) + (f"；{FREE_DIRECTION_NOTE}" if free else "")
+        return result.candidates, Evidence(path, note, self.video.time(shown))
 
 
 def _direction_note(result: DirectionJudgement, ranges: bool) -> str:

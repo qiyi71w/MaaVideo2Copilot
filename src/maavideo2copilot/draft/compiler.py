@@ -39,14 +39,33 @@ T = TypeVar("T")
 
 
 @dataclass(frozen=True)
-class Thresholds:
-    """判定待确认项的阈值。"""
+class Threshold:
+    """一组待确认阈值。"""
 
     min_confidence: float = 0.9  # 最高把握低于它时待确认
     min_margin: float = 0.2  # 最高与次高把握之差低于它时待确认
 
 
+@dataclass(frozen=True)
+class Thresholds:
+    """判定待确认项的阈值：干员名、几技能、格子、朝向各一组，在校准集上定（见 docs/draft.md）；关卡、职业 role 和
+    单位类别用 other。
+
+    校准集上（工单 07，按最终代码扫描；差距阈值 0.2）：干员名受影响的 95 项最高候选都对、把握都在 0.937 以上，0.95
+    会多问 6 项，保持 0.9；几技能 75 项都对，最低的两项是 0.709 和 0.833，放到 0.7；格子最高候选错的项把握最高
+    0.833，0.85 和 0.9 都没有静默错误，阈值还要高于 deploy._DROP_ONLY 和 deploy._DETECTOR_ONLY（都是 0.85），
+    保持 0.9；朝向最高候选错的项把握最高 0.802（鼠标指针停在菱形的另一个角上），放到 0.85。最高候选错的各项和
+    次高的差距大多在 0.2 以上，差距帮不上忙，各字段都保持 0.2。"""
+
+    name: Threshold = Threshold(min_confidence=0.9, min_margin=0.2)
+    skill: Threshold = Threshold(min_confidence=0.7, min_margin=0.2)
+    location: Threshold = Threshold(min_confidence=0.9, min_margin=0.2)
+    direction: Threshold = Threshold(min_confidence=0.85, min_margin=0.2)
+    other: Threshold = Threshold(min_confidence=0.9, min_margin=0.2)
+
+
 DEFAULT_THRESHOLDS = Thresholds()
+FREE_DIRECTION = Direction.RIGHT  # 朝向不影响执行、又没有朝向候选时写的朝向：拖卡时攻击范围的预览默认朝右
 
 TOOL_MARK = "由工具生成（MaaVideo2Copilot）"
 REDEPLOY_REASON = "同一名干员离场后再次部署；里程碑 1 不生成撤退动作"
@@ -100,7 +119,7 @@ def _shown(value: Decimal) -> str:
     return f"{value.normalize():f}"
 
 
-def uncertainty(candidates: tuple[Candidate[Any], ...], thresholds: Thresholds) -> list[str]:
+def uncertainty(candidates: tuple[Candidate[Any], ...], threshold: Threshold) -> list[str]:
     """候选为什么拿不准；拿得准时返回空列表。"""
     ranked = _ranked(candidates)
     if not ranked:
@@ -108,7 +127,7 @@ def uncertainty(candidates: tuple[Candidate[Any], ...], thresholds: Thresholds) 
     reasons = []
     top = _decimal(ranked[0].confidence)
     second = _decimal(ranked[1].confidence) if len(ranked) > 1 else Decimal(0)
-    min_confidence, min_margin = _decimal(thresholds.min_confidence), _decimal(thresholds.min_margin)
+    min_confidence, min_margin = _decimal(threshold.min_confidence), _decimal(threshold.min_margin)
     if top < min_confidence:
         reasons.append(f"最高把握 {_shown(top)} 低于 {_shown(min_confidence)}")
     if top - second < min_margin:
@@ -130,8 +149,7 @@ def _details(source: Source) -> str:
 
 
 class _Builder:
-    def __init__(self, thresholds: Thresholds):
-        self.thresholds = thresholds
+    def __init__(self):
         self.pending: list[PendingJSON] = []
 
     def add(
@@ -159,15 +177,16 @@ class _Builder:
         pointer: str,
         candidates: tuple[Candidate[Any], ...],
         evidence: tuple[Evidence, ...],
+        threshold: Threshold,
         extra_reasons: tuple[str, ...] = (),
         extra_values: tuple[Any, ...] = (),
     ) -> Any:
         """返回字段应填的值（把握最高的候选，没有候选时为 None）；需要确认时登记待确认项。
 
-        extra_values 是工具没有给出把握程度的补充候选，排在识别出的候选之后。
+        threshold 是这个字段的待确认阈值；extra_values 是工具没有给出把握程度的补充候选，排在识别出的候选之后。
         """
         ranked = _ranked(candidates)
-        reasons = [*extra_reasons, *uncertainty(candidates, self.thresholds)]
+        reasons = [*extra_reasons, *uncertainty(candidates, threshold)]
         if reasons:
             listed: list[CandidateJSON] = [{"value": _json_value(c.value), "confidence": c.confidence} for c in ranked]
             seen = [c["value"] for c in listed]
@@ -211,8 +230,8 @@ def compile_draft(
 ) -> DraftJSON:
     """编译草稿。resources 是本次实际使用的两个上游的完整 SHA，
     minimum_required 取自该 MAA 提交的作业协议（见 protocol.load_protocol）。"""
-    b = _Builder(thresholds)
-    stage_name = b.field("/stage_name", obs.stage.candidates, obs.stage.evidence)
+    b = _Builder()
+    stage_name = b.field("/stage_name", obs.stage.candidates, obs.stage.evidence, thresholds.other)
 
     # 动作序列：(视频时间, 先后次序, 动作, 证据, 部署事件)。同一时刻部署在倍速切换之前。
     timeline: list[tuple[float, int, dict[str, Any], tuple[Evidence, ...], DeployEvent | None]] = []
@@ -245,24 +264,30 @@ def compile_draft(
                 f"{where}/name",
                 event.name,
                 event.evidence,
+                thresholds.name,
                 extra_reasons=(NOT_IN_ROSTER_REASON,),
                 extra_values=tuple(n for n in obs.roster if n not in deployed),
             )
         else:
-            name = b.field(f"{where}/name", event.name, event.evidence)
+            name = b.field(f"{where}/name", event.name, event.evidence, thresholds.name)
         action["name"] = name
         kind = _ranked(event.kind)[0].value if event.kind else UnitKind.OPERATOR
         unit_kinds[index] = kind.value
-        unsure = bool(event.kind) and bool(uncertainty(event.kind, thresholds))
+        unsure = bool(event.kind) and bool(uncertainty(event.kind, thresholds.other))
         if unsure:
             unsure_at.add(index)
             b.category(where, name, event)
         if kind == UnitKind.OPERATOR and name in unit_names:
             # 同名冲突：干员一边写职业 role，MAA 选卡时按职业排除同名的召唤物和装置。
-            action["role"] = b.field(f"{where}/role", event.role, event.evidence)
-        action["location"] = b.field(f"{where}/location", event.location, event.evidence)
-        if event.direction_ui or kind == UnitKind.OPERATOR and not unsure:
-            action["direction"] = b.field(f"{where}/direction", event.direction, event.evidence)
+            action["role"] = b.field(f"{where}/role", event.role, event.evidence, thresholds.other)
+        action["location"] = b.field(f"{where}/location", event.location, event.evidence, thresholds.location)
+        named = Flag.NOT_IN_ROSTER not in event.flags and not uncertainty(event.name, thresholds.name)
+        if event.direction_free and named and not unsure:
+            # 朝向不影响执行的干员（Identifier.direction_free）：写最可能的朝向，不列待确认项。名字或类别还要确认时，换成别的单位
+            # 朝向可能就有影响，仍按下面的规则判断。
+            action["direction"] = _json_value(_ranked(event.direction)[0].value if event.direction else FREE_DIRECTION)
+        elif event.direction_ui or kind == UnitKind.OPERATOR and not unsure:
+            action["direction"] = b.field(f"{where}/direction", event.direction, event.evidence, thresholds.direction)
         elif unsure:
             kinds = {c.value for c in event.kind}
             same_name = [u for u in obs.units if u.name == name and u.kind in kinds]
@@ -274,13 +299,19 @@ def compile_draft(
             else:
                 reasons, values = (CATEGORY_DIRECTION_REASON,), (NO_DIRECTION,)
             action["direction"] = b.field(
-                f"{where}/direction", event.direction, event.evidence, extra_reasons=reasons, extra_values=values
+                f"{where}/direction",
+                event.direction,
+                event.evidence,
+                thresholds.direction,
+                extra_reasons=reasons,
+                extra_values=values,
             )
         elif any(u.directional for u in obs.units if u.name == name and u.kind == kind):
             action["direction"] = b.field(
                 f"{where}/direction",
                 event.direction,
                 event.evidence,
+                thresholds.direction,
                 extra_reasons=(UNIT_DIRECTION_REASON,),
                 extra_values=tuple(Direction),
             )
@@ -308,7 +339,7 @@ def compile_draft(
 
     opers = []
     for i, (name, event) in enumerate(first_deploy.items()):
-        skill = b.field(f"/opers/{i}/skill", event.skill, event.evidence)
+        skill = b.field(f"/opers/{i}/skill", event.skill, event.evidence, thresholds.skill)
         if skill == 0:
             # 没有技能的干员：几技能和技能用法都写 0（协议的默认值），不列待确认项
             opers.append({"name": name, "skill": 0, "skill_usage": 0, GENERATED: True})

@@ -14,6 +14,7 @@ from maavideo2copilot.resources.data import (
     TokenCard,
     TokenInst,
     open_resources,
+    range_turns,
 )
 from maavideo2copilot.resources.errors import ResourceError, UnknownOperator
 from maavideo2copilot.resources.upstream import GAMEDATA, MAA, UPSTREAMS, GitHub, Upstream
@@ -42,4 +43,5 @@ __all__ = [
     "UpstreamStatus",
     "default_cache_dir",
     "open_resources",
+    "range_turns",
 ]

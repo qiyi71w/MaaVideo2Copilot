@@ -129,7 +129,8 @@ def test_skill_name_is_matched_only_within_the_operators_own_skills():
 
 
 def test_misread_skill_name_becomes_pending_with_the_right_number_among_candidates():
-    identity = identify("冻河", "冰河之")
+    # 只读出“冰河之息”的一半：把握 0.99 × 0.5，低于几技能的阈值
+    identity = identify("冻河", "冰之")
     draft = compile_one(identity)
     [item] = pending_at(draft, "/opers/0/skill")
     assert 1 in [c["value"] for c in item["candidates"]]

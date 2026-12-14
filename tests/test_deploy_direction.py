@@ -7,6 +7,7 @@ import pytest
 from maavideo2copilot.analyze.deploy import DeployFinder, Sample, StageGeometry
 from maavideo2copilot.analyze.detector import Box
 from maavideo2copilot.analyze.direction import arrow_scores, judge_direction, range_scores, rotate
+from maavideo2copilot.analyze.direction_ui import find_direction_ui
 from maavideo2copilot.analyze.identity import Identifier
 from maavideo2copilot.analyze.ocr import Text
 from maavideo2copilot.analyze.screen import PanelText, Screen
@@ -115,13 +116,18 @@ def compile_direction(direction):
         direction=direction,
         evidence=evidence,
     )
+    return compile_event(event)
+
+
+def compile_event(event):
+    """一次部署经过草稿编译器，返回 (作业里的朝向, 朝向的待确认项或 None)。"""
     observation = DeploymentObservation(
         source=Source("sample.mp4"),
         battle=TimeSpan(12.0, 104.0),
-        stage=Estimate((Candidate("act56side_ex04", 1.0),), evidence),
+        stage=Estimate((Candidate("act56side_ex04", 1.0),), event.evidence),
         difficulty=DifficultyDecision(Difficulty.RAID, DifficultyBasis.RAID_BUTTON),
         roster=(),
-        initial_speed=SpeedState(1, evidence),
+        initial_speed=SpeedState(1, event.evidence),
         speed_toggles=(),
         deployments=(event,),
         battle_end=Evidence("battle-end.jpg", "结算", 104.0),
@@ -189,6 +195,111 @@ def test_arrow_never_chosen_becomes_pending_without_candidates():
     direction, pending = compile_direction(result.candidates)
     assert direction is None
     assert pending is not None and pending["candidates"] == []
+
+
+def with_floor(img: np.ndarray) -> np.ndarray:
+    """菱形左半边铺上中等亮度的地面（取消提示的黑底要压在比它亮的画面上才看得出是新出现的）。"""
+    img = img.copy()
+    cx, cy = CENTER
+    img[round(cy) - 150 : round(cy) + 60, round(cx) - 230 : round(cx) - 40] = 120
+    return img
+
+
+def with_prompt(img: np.ndarray, box, glow: bool = False) -> np.ndarray:
+    """“拖回中心区域取消”提示：近黑底，上面是白色文字（这里画成横线）；glow 时提示外面还有一圈没排除掉的亮边。"""
+    img = img.copy()
+    x0, y0, x1, y1 = box
+    if glow:
+        cv2.rectangle(img, (x0 - 12, y0 - 12), (x1 + 12, y1 + 12), WHITE, 3)
+    img[y0:y1, x0:x1] = 0
+    for y in range(y0 + 3, y1 - 2, 5):
+        cv2.line(img, (x0 + 4, y), (x1 - 4, y), WHITE, 2)
+    return img
+
+
+# 菱形左角左上方、落在 Left 扇区里的取消提示；位置按 99560 蓝毒那次部署（提示外接框相对格心约 x -230…-77、y -152…-5）
+LEFT_CORNER_PROMPT = (round(CENTER[0]) - 220, round(CENTER[1]) - 90, round(CENTER[0]) - 80, round(CENTER[1]) + 10)
+# 菱形左上方的取消提示（112109 维什戴尔那次部署：选的是 Left，提示在左角上方）
+UPPER_LEFT_PROMPT = (round(CENTER[0]) - 200, round(CENTER[1]) - 115, round(CENTER[0]) - 70, round(CENTER[1]) - 85)
+
+
+def test_cancel_prompt_next_to_the_left_corner_is_not_read_as_left():
+    # 选的是 Up，箭头只有一部分落在扇区里；方向选定后左角旁边出现取消提示，提示里的白字比 Up 箭头多得多。
+    # 不排除提示时会读成把握很高的 Left（99560 蓝毒那次部署的 Left 520、Up 134）
+    ref = with_floor(reference())
+    frame = with_prompt(with_arrow(ref, UP, scale=0.4), LEFT_CORNER_PROMPT)
+    result = judge_direction(ref, [frame] * 4, CENTER, TILE, SIDE, ())
+    assert result.candidates[0] == Candidate(UP, 1.0)
+    assert compile_direction(result.candidates) == (UP.value, None)
+
+
+def test_left_arrow_is_still_read_with_the_cancel_prompt_above_it():
+    ref = with_floor(reference())
+    frame = with_prompt(with_arrow(ref, LEFT), UPPER_LEFT_PROMPT)
+    result = judge_direction(ref, [frame] * 4, CENTER, TILE, SIDE, ())
+    assert result.candidates == (Candidate(LEFT, 1.0),)
+    assert compile_direction(result.candidates) == (LEFT.value, None)
+
+
+def test_left_evidence_hugging_the_cancel_prompt_is_capped_and_pending():
+    # 提示外面一圈亮边没被排除，Left 扇区的新增像素几乎都贴着提示；真正的 Up 箭头被盖住了一大半
+    ref = with_floor(reference())
+    frame = with_prompt(with_arrow(ref, UP, scale=0.4), LEFT_CORNER_PROMPT, glow=True)
+    result = judge_direction(ref, [frame] * 4, CENTER, TILE, SIDE, ())
+    assert result.candidates[0].value == LEFT
+    assert result.candidates[0].confidence <= 0.5
+    _, pending = compile_direction(result.candidates)
+    assert pending is not None and UP.value in {c["value"] for c in pending["candidates"]}
+
+
+def test_frames_before_the_cancel_prompt_appears_are_not_votes():
+    # 选定方向之前，鼠标指针停在菱形下方，新增的亮白像素也够得上“已选定”；选定 Left 时左上方出现取消提示。
+    # 不管提示出现以前的帧，否则 8 帧对 1 帧会读成把握很高的 Down（111215 第 2 次部署就是这样）
+    ref = with_floor(reference())
+    cursor = with_arrow(ref, DOWN, scale=0.6)
+    chosen = with_prompt(with_arrow(ref, LEFT), UPPER_LEFT_PROMPT)
+    result = judge_direction(ref, [cursor] * 8 + [chosen], CENTER, TILE, SIDE, ())
+    assert result.candidates == (Candidate(LEFT, 1.0),)
+    assert result.chosen == (8,)
+    # 一直没检出提示（例如提示在画面外）：照常用全部帧
+    unprompted = judge_direction(ref, [with_arrow(ref, LEFT)] * 3, CENTER, TILE, SIDE, ())
+    assert unprompted.candidates == (Candidate(LEFT, 1.0),)
+
+
+def test_darkening_away_from_the_left_corner_or_only_for_a_moment_does_not_start_the_vote():
+    # 选定之前，画面右上角一块变暗（远离菱形）一直都在，第 3 帧菱形左上方还闪过一下像提示的暗块；都不算选定了方向，
+    # 只有持续到最后的提示才算。否则会从第 0 帧起投票，读成把握很高的 Down（07 评审 S-07-I2）
+    ref = with_floor(reference())
+    ref[40:80, 1050:1090] = 120
+    cursor = with_arrow(ref, DOWN, scale=0.6)
+    cursor[40:80, 1050:1090] = 0
+    flash = with_prompt(cursor, UPPER_LEFT_PROMPT)
+    chosen = with_prompt(with_arrow(ref, LEFT), UPPER_LEFT_PROMPT)
+    frames = [cursor] * 2 + [flash] + [cursor] * 5 + [chosen] * 2
+    result = judge_direction(ref, frames, CENTER, TILE, SIDE, ())
+    assert result.chosen == (8, 9)
+    assert compile_direction(result.candidates) == (LEFT.value, None)
+
+
+@pytest.mark.parametrize(
+    ("size", "found"),
+    [
+        ((340, 280), True),  # 原型视频上的常见尺寸
+        ((434, 432), True),  # 离镜头近的格子、选定方向以后（99560 蓝毒放在 [7,7]）
+        ((290, 438), False),  # 一样高但窄得多：不是菱形
+        ((434, 460), False),  # 超出上限
+    ],
+)
+def test_direction_ui_size_limits(size, found):
+    w, h = size
+    cx, cy = 640, 360
+    img = canvas()
+    diamond = np.array([(cx + w // 2, cy), (cx, cy - h // 2), (cx - w // 2, cy), (cx, cy + h // 2)], np.int32)
+    cv2.polylines(img, [diamond], True, WHITE, 2)
+    ui = find_direction_ui(img)
+    assert (ui is not None) == found
+    if found:
+        assert abs(ui.center[0] - cx) < 3 and abs(ui.center[1] - cy) < 3
 
 
 def test_default_range_preview_while_dragging_is_not_a_chosen_frame():
@@ -337,9 +448,10 @@ def detector(frame):
     return [Box(round(x) - 30, round(y) + 20, 60, 60, 0.9)]
 
 
-def find_deployment(tmp_path, diamond: bool = True) -> DeployEvent:
+def find_deployment(tmp_path, diamond: bool = True, reader=None, catalog=None) -> DeployEvent:
     geometry = StageGeometry([[{"buildableType": 2}] * 11 for _ in range(9)], SIDE, SIDE)
-    finder = DeployFinder(FakeVideo(diamond), FakeReader(), detector, geometry, tmp_path, Identifier(Catalog()), ())
+    identifier = Identifier(catalog or Catalog())
+    finder = DeployFinder(FakeVideo(diamond), reader or FakeReader(), detector, geometry, tmp_path, identifier, ())
     samples = [
         Sample(i, i / FPS, Screen.BATTLE_SIDE if DRAG <= i < LANDED else Screen.BATTLE, 20 if i < LANDED else 5)
         for i in range(0, FRAMES, 2)
@@ -397,3 +509,68 @@ def test_second_deployment_of_the_same_operator_is_flagged_as_redeploy(tmp_path)
     assert first.name[0].value == second.name[0].value == "冻河"
     assert Flag.REDEPLOY not in first.flags
     assert Flag.REDEPLOY in second.flags
+
+
+# 攻击范围旋转对称的干员（例如重装的 0-1、术师的 x-1）：合成数据里各精英阶段都是自己和上下左右四格。
+CROSS = ((0, 0), (1, 0), (-1, 0), (0, 1), (0, -1))
+
+
+class SymmetricCatalog(Catalog):
+    """塞雷娅：各精英阶段的攻击范围旋转对称；facing 表示技能或天赋和朝向有关（改用的范围不对称、说明里有方向）。"""
+
+    def __init__(self, facing=False):
+        self.facing = facing
+
+    def operator_names(self):
+        return ["塞雷娅"]
+
+    def operators(self, name):
+        return [Operator("char_s", "塞雷娅", "RANGED", "TANK", ("cross",) * 3)] if name == "塞雷娅" else []
+
+    def attack_range(self, range_id):
+        return {"cross": CROSS, **RANGES}[range_id]
+
+    def skills_use_facing(self, char_id):
+        return self.facing
+
+
+def symmetric_panels(name="塞雷娅", score=0.99):
+    return [PanelText(Text(name, score), Text("寒潮", 0.99), 85, ())] * 3
+
+
+class SymmetricReader(FakeReader):
+    def panel(self, frame):
+        return symmetric_panels()[0]
+
+
+def test_rotation_symmetric_operator_is_not_asked_for_a_direction(tmp_path):
+    # 没找到朝向选择 UI，朝向没有候选：干员的攻击范围旋转对称，朝向不影响执行，写 Right，不列待确认项
+    event = find_deployment(tmp_path, diamond=False, reader=SymmetricReader(), catalog=SymmetricCatalog())
+    assert event.direction == () and event.direction_free
+    shot = next(e for e in event.evidence if e.image == "deploy-01-direction.jpg")
+    assert "旋转下完全相同" in shot.note
+    assert compile_event(event) == (RIGHT.value, None)
+    # 找到了朝向选择 UI：写箭头指的方向
+    (tmp_path / "ui").mkdir()
+    event = find_deployment(tmp_path / "ui", reader=SymmetricReader(), catalog=SymmetricCatalog())
+    assert event.direction_free and compile_event(event) == (UP.value, None)
+
+
+def test_a_skill_or_talent_that_uses_facing_makes_the_direction_matter(tmp_path):
+    identifier = Identifier(SymmetricCatalog(facing=True))
+    assert not identifier.direction_free(identifier.identify(symmetric_panels()), ())
+    # 读不出朝向时照常列为待确认项，证据说明里不说“朝向不影响执行”
+    event = find_deployment(tmp_path, diamond=False, reader=SymmetricReader(), catalog=SymmetricCatalog(facing=True))
+    assert not event.direction_free
+    shot = next(e for e in event.evidence if e.image == "deploy-01-direction.jpg")
+    assert "朝向不影响执行" not in shot.note
+    assert compile_event(event)[1] is not None
+
+
+def test_an_operator_that_is_not_settled_is_never_direction_free():
+    identifier = Identifier(SymmetricCatalog())
+    assert not identifier.direction_free(identifier.identify(symmetric_panels("塞雷", 0.6)), ())
+    # 拍到了编队界面、干员不在编队名单里：名字要确认，朝向也要问
+    assert not identifier.direction_free(identifier.identify(symmetric_panels()), ("冻河",))
+    # 冻河的攻击范围不对称
+    assert not Identifier(Catalog()).direction_free(Identifier(Catalog()).identify(symmetric_panels("冻河")), ())
