@@ -24,6 +24,7 @@ from maavideo2copilot.observation import (
     Estimate,
     Evidence,
     Flag,
+    GameClock,
     PossibleCut,
     SkillEvent,
     SkillInfo,
@@ -148,6 +149,24 @@ def test_speed_actions_sit_where_toggles_happen_and_skill_daemon_is_last():
         ("SpeedUp", None),
         ("SkillDaemon", None),
     ]
+
+
+def test_each_action_has_its_video_time_and_game_clock_outside_the_copilot():
+    # 12–16 秒 1 倍速，16 秒起 2 倍速（相邻两帧的中点切换）
+    game = GameClock((12.0, 20.0, 104.0), (1.0, 2.0, 2.0), scale=1.0, ratio=1.01, increments=80, seconds=75.0)
+    obs = replace(observe([deploy(18.0, "塔露拉")], toggles=(20.0,)), game_clock=game)
+    draft = compile_(obs)
+    assert draft["action_times"] == [
+        {"video_time": 18.0, "game_time": 8.0},
+        {"video_time": 20.0, "game_time": 12.0},
+        {"video_time": 104.0, "game_time": 180.0},
+    ]
+    assert draft["game_clock"] == {"scale": 1.0, "ratio": 1.01, "increments": 80, "seconds": 75.0}
+    # 游戏时钟不写进作业（ADR-0002）
+    assert "game_time" not in json.dumps(draft["copilot"])
+    without = compile_(observe([deploy(18.0, "塔露拉")]))
+    assert [t["game_time"] for t in without["action_times"]] == [None, None]
+    assert without["game_clock"] is None
 
 
 def test_deploy_actions_follow_deploy_time_not_input_order():

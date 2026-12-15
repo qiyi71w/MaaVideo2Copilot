@@ -176,6 +176,57 @@ def test_battle_information_and_resource_versions(page, draft):
     assert page.images["battle"] == ["pre-battle.jpg"]
 
 
+def render(tmp_path, draft) -> Page:
+    write_report(tmp_path, draft)
+    return Page((tmp_path / REPORT_FILE).read_text("utf-8"))
+
+
+def test_timeline_shows_game_clock_and_video_time(tmp_path, draft):
+    count = len(draft["copilot"]["actions"])
+    draft["action_times"] = [{"video_time": 20.0 + i, "game_time": 2.0 * i} for i in range(count)]
+    draft["action_times"][-1]["game_time"] = None  # 没有游戏时钟读数的只写视频时间
+    draft["unit_events"] = [
+        {
+            "id": "e1",
+            "kind": "select",
+            "pointer": "/actions/1",
+            "unit": "/actions/0",
+            "video_time": 20.5,
+            "game_time": 1.0,
+            "ready": None,
+            "released": None,
+            "trigger": None,
+            "gives_cost": None,
+            "message": "点开了这名场上单位，没有放技能",
+            "evidence": [],
+        }
+    ]
+    draft["departures"] = [
+        {
+            "id": "l1",
+            "unit": "/actions/0",
+            "pointer": "/actions/2",
+            "video_time": 21.5,
+            "game_time": 3.0,
+            "reason": "defeated",
+            "message": "离场（被击倒）",
+            "evidence": [],
+        }
+    ]
+    draft["game_clock"] = {"scale": 1.0, "ratio": 1.01, "increments": 80, "seconds": 75.0}
+    page = render(tmp_path, draft)
+    assert page.classes["a2", "when"] == "游戏时钟 0:02.0视频时间 0:21.0"
+    assert page.classes[f"a{count}", "when"] == f"视频时间 0:{19 + count:02d}.0"
+    assert page.classes["e1", "when"] == "游戏时钟 0:01.0视频时间 0:20.5"
+    assert page.classes["l1", "when"] == "游戏时钟 0:03.0视频时间 0:21.5"
+    info = page.text["battle"]
+    assert "游戏时钟" in info and "80 次回费" in info and "1.01 倍" in info and "没有后期变速" in info
+    draft["game_clock"] = {"scale": 1.52, "ratio": 1.52, "increments": 80, "seconds": 75.0}
+    assert "已按 1.52 倍换算" in render(tmp_path, draft).text["battle"]
+    draft["game_clock"] = {"scale": 1.0, "ratio": None, "increments": 6, "seconds": 5.0}
+    assert "没有用费用回复核对" in render(tmp_path, draft).text["battle"]
+
+
 def test_difficulty_without_pre_battle_screen_shows_its_basis_and_no_image(tmp_path, draft):
     draft["copilot"]["difficulty"] = 1
     draft["difficulty_basis"] = {"note": "没有拍到开战前画面，按普通", "evidence": []}

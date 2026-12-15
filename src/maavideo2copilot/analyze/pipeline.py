@@ -1,5 +1,5 @@
 """analyze 的流水线：视频输入 → 画面状态与 HUD → 视频准入（对局切分、开局、跳剪）→ 关卡 → 难度 → 倍速 → 编队名单
-→ 移镜 → 部署 → 部署观测 → 草稿。"""
+→ 移镜 → 部署 → 后续证据、技能、撤退与离场 → 游戏时钟 → 部署观测 → 草稿。"""
 
 import functools
 import itertools
@@ -20,12 +20,21 @@ from maavideo2copilot.analyze.admission import (
     SuspectedCut,
     admit,
     clock,
+    mark_pauses,
     opening_titles,
     seconds,
     split_battles,
 )
 from maavideo2copilot.analyze.deploy import CameraSegment, DeployFinder, Sample, StageGeometry
 from maavideo2copilot.analyze.detector import OperatorDetector
+from maavideo2copilot.analyze.gameclock import (
+    check_clock,
+    clock_frames,
+    cost_steps,
+    game_clock,
+    scale_for,
+    source_spans,
+)
 from maavideo2copilot.analyze.identity import Identifier
 from maavideo2copilot.analyze.leave import LeaveFinder
 from maavideo2copilot.analyze.ocr import TextRecognizer
@@ -576,6 +585,27 @@ def analyze(
             f"{clock(unsettled.time)} 以后常规机位的画面和之前的视角对不上，又一直没有稳定成新的视角，判断不了镜头有没有"
             "移动，这以后部署的格子无从换算"
         )
+    # 游戏时钟：按画面状态重建，再在只有自然回费的区间里核对，比例中途变了的不受支持（见 gameclock.py）
+    marked = mark_pauses(admission_frames(samples), chosen)[chosen.first : stop]
+    states = [
+        (s.time, f.screen, s.reading.speed.active if s.reading.speed else None)
+        for s, f in zip(battle_samples, marked, strict=True)
+    ]
+    frames = clock_frames(states, initial_speed.speed, [t.video_time for t in toggles])
+    base = game_clock(frames)
+    spans = source_spans(
+        deployments, selects, skill_events, retreats, departures, unread, stage.level.cost_devices, end.time
+    )
+    costs = [(s.time, s.cost) for s in scanned if s.cost is not None]
+    check = check_clock(cost_steps(costs, base, stage.level.cost, spans), base, stage.level.cost)
+    if check.changed is not None:
+        raise UnsupportedVideo(check.changed)
+    scale = scale_for(check)
+    if check.ratio is None:
+        _progress(f"游戏时钟：只有自然回费的区间不够（{check.increments} 次回费），没有核对")
+    else:
+        how = f"按 {scale:.2f} 倍换算" if scale != 1 else "看作没有后期变速"
+        _progress(f"游戏时钟：只有自然回费的区间里 {check.increments} 次回费，比例 {check.ratio:.3f}，{how}")
     by_index = {s.index: s for s in samples}
     camera_moves = tuple(
         _camera_move(video, out_dir, by_index, n, move, segment.shift is not None)
@@ -604,6 +634,7 @@ def analyze(
         skill_unread=tuple(unread),
         retreats=tuple(retreats),
         departures=tuple(departures),
+        game_clock=game_clock(frames, scale, check),
     )
     draft = compile_draft(observation, resources.versions, load_protocol(resources).minimum_required)
     (out_dir / DRAFT_FILE).write_text(json.dumps(draft, ensure_ascii=False, indent=2) + "\n", "utf-8")

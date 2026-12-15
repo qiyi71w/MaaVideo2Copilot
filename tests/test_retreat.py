@@ -211,6 +211,7 @@ def test_departure_is_listed_and_not_written_as_an_action():
             "unit": "/actions/0",
             "pointer": "/actions/1",
             "video_time": 30.0,
+            "game_time": None,
             "reason": "consumed",
             "message": "离场（被触发后消耗）：单位消失的同时击杀数增加",
             "evidence": [{"image": "leave-01-after.jpg", "note": "离场后", "video_time": 0.0}],

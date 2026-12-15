@@ -24,6 +24,7 @@ from maavideo2copilot.draft.format import (
     DifficultyBasisJSON,
     DraftJSON,
     EvidenceJSON,
+    GameClockJSON,
     HintJSON,
     PendingJSON,
     UnitEventJSON,
@@ -315,6 +316,22 @@ def _camera_row(hint: HintJSON) -> str:
     )
 
 
+def _number(value: Any) -> bool:
+    return isinstance(value, int | float) and not isinstance(value, bool)
+
+
+def _when(item: Any) -> str:
+    """时间线左栏标题下面的时刻：游戏时钟和视频时间，item 是带 game_time、video_time 的一项；读不到的不写。"""
+    if not isinstance(item, dict):
+        return ""
+    lines = [
+        f'<span class="when">{label} <span class="time">{_e(clock(item[key]))}</span></span>'
+        for key, label in (("game_time", "游戏时钟"), ("video_time", "视频时间"))
+        if _number(item.get(key))
+    ]
+    return "".join(lines)
+
+
 def _event_label(item: UnitEventJSON) -> str:
     """时间线左栏的事件名。"""
     if item["kind"] == "select":
@@ -327,8 +344,6 @@ def _event_label(item: UnitEventJSON) -> str:
 def _leave_row(item: DepartureJSON, actions: list[Any], kinds: list[Any]) -> str:
     """时间线里离场列表的一项：时刻、原因、是哪个单位（链接到它的部署动作），以及离场前后的画面。"""
     lid = _e(item["id"])
-    time = item.get("video_time")
-    stamp = f'<span class="time">{_e(clock(time))}</span> ' if isinstance(time, int | float) else ""
     unit = _index(_tokens(item["unit"]), "actions")
     who = (
         f'<p class="event-unit">单位：<a href="#a{unit + 1}">{_e(_action_label(actions, kinds, unit))}</a></p>'
@@ -336,8 +351,8 @@ def _leave_row(item: DepartureJSON, actions: list[Any], kinds: list[Any]) -> str
         else ""
     )
     return (
-        f'<li class="leave" id="{lid}"><div class="n">离场</div><div class="body">'
-        f'<p class="event-line">{stamp}{_e(item["message"])}</p>{who}{_evidence(item["evidence"])}</div></li>'
+        f'<li class="leave" id="{lid}"><div class="n">离场{_when(item)}</div><div class="body">'
+        f'<p class="event-line">{_e(item["message"])}</p>{who}{_evidence(item["evidence"])}</div></li>'
     )
 
 
@@ -354,8 +369,6 @@ def _leave_links(items: list[DepartureJSON]) -> str:
 def _event_row(item: UnitEventJSON, actions: list[Any], kinds: list[Any]) -> str:
     """时间线里的点选场上单位和技能事件：时刻、发生了什么、是哪个单位（链接到它的部署动作），以及证据图。"""
     eid = _e(item["id"])
-    time = item.get("video_time")
-    stamp = f'<span class="time">{_e(clock(time))}</span> ' if isinstance(time, int | float) else ""
     unit = _index(_tokens(item["unit"]), "actions") if item.get("unit") else None
     who = (
         f'<p class="event-unit">单位：<a href="#a{unit + 1}">{_e(_action_label(actions, kinds, unit))}</a></p>'
@@ -372,8 +385,8 @@ def _event_row(item: UnitEventJSON, actions: list[Any], kinds: list[Any]) -> str
         )
         span = f'<p class="event-unit">就绪标记 <span class="time">{_e(clock(ready[0]))}</span> 出现{gone}</p>'
     return (
-        f'<li class="event" id="{eid}"><div class="n">{_e(_event_label(item))}</div><div class="body">'
-        f'<p class="event-line">{stamp}{_e(item["message"])}</p>{who}{span}{_evidence(item["evidence"])}</div></li>'
+        f'<li class="event" id="{eid}"><div class="n">{_e(_event_label(item))}{_when(item)}</div><div class="body">'
+        f'<p class="event-line">{_e(item["message"])}</p>{who}{span}{_evidence(item["evidence"])}</div></li>'
     )
 
 
@@ -381,6 +394,7 @@ def _timeline(draft: DraftJSON) -> str:
     actions = draft["copilot"].get("actions", [])
     evidence = draft.get("evidence", [])
     kinds = draft.get("unit_kinds", [])
+    times = draft.get("action_times", [])
     pending = _by_action([item for item in draft["pending"] if item["kind"] != REVIEW])
     cuts = _by_action([item for item in draft["pending"] if item["kind"] == REVIEW])
     hints = _by_action([h for h in draft.get("hints", []) if h.get("kind") != CAMERA_MOVE])
@@ -404,8 +418,8 @@ def _timeline(draft: DraftJSON) -> str:
         rows += [_cut_row(item) for item in cuts.get(i, [])]
         rows += [_camera_row(hint) for hint in moves.get(i, [])]
         rows += happenings(i)
-        # 草稿里没有动作本身的时刻（部署时刻是费用骤降那一帧，没有骤降的部署是拖卡界面结束后的第一帧），只有各条证据的
-        # 视频时间，写在每张证据图下面。
+        # 动作的时刻（部署是费用骤降的那一帧，没有骤降的部署是拖卡界面结束后的第一帧）写在左栏：游戏时钟和视频时间。
+        # 各条证据的视频时间写在每张证据图下面。
         items = evidence[i] if i < len(evidence) else []
         targeted = isinstance(action, dict) and action.get("type") in ("Deploy", "Retreat")
         fields = _deploy_fields(action) if targeted else ""
@@ -413,7 +427,7 @@ def _timeline(draft: DraftJSON) -> str:
         title = _action_title(action, kind)
         flags = _pending_links([(item, _tokens(item["pointer"])) for item in pending.get(i, [])], kind)
         rows.append(
-            f'<li class="action" id="a{i + 1}"><div class="n">动作 {i + 1}</div>'
+            f'<li class="action" id="a{i + 1}"><div class="n">动作 {i + 1}{_when(times[i] if i < len(times) else None)}</div>'
             f'<div class="body"><h3>{_e(title)}</h3>{fields}'
             f"{flags}{_hint_links(hints.get(i, []))}{_leave_links(left_from.get(i, []))}{_evidence(items)}</div></li>"
         )
@@ -465,6 +479,24 @@ def _difficulty(value: Any, basis: DifficultyBasisJSON) -> str:
     return shown + (_evidence(basis["evidence"]) if basis["evidence"] else "")
 
 
+def _game_clock(info: GameClockJSON) -> str:
+    """游戏时钟怎么来的、用费用回复核对的结果。"""
+    lead = "按画面上的倍速、暂停和慢放（拖卡、点开场上单位）重建，只写在草稿和报告里，不写进作业。"
+    ratio, scale = info.get("ratio"), info.get("scale")
+    if not _number(ratio):
+        check = "只有自然回费的区间不够长，没有用费用回复核对。"
+    else:
+        check = (
+            f"在只有自然回费的区间里用费用回复核对：{info.get('increments')} 次回费，按回费推出的游戏时间是重建的 "
+            f"{ratio:.2f} 倍，"
+        )
+        if _number(scale) and scale != 1:
+            check += f"视频在剪辑时整体变速过，游戏时钟已按 {scale:.2f} 倍换算。"
+        else:
+            check += "看作视频没有后期变速。"
+    return f'{_e(lead)}<p class="basis">{_e(check)}</p>'
+
+
 def _battle_info(draft: DraftJSON) -> str:
     copilot, source, resources = draft["copilot"], draft["source"], draft["resources"]
     battle = source.get("battle", {})
@@ -475,6 +507,7 @@ def _battle_info(draft: DraftJSON) -> str:
         ("作业标题", _e(copilot.get("doc", {}).get("title", ""))),
         ("视频文件", _e(source.get("video", ""))),
         ("对局的视频时间段", f'<span class="time">{_e(span)}</span>'),
+        *([("游戏时钟", _game_clock(draft["game_clock"]))] if draft.get("game_clock") else []),
         ("BV 号", _optional(source.get("bv"))),
         ("分 P", _optional(source.get("part"))),
         ("UP 主", _optional(source.get("up"))),
@@ -631,6 +664,9 @@ figcaption .time { color: var(--ink); font-weight: 600; margin-right: 4px; }
 .action { display: grid; grid-template-columns: 112px 1fr; gap: 16px; padding: 20px 0 28px;
   border-top: 1px solid var(--line); scroll-margin-top: 48px; }
 .action .n { font-weight: 600; line-height: 1.45; }
+.when { display: block; font-size: 0.85em; font-weight: 400; line-height: 1.5; color: var(--muted); white-space: nowrap; }
+.n > .when:first-of-type { margin-top: 4px; }
+.when .time { color: var(--ink); font-weight: 600; }
 .cut { display: grid; grid-template-columns: 112px 1fr; gap: 16px; padding: 12px 0 14px;
   border-top: 1px dashed var(--attention); scroll-margin-top: 48px; }
 .cut .n { font-weight: 600; line-height: 1.45; color: var(--attention); }
@@ -645,7 +681,7 @@ figcaption .time { color: var(--ink); font-weight: 600; margin-right: 4px; }
   border-top: 1px dotted var(--line); scroll-margin-top: 48px; }
 .event .n { font-weight: 600; line-height: 1.45; color: var(--muted); }
 .event-line { margin: 0; max-width: 75ch; }
-.event-line .time, .event-unit .time { color: var(--ink); font-weight: 600; margin-right: 4px; }
+.event-unit .time { color: var(--ink); font-weight: 600; margin-right: 4px; }
 .event-unit { margin: 4px 0 0; color: var(--muted); }
 .event .evidence, .leave .evidence { margin-top: 10px; }
 .leave { display: grid; grid-template-columns: 112px 1fr; gap: 16px; padding: 12px 0 16px;
@@ -668,6 +704,8 @@ dd { margin: 0; }
   header.page, main { padding-left: 16px; padding-right: 16px; }
   nav { gap: 16px; padding-left: 16px; }
   .action, .cut, .move, .event, .leave { grid-template-columns: 1fr; gap: 4px; }
+  .when { display: inline; margin-left: 12px; }
+  .n > .when:first-of-type { margin-top: 0; }
   .candidates { min-width: 0; width: 100%; }
 }
 """

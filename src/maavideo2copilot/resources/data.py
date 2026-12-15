@@ -106,11 +106,25 @@ class TokenInst:
 
 
 @dataclass(frozen=True)
+class CostOptions:
+    """关卡的部署费用参数：单关文件 options 的 initialCost、maxCost、costIncreaseTime，加上 runes 里对本关（普通或突袭）
+    生效的修改。runes 的难度对不上普通和突袭（例如只对剧情模式生效）、说不准生效没有时，对应的一项为 None。"""
+
+    initial: int | None  # 初始费用
+    max: int | None  # 费用上限
+    interval: float | None  # 自然回复 1 点费用的游戏秒数
+
+
+@dataclass(frozen=True)
 class StageLevel:
-    """单关文件里的关卡装置。"""
+    """单关文件里的关卡装置和部署费用参数。"""
 
     token_cards: tuple[TokenCard, ...]
     token_insts: tuple[TokenInst, ...]
+    cost: CostOptions
+    # 本关的关卡装置（tokenCards 和 tokenInsts）里，技能或天赋的说明提到部署费用的装置名字，例如指挥终端的技能消耗费用：
+    # 点开这样的装置时费用可能因关卡机制变化
+    cost_devices: frozenset[str]
 
 
 @dataclass(frozen=True)
@@ -187,6 +201,74 @@ def passive_effect(entry: dict[str, Any], levels: Iterable[dict[str, Any]]) -> b
 def gives_cost(levels: Iterable[dict[str, Any]]) -> bool:
     """技能会不会直接给部署费用：各等级的说明里有获得、回复费用的写法（技能数值里的费用项在说明里写成这样）。"""
     return any(_GIVES_COST.search(_TAG.sub("", level.get("description") or "")) for level in levels)
+
+
+# 单关文件 runes 里改部署费用参数的几种：键 -> (改哪一项, blackboard 里数值的键)。回费速度乘以 scale（回 1 点费用的时间
+# 除以它）；费用上限改成 max_cost；初始费用加上数值。其余和费用有关的 runes（例如 char_cost_mul 改干员的部署费用）不改
+# 这三项。
+_COST_RUNES = {
+    "global_cost_recovery_mul": ("interval", "scale"),
+    "cbuff_cost_recovery": ("interval", "scale"),
+    "cbuff_max_cost": ("max", "max_cost"),
+    "global_initial_cost_add": ("initial", "value"),
+    "cbuff_initial_cost": ("initial", "cost"),
+}
+_RAID_SUFFIX = "#f#"
+
+
+def _rune_applies(mask: Any, stage_id: str) -> bool | None:
+    """runes 的 difficultyMask 对这一关生效没有：ALL（或没写）都生效，FOUR_STAR 只对突袭生效，NORMAL 只对普通生效，EASY
+    只对剧情模式的关卡（关卡 id 以 easy_ 开头）生效；剧情模式的关卡上 NORMAL 说不准，其他取值（例如 SIX_STAR）也说不准，
+    返回 None。"""
+    raid, easy = stage_id.endswith(_RAID_SUFFIX), stage_id.startswith("easy_")
+    if mask in (None, "ALL"):
+        return True
+    if mask == "FOUR_STAR":
+        return raid
+    if mask == "EASY":
+        return easy
+    if mask == "NORMAL" and not easy:
+        return not raid
+    return None
+
+
+def _number(value: Any) -> bool:
+    return isinstance(value, int | float) and not isinstance(value, bool)
+
+
+def cost_options(data: dict[str, Any], stage_id: str) -> CostOptions:
+    """单关文件里这一关（stage_id 区分普通和突袭）的部署费用参数，见 CostOptions。"""
+    options = data.get("options") or {}
+    values: dict[str, float | None] = {
+        item: value if _number(value := options.get(key)) else None
+        for item, key in (("initial", "initialCost"), ("max", "maxCost"), ("interval", "costIncreaseTime"))
+    }
+    for rune in data.get("runes") or []:
+        what = _COST_RUNES.get(rune.get("key"))
+        if what is None:
+            continue
+        item, key = what
+        applies = _rune_applies(rune.get("difficultyMask"), stage_id)
+        current = values[item]
+        if applies is False or current is None:
+            continue
+        number = next(
+            (b.get("value") for b in rune.get("blackboard") or [] if isinstance(b, dict) and b.get("key") == key), None
+        )
+        if applies is None or not _number(number) or (number <= 0 and item != "initial"):
+            values[item] = None  # 说不准对这一关生效没有，或者数值不合理：这一项说不准
+        elif item == "interval":
+            values[item] = current / number
+        elif item == "max":
+            values[item] = number
+        else:
+            values[item] = current + number
+    initial, top, interval = values["initial"], values["max"], values["interval"]
+    return CostOptions(
+        round(initial) if initial is not None else None,
+        round(top) if top is not None else None,
+        interval if interval is not None and interval > 0 else None,
+    )
 
 
 class Resources:
@@ -362,7 +444,7 @@ class Resources:
         return [t for t in tokens if t is not None]
 
     def stage_level(self, stage: StageInfo) -> StageLevel:
-        """关卡的单关文件里的关卡装置：待部署区的装置卡（tokenCards）和预先摆在地图上的装置（tokenInsts）。"""
+        """关卡的单关文件里的关卡装置（待部署区的装置卡 tokenCards、预先摆在地图上的装置 tokenInsts）和部署费用参数。"""
         if not all(_LEVEL_SEGMENT.fullmatch(part) for part in stage.level_id.split("/")):
             raise ResourceError(f"关卡 {stage.stage_id} 的 levelId 不是合法的路径：{stage.level_id!r}")
         data = _load_json(self._gamedata(up.LEVEL_DIR + stage.level_id + ".json", validate.level))
@@ -379,7 +461,20 @@ class Resources:
                 # 单关文件的行号自下而上，地图数组和作业的行号自上而下。
                 cell = (entry["position"]["col"], height - 1 - entry["position"]["row"])
                 insts.append(TokenInst(token, cell, bool(entry.get("hidden"))))
-        return StageLevel(tuple(cards), tuple(insts))
+        devices = {t.token for t in (*cards, *insts)}
+        cost_devices = frozenset(t.name for t in devices if self._mentions_cost(t.token_id))
+        return StageLevel(tuple(cards), tuple(insts), cost_options(data, stage.stage_id), cost_devices)
+
+    def _mentions_cost(self, token_id: str) -> bool:
+        """召唤物或关卡装置的技能、天赋说明里提到部署费用（获得、消耗或返还都算）。"""
+        entry = self._characters.get(token_id) or {}
+        texts = [c.get("description") for t in entry.get("talents") or [] for c in t.get("candidates") or []]
+        texts += [
+            level.get("description")
+            for skill in entry.get("skills") or []
+            for level in self._skill_table.get(skill.get("skillId"), {}).get("levels") or []
+        ]
+        return any("费用" in _TAG.sub("", text) for text in texts if isinstance(text, str))
 
     def detector_model(self) -> Path:
         """干员检测器 operators_det.onnx。"""

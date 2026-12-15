@@ -22,10 +22,12 @@ from maavideo2copilot.draft.format import (
     DepartureJSON,
     DraftJSON,
     EvidenceJSON,
+    GameClockJSON,
     HintJSON,
     PendingJSON,
     ResourcesJSON,
     RetreatUnitJSON,
+    TimeJSON,
     UnitEventJSON,
 )
 from maavideo2copilot.draft.usage import release_effect, same_release, usage_for
@@ -38,6 +40,7 @@ from maavideo2copilot.observation import (
     Doubt,
     Evidence,
     Flag,
+    GameClock,
     LeaveReason,
     PossibleCut,
     ReleaseBasis,
@@ -538,7 +541,25 @@ def compile_draft(
         "unit_events": _unit_events(obs, timeline, position, actions),
         "departures": _departures(obs, timeline, position),
         "retreat_units": retreat_units,
+        "action_times": [
+            _time(obs.game_clock, t) for t in (*(item[0] for item in timeline), obs.battle_end.video_time)
+        ],
+        "game_clock": _game_clock(obs.game_clock),
     }
+
+
+def _game_time(game: GameClock | None, t: float) -> float | None:
+    return round(game.at(t), 1) if game is not None else None
+
+
+def _time(game: GameClock | None, t: float) -> TimeJSON:
+    return {"video_time": t, "game_time": _game_time(game, t)}
+
+
+def _game_clock(game: GameClock | None) -> GameClockJSON | None:
+    if game is None:
+        return None
+    return {"scale": game.scale, "ratio": game.ratio, "increments": game.increments, "seconds": game.seconds}
 
 
 def _all_hints(
@@ -750,6 +771,7 @@ def _departures(obs: DeploymentObservation, timeline: list[_Item], position: dic
                 "unit": f"/actions/{position[id(event)]}",
                 "pointer": _at(timeline, x.video_time),
                 "video_time": x.video_time,
+                "game_time": _game_time(obs.game_clock, x.video_time),
                 "reason": x.reason.value,
                 "message": DEPARTURE_MESSAGES[x.reason],
                 "evidence": _evidence(x.evidence),
@@ -786,6 +808,7 @@ def _unit_events(
             "pointer": at(s.start),
             "unit": unit(s.deploy),
             "video_time": s.start,
+            "game_time": _game_time(obs.game_clock, s.start),
             "ready": None,
             "released": None,
             "trigger": None,
@@ -802,6 +825,7 @@ def _unit_events(
             "pointer": at(t),
             "unit": unit(e.deploy),
             "video_time": t,
+            "game_time": _game_time(obs.game_clock, t),
             "ready": [e.ready_start, e.ready_end] if e.trigger == SkillTrigger.MANUAL else None,
             "released": e.released,
             "trigger": e.trigger.value,

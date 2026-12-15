@@ -5,8 +5,10 @@
 视频时间的单位是秒。
 """
 
+import bisect
 from dataclasses import dataclass, field
 from enum import IntEnum, StrEnum
+from functools import cached_property
 from typing import Generic, TypeVar
 
 T = TypeVar("T")
@@ -213,6 +215,49 @@ class TimeSpan:
 
 
 @dataclass(frozen=True)
+class GameClock:
+    """游戏时钟：对局开始（第一个战斗帧）以来经过的游戏秒数，按扫描帧的画面状态和视频时间重建（见 analyze/gameclock.py）。
+
+    - times 是各扫描帧的视频时间，rates 是各帧所处状态下游戏时钟相对视频时间的比例（已乘上 scale）。两帧之间以中点为界，
+      前一半按前一帧的比例、后一半按后一帧的比例。
+    - scale 是后期变速的换算比例：视频剪辑时整体加速了（例如 1.5 倍速上传）时大于 1，没有后期变速时是 1。
+    - ratio 是在只有自然回费的区间里，按回费推出的游戏秒数和按画面状态重建的游戏秒数之比；increments、seconds 是用到的
+      回费次数和（按画面状态重建的）游戏秒数。这样的区间不够、没有核对时 ratio 为 None。"""
+
+    times: tuple[float, ...]
+    rates: tuple[float, ...]
+    scale: float = 1.0
+    ratio: float | None = None
+    increments: int = 0
+    seconds: float = 0.0
+
+    def __post_init__(self):
+        if not self.times or len(self.times) != len(self.rates):
+            raise ValueError("游戏时钟的视频时间和比例要一一对应，且不能为空")
+
+    @cached_property
+    def _elapsed(self) -> tuple[float, ...]:
+        """到各扫描帧为止的游戏秒数。"""
+        total, out = 0.0, [0.0]
+        for k in range(1, len(self.times)):
+            total += (self.times[k] - self.times[k - 1]) * (self.rates[k - 1] + self.rates[k]) / 2
+            out.append(total)
+        return tuple(out)
+
+    def at(self, video_time: float) -> float:
+        """视频时间 video_time 时的游戏时钟（秒）。对局开始以前是 0，最后一个扫描帧以后停在最后的读数。"""
+        if video_time <= self.times[0]:
+            return 0.0
+        if video_time >= self.times[-1]:
+            return self._elapsed[-1]
+        k = bisect.bisect_right(self.times, video_time) - 1
+        a, b = self.times[k], self.times[k + 1]
+        middle = (a + b) / 2
+        first = min(video_time, middle) - a
+        return self._elapsed[k] + first * self.rates[k] + max(0.0, video_time - middle) * self.rates[k + 1]
+
+
+@dataclass(frozen=True)
 class PossibleCut:
     """对局里可能剪掉了一段的位置：前后两张扫描画面之间画面整体突变、击杀数一下子多了好几个，又没有画面状态变化
     可以解释。草稿在这里列一个核对型待确认项，问这里有没有少了动作。"""
@@ -372,3 +417,5 @@ class DeploymentObservation:
     skill_unread: tuple[int, ...] = ()
     retreats: tuple[Retreat, ...] = ()  # 撤退，按时间排列
     departures: tuple[Departure, ...] = ()  # 离场列表：撤退以外的离场，按时间排列
+    # 游戏时钟（只进草稿的证据和报告，不写进作业）；没有时报告只显示视频时间
+    game_clock: GameClock | None = None

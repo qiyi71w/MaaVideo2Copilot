@@ -83,6 +83,7 @@ class UnitEventJSON(TypedDict):
     pointer: str  # 事件之后的第一个动作之前（/actions/N，同核对型待确认项）
     unit: str | None  # 这名单位的部署动作（/actions/M）
     video_time: float  # 释放时刻；没有释放时是就绪标记出现或点选开始的时刻
+    game_time: float | None  # video_time 时的游戏时钟（秒）；没有游戏时钟时为 null
     ready: list[float | None] | None  # 手动技能：就绪标记出现和消失的时刻（消失读不到时为 null）
     released: float | None  # 释放时刻
     trigger: str | None  # 技能的触发方式："manual" 手动、"auto" 自动；点选为 null
@@ -98,6 +99,7 @@ class DepartureJSON(TypedDict):
     unit: str  # 离场的单位的部署动作（/actions/M，按草稿里的原始位置）
     pointer: str  # 离场的位置：离场之后的第一个动作之前（/actions/N，同核对型待确认项）
     video_time: float
+    game_time: float | None  # video_time 时的游戏时钟（秒）；没有游戏时钟时为 null
     reason: Literal["defeated", "expired", "consumed"]  # 被击倒、到时消失、被触发后消耗
     message: str
     evidence: list[EvidenceJSON]
@@ -116,6 +118,22 @@ class ResourcesJSON(TypedDict):
     gamedata: str
 
 
+class TimeJSON(TypedDict):
+    """一个动作的时刻：视频时间和那时的游戏时钟（秒）。"""
+
+    video_time: float
+    game_time: float | None  # 没有游戏时钟时为 null
+
+
+class GameClockJSON(TypedDict):
+    """游戏时钟的核对结果，供报告显示。游戏时钟只在草稿和报告里，不写进作业。"""
+
+    scale: float  # 后期变速的换算比例；没有后期变速时为 1
+    ratio: float | None  # 只有自然回费的区间里，按回费推出的游戏时间和按画面状态重建的之比；没能核对时为 null
+    increments: int  # 核对用到的回费次数
+    seconds: float  # 核对用到的游戏秒数（按画面状态重建）
+
+
 class DraftJSON(TypedDict):
     format: int
     copilot: dict[str, Any]  # MAA 作业协议的结构；生成的干员表条目另带 GENERATED 标记
@@ -130,3 +148,5 @@ class DraftJSON(TypedDict):
     unit_events: list[UnitEventJSON]  # 点选和技能事件
     departures: list[DepartureJSON]  # 离场列表
     retreat_units: list[RetreatUnitJSON]  # 撤退动作撤下的部署
+    action_times: list[TimeJSON]  # 每个动作的时刻，下标同 evidence
+    game_clock: GameClockJSON | None  # 游戏时钟的核对结果；没有游戏时钟时为 None
