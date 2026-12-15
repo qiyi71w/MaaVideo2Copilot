@@ -244,7 +244,7 @@ def test_segmented_game_clock_shows_segments_and_unsure_times(tmp_path, draft):
         "unsure": [{"start": 58.0, "end": 61.0, "error": 1.2}],
     }
     page = render(tmp_path, draft)
-    assert page.classes["a2", "when"] == "游戏时钟 0:02.0，变速分界附近，可能差 1.2 秒视频时间 0:21.0"
+    assert page.classes["a2", "when"] == "游戏时钟 0:02.0±1.2 秒，变速分界附近说不准视频时间 0:21.0"
     assert page.classes["a1", "when"] == "游戏时钟 0:00.0视频时间 0:20.0"
     info = page.text["battle"]
     assert "0:10.0–0:59.5：60 次回费，1.01 倍，看作没有变速" in info

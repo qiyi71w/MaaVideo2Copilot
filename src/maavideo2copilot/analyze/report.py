@@ -322,16 +322,17 @@ def _number(value: Any) -> bool:
 
 def _when(item: Any) -> str:
     """时间线左栏标题下面的时刻：游戏时钟和视频时间，item 是带 game_time、video_time 的一项；读不到的不写。落在后期
-    变速分界附近说不准的时间段里时，游戏时钟后面写上可能差的秒数。"""
+    变速分界附近说不准的时间段里时，游戏时钟下面另起一行写上可能差的秒数。"""
     if not isinstance(item, dict):
         return ""
     lines = []
     for key, label in (("game_time", "游戏时钟"), ("video_time", "视频时间")):
         if not _number(item.get(key)):
             continue
+        lines.append(f'<span class="when">{label} <span class="time">{_e(clock(item[key]))}</span></span>')
         error = item.get("game_time_error") if key == "game_time" else None
-        unsure = f"，变速分界附近，可能差 {error:.1f} 秒" if _number(error) else ""
-        lines.append(f'<span class="when">{label} <span class="time">{_e(clock(item[key]))}</span>{_e(unsure)}</span>')
+        if _number(error):
+            lines.append(f'<span class="when unsure">±{error:.1f} 秒，变速分界附近说不准</span>')
     return "".join(lines)
 
 
@@ -682,6 +683,7 @@ figcaption .time { color: var(--ink); font-weight: 600; margin-right: 4px; }
 .when { display: block; font-size: 0.85em; font-weight: 400; line-height: 1.5; color: var(--muted); white-space: nowrap; }
 .n > .when:first-of-type { margin-top: 4px; }
 .when .time { color: var(--ink); font-weight: 600; }
+.when.unsure { white-space: normal; color: var(--attention); }
 .cut { display: grid; grid-template-columns: 112px 1fr; gap: 16px; padding: 12px 0 14px;
   border-top: 1px dashed var(--attention); scroll-margin-top: 48px; }
 .cut .n { font-weight: 600; line-height: 1.45; color: var(--attention); }
