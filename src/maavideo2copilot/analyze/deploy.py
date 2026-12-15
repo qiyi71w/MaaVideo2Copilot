@@ -29,7 +29,7 @@ Operator.tile_positions），召唤物和关卡装置只要求在地图内（望
 import itertools
 import math
 import sys
-from collections import Counter, deque
+from collections import Counter
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -45,6 +45,7 @@ from maavideo2copilot.analyze.direction import (
     DEFAULT_DIRECTION_THRESHOLDS,
     DirectionJudgement,
     highlight_direction,
+    highlight_scores,
     judge_direction,
 )
 from maavideo2copilot.analyze.direction_ui import DirectionUi, find_direction_ui
@@ -116,8 +117,8 @@ _PATCH = 0.3  # 比较格子变化的范围：格心左右各取相邻格心间�
 # 一次点选最多读几帧信息面板（大约，按均匀间隔取）。逐帧找点选时只记帧号，要用的画面按帧号重新读，内存不随面板开着的
 # 时长增长（面板可能开着几分钟）
 _SELECT_PANELS = 6
-_HIGHLIGHT_SCAN = 40  # 看攻击范围高亮时最多在几帧里找朝向选择界面（均匀间隔取）
-_HIGHLIGHT_FRAMES = 12  # 交给攻击范围高亮判断的画面最多几帧（找到朝向选择界面的最后几帧）
+# 看攻击范围高亮时最多在几帧里找朝向选择界面（均匀间隔取）；找到界面的各帧都投票，每帧当场算出分数，不留画面
+_HIGHLIGHT_SCAN = 40
 _SELECT_NAME = 0.5  # 点选面板上最可能的名字至少有这么大的把握，才拿它对场上的部署
 _SELECT_SPLIT = 0.1  # 两张侧视机位画面之间隔着至少这么久的常规机位画面，算两次点选（秒）
 _SEEN_SPAN = 20.0  # 部署的格子拿不准时，往后最多看多长时间的检测框（秒）
@@ -1141,7 +1142,7 @@ class DeployFinder:
     ) -> SelectRead | None:
         """一段点选画面（帧号，见 _panel_segments）：读面板上的名字和技能名，对到场上的部署，看攻击范围高亮定朝向。
         给了 want 时只要对到第 want 次部署的点选，别的不算、也不记。要看的画面按帧号重新读，读几帧有上限
-        （_SELECT_PANELS、_HIGHLIGHT_SCAN、_HIGHLIGHT_FRAMES），和面板开着多久无关。
+        （_SELECT_PANELS、_HIGHLIGHT_SCAN），和面板开着多久无关。
         点选时镜头移到被点开的单位上，侧视机位的格心整体平移：按这次部署的格子，把点选时的格子换算
         （StageGeometry.at）里的侧视格心平移到菱形中心上再看高亮，不另建投影。点选时有几种可能的视角（移镜过程中、
         或者移动后的视角估不出来）时，各视角看出的朝向一致才算。"""
@@ -1169,24 +1170,30 @@ class DeployFinder:
         if where is not None and any(where in geo.side for geo in views):
             looked = indices[::2]
             looked = looked[:: max(1, -(-len(looked) // _HIGHLIGHT_SCAN))]
-            uis: deque[tuple[DirectionUi, np.ndarray]] = deque(maxlen=_HIGHLIGHT_FRAMES)
-            for _, f in self.video.pick(looked):
-                if (found := find_direction_ui(f)) is not None:
-                    uis.append((found, f))
-            if uis:
-                ui = uis[-1][0]
+            # 先找出有朝向选择界面的帧（只记帧号），格心按最后一帧界面的菱形中心平移；再按帧号重读这些帧，每帧当场
+            # 算出各视角下的高亮打分，全部参与投票
+            found = [(i, u) for i, f in self.video.pick(looked) if (u := find_direction_ui(f)) is not None]
+            if found:
+                ui = found[-1][1]
                 cx, cy = ui.center
                 ranges = self.identifier.attack_ranges(identity, self.roster)
-                facings, grids = set(), []
-                for geo in views:
-                    if where not in geo.side:
-                        facings.add(None)
-                        continue
-                    x0, y0 = geo.side[where]
-                    grids.append({t: (x + cx - x0, y + cy - y0) for t, (x, y) in geo.side.items()})
-                    facings.add(highlight_direction([f for _, f in uis], where, grids[-1], ranges) if ranges else None)
+                grids = [
+                    {t: (x + cx - geo.side[where][0], y + cy - geo.side[where][1]) for t, (x, y) in geo.side.items()}
+                    if where in geo.side
+                    else None
+                    for geo in views
+                ]
+                scores: list[list[dict[Direction, float]]] = [[] for _ in grids]
+                if ranges:
+                    for _, f in self.video.pick(i for i, _ in found):
+                        for k, grid in enumerate(grids):
+                            if grid is not None:
+                                scores[k].append(highlight_scores(f, where, grid, ranges))
+                facings = {
+                    highlight_direction(s) if g is not None else None for g, s in zip(grids, scores, strict=True)
+                }
                 facing = facings.pop() if len(facings) == 1 else None
-                moved = grids[0]
+                moved = next(g for g in grids if g is not None)
 
         shown_at = identity.shown if identity.shown is not None else 0
         index, text = panels[shown_at]
