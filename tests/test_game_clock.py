@@ -1,12 +1,14 @@
 """游戏时钟、费用来源和后期变速：用合成的状态序列和费用读数，只看 gameclock 公开函数的返回值。"""
 
 import itertools
+import json
 import math
 
 import pytest
+from fake_upstream import LEVEL_FILE, gamedata_files, level_file
 
 from maavideo2copilot.analyze import gameclock as gc
-from maavideo2copilot.analyze.admission import clock
+from maavideo2copilot.analyze.admission import AdmissionFrame, Battle, clock, mark_pauses
 from maavideo2copilot.analyze.gameclock import ClockFrame, CostSource, Pace
 from maavideo2copilot.analyze.screen import Screen
 from maavideo2copilot.observation import (
@@ -23,7 +25,7 @@ from maavideo2copilot.observation import (
     UnitKind,
     UnitSelect,
 )
-from maavideo2copilot.resources import CostOptions
+from maavideo2copilot.resources import GAMEDATA, CostOptions, open_resources
 from maavideo2copilot.resources.data import cost_options
 
 STEP = 0.2  # 扫描帧的间隔（5 fps）
@@ -101,6 +103,43 @@ def test_without_any_readable_speed_button_the_clock_runs_from_the_first_frame()
     assert game.at(12.0) == pytest.approx(2.0)
 
 
+def marked_clock(rows) -> tuple[list[AdmissionFrame], gc.GameClock]:
+    """按 (画面状态, 亮度, 侧视机位读到暂停字样) 排出准入帧，标出暂停以后重建游戏时钟。"""
+    seq = [
+        AdmissionFrame(k, round(10.0 + k * STEP, 3), screen, kills=1, level=level, paused=paused)
+        for k, (screen, level, paused) in enumerate(rows)
+    ]
+    marked = mark_pauses(seq, Battle(0, len(seq) - 1))
+    states = [(f.time, f.screen, True if f.screen == Screen.BATTLE else None) for f in marked]
+    return seq, gc.game_clock(gc.clock_frames(states, 1, []))
+
+
+def test_pause_while_a_panel_is_open_stops_the_clock():
+    """点开单位慢放，面板还开着又暂停了（画面中央“暂停中”）：暂停的这段不走，暂停前后照常慢放。"""
+    seq, game = marked_clock(
+        [(Screen.BATTLE, 100.0, None)] * 20
+        + [(Screen.BATTLE_SIDE, None, False)] * 10
+        + [(Screen.BATTLE_SIDE, None, True)] * 10
+        + [(Screen.BATTLE_SIDE, None, False)] * 5
+        + [(Screen.BATTLE, 100.0, None)] * 20
+    )
+    assert game.at(seq[39].time) == game.at(seq[30].time)
+    assert game.at(seq[29].time) - game.at(seq[20].time) == pytest.approx(9 * STEP * gc.SLOW_RATES[1])
+
+
+def test_unreadable_frames_after_a_pause_carry_the_pause():
+    """常规机位暂停变暗以后有 1 秒读不出画面状态、接着仍是暂停：读不出的几帧也不走，到恢复的战斗画面才走。"""
+    seq, game = marked_clock(
+        [(Screen.BATTLE, 100.0, None)] * 20
+        + [(Screen.BATTLE, 50.0, None)] * 5
+        + [(Screen.OTHER, None, None)] * 5
+        + [(Screen.BATTLE, 50.0, None)] * 5
+        + [(Screen.BATTLE, 100.0, None)] * 20
+    )
+    assert game.at(seq[34].time) == game.at(seq[20].time)
+    assert game.at(seq[45].time) - game.at(seq[35].time) == pytest.approx(10 * STEP)
+
+
 def test_post_edit_scale_multiplies_the_clock():
     run = frames((10.0, Pace.RUN, 1))
     sped = gc.game_clock(run, gc.ClockCheck(1.5, 100, 100.0))
@@ -145,6 +184,34 @@ def test_whole_battle_sped_up_in_editing_is_scaled_by_the_measured_ratio():
     assert scale == pytest.approx(1.5, abs=0.05)
     end = run[-1].time
     assert gc.game_clock(run, result).at(end) == pytest.approx(1.5 * gc.game_clock(run).at(end), rel=0.05)
+
+
+def test_whole_video_sped_up_beyond_the_reading_slack_is_measured_in_full():
+    """游戏内 2 倍速、视频整体 3 倍速：每张扫描帧之间回 1.2 点，按没换算的时钟只该回 0.4 点。回费步不能因此被当成跳涨
+    筛掉，比例要量满 3 倍。"""
+    run = frames((120.0, Pace.RUN, 2))
+    roomy = CostOptions(initial=10, max=9999, interval=1.0)
+    costs = [(f.time, 10 + math.floor(6 * k / 5)) for k, f in enumerate(run)]
+    result = check(run, costs, options=roomy)
+    assert result.ratio == pytest.approx(3.0, abs=0.05)
+
+
+def test_unexplained_jump_is_kept_as_a_step_but_not_used_for_the_check():
+    """没有后期变速时，2 倍速下 0.4 秒的读数间隙里费用多涨了 1 点（10→12 这样）：这一步留在 cost_steps 里，但不拿来
+    核对（断开前后的回费区间）。"""
+    run = frames((60.0, Pace.RUN, 2))
+    costs = readings(run)
+    k = next(i for i, (t, _) in enumerate(costs) if t >= 40.0)
+    base = costs[k - 1][1]
+    gap = [*costs[:k], *((t, c + 1) for t, c in costs[k + 1 :])]
+    gap[k] = (gap[k][0], base + 2)
+    game = gc.game_clock(run)
+    steps = gc.cost_steps(gap, game, OPTIONS, NO_SPANS)
+    jump = next(s for s in steps if s.before == base and s.after == base + 2)
+    assert jump.natural and not jump.regen_only()
+    middle = (jump.start + jump.end) / 2
+    assert all(i.time != middle and i.start != middle for i in gc.intervals(steps, game))
+    assert check(run, gap).ratio == pytest.approx(1.0, abs=0.02)
 
 
 def true_time(run, factor) -> float:
@@ -199,6 +266,32 @@ def test_too_few_natural_regen_intervals_are_not_checked():
     result = check(run, readings(run, factor=lambda t: 2.0))
     assert result.ratio is None and single(result)
     assert gc.scale_for(result) == 1.0
+
+
+def test_speed_change_in_the_middle_only_gives_three_segments():
+    """只有中间一段变过速（1.0 → 1.2 → 1.0）：一刀切下去两边都混着两种比例，要找出中间那一段，分成三段、两个不确定窗；
+    窗的两端都算窗内，紧挨在窗外的扫描帧不算。"""
+    run = frames((300.0, Pace.RUN, 1))
+    roomy = CostOptions(initial=10, max=9999, interval=1.0)
+
+    def factor(t):
+        return 1.2 if 110.0 <= t < 210.0 else 1.0
+
+    result = check(run, readings(run, factor=factor, options=roomy), options=roomy)
+    assert result.problem is None
+    assert [s.ratio for s in result.segments] == [
+        pytest.approx(1.0, abs=0.03),
+        pytest.approx(1.2, abs=0.04),
+        pytest.approx(1.0, abs=0.03),
+    ]
+    game = gc.game_clock(run, result)
+    # 变速点只能定到一两个回费间隔以内，真正的变速时刻要落在不确定窗里
+    assert [w.start < switch < w.end for w, switch in zip(game.unsure, (110.0, 210.0), strict=True)] == [True, True]
+    assert game.at(run[-1].time) == pytest.approx(true_time(run, factor), rel=0.01)
+    for window in game.unsure:
+        assert game.error(window.start) == game.error(window.end) == window.error
+        assert game.error(max(f.time for f in run if f.time < window.start)) is None
+        assert game.error(min(f.time for f in run if f.time > window.end)) is None
 
 
 # ---- 费用来源 ----
@@ -303,6 +396,17 @@ def test_opening_a_stage_device_whose_skill_spends_cost_is_a_stage_source():
     assert sources_at(plain, 31.5) == {CostSource.REGEN}
 
 
+def test_unmatched_select_of_an_unrelated_operator_is_not_a_stage_source():
+    """本关有提到费用的装置（指挥终端）：对不到部署的点选，面板读出的是别的干员，不算关卡机制；读出的是这个装置、或者
+    什么名字都没读出时算。"""
+    devices = frozenset({"指挥终端"})
+    unrelated = UnitSelect(30.0, 31.0, None, (Candidate("桃金娘", 0.99),), (), None, seen(30.0))
+    assert all(s.source != CostSource.STAGE for s in spans(selects=[unrelated], devices=devices))
+    for name in ((Candidate("指挥终端", 0.99),), ()):
+        device = UnitSelect(30.0, 31.0, None, name, (), None, seen(30.0))
+        assert any(s.source == CostSource.STAGE for s in spans(selects=[device], devices=devices))
+
+
 def test_paused_steps_have_no_regen():
     run = frames((10.0, Pace.RUN, 1), (5.0, Pace.STOP, 1), (10.0, Pace.RUN, 1))
     steps = gc.cost_steps(readings(run), gc.game_clock(run), OPTIONS, NO_SPANS)
@@ -354,3 +458,21 @@ def test_cost_rune_with_an_unknown_mask_makes_that_parameter_unknown():
     game = gc.game_clock(run)
     steps = gc.cost_steps(readings(run), game, unknown, NO_SPANS)
     assert gc.check_clock(steps, game, unknown, run[0].time, run[-1].time).ratio is None
+
+
+def test_cost_options_follow_the_difficulty_played(fake):
+    """普通和突袭共用一个单关文件，FOUR_STAR 的 rune 把回费速度乘 2：哪条关卡记录在前都一样，突袭取 0.5 秒回 1 点、
+    普通取 1 秒；说不准打的是哪种（兼容）时回费速度说不准。"""
+    files = gamedata_files("v1")
+    level = level_file()
+    level["runes"] = [
+        {"key": "global_cost_recovery_mul", "difficultyMask": "FOUR_STAR", "blackboard": [{"key": "scale", "value": 2}]}
+    ]
+    files[LEVEL_FILE] = json.dumps(level).encode()
+    res = open_resources(fake.publish_both("v1")[0], fake.publish(GAMEDATA, files))
+    for stage_id in ("act56side_ex04", "act56side_ex04#f#"):
+        stage = res.stage_level(res.find_stages(stage_id)[0])
+        assert (stage.cost(True).interval, stage.cost(False).interval, stage.cost(None).interval) == (0.5, 1.0, None)
+    raid = res.stage_level(res.find_stages("act56side_ex04")[0]).cost(True)
+    run = frames((60.0, Pace.RUN, 1))
+    assert check(run, readings(run, options=raid), options=raid).ratio == pytest.approx(1.0, abs=0.03)

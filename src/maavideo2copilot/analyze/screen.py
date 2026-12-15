@@ -58,6 +58,10 @@ START_BUTTON_REGION = (1090, 632, 1270, 676)  # 开战前画面右下角按钮�
 PRE_BATTLE_CODE_REGION = (760, 78, 1060, 112)
 PRE_BATTLE_NAME_REGION = (760, 110, 1060, 150)
 FIELD_REGION = (160, 120, 1120, 600)  # 战场中央，避开四周的 HUD，用它的亮度判断暂停
+# 暂停时画面中央的大字“PAUSE”和下面一行“----暂停中----”。侧视机位本身（拖卡、选方向时）就会把战场压暗，暂停与否从亮度
+# 分不出，只能认这两行字
+PAUSE_REGIONS = ((540, 365, 740, 400), (480, 285, 800, 370))
+_PAUSE_TEXT = re.compile(r"暂停|停中|P.?US|AUS")
 # 拖卡时左侧的信息面板。名字行和技能名行按面板实际的位置读取（见 panel_regions）：PANEL_NAME_REGION、PANEL_SKILL_REGION
 # 是常见布局下的读取区域，也是找不到文字行时的退路。
 PANEL_NAME_REGION = (10, 180, 250, 212)  # 干员名
@@ -158,6 +162,8 @@ class Reading:
     cost: int | None = None
     kills: int | None = None  # 击杀数，只在战斗画面读
     level: float | None = None  # 战场中央的平均灰度，只在常规机位读
+    # 画面中央有“PAUSE / 暂停中”字样：点开场上单位或拖卡以后又暂停了。只在侧视机位读（常规机位的暂停按 level 变暗认）
+    paused: bool | None = None
     speed: SpeedIcon | None = None  # 只在常规机位读
     title: str | None = None  # 关卡代号（悖论模拟是 PARADOX_TITLE），只在要求时读
     stage_name: str | None = None  # 关卡代号下方的关卡名，读到关卡代号时才读；可能带着背景里读出的杂字
@@ -600,6 +606,11 @@ class ScreenReader:
         tabs = self._text(frame, PANEL_TABS_REGION) or ""
         return any(tab in tabs for tab in ("技能", "天赋", "特性"))
 
+    def pause_text(self, frame: np.ndarray) -> bool:
+        """画面中央有暂停时的“暂停中”或“PAUSE”字样。字是半透明的，识别把握不高，不设把握下限，只认字形（calibration
+        的侧视机位帧上，有这两行字的帧两行至少读出一行，没有的帧都读不出这样的字）。"""
+        return any(_PAUSE_TEXT.search(self._ocr(_crop(frame, region)).text.upper()) for region in PAUSE_REGIONS)
+
     def summon_panel(self, frame: np.ndarray) -> bool | None:
         """信息面板左上角是召唤物图标（召唤物和关卡装置）时为 True，是职业图标（干员）时为 False，认不出时为 None。"""
         return self._roles.panel(frame)
@@ -732,7 +743,14 @@ class ScreenReader:
         """战斗画面的读数，费用另填。"""
         remaining = self.remaining(frame)
         if self.side_panel(frame):
-            return Reading(Screen.BATTLE_SIDE, kills=kills, title=title, stage_name=stage_name, remaining=remaining)
+            return Reading(
+                Screen.BATTLE_SIDE,
+                kills=kills,
+                title=title,
+                stage_name=stage_name,
+                remaining=remaining,
+                paused=self.pause_text(frame),
+            )
         gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
         return Reading(
             Screen.BATTLE,

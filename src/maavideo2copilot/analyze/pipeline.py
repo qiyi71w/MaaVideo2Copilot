@@ -179,6 +179,7 @@ def admission_frames(samples: Sequence[Scanned]) -> list[AdmissionFrame]:
             s.reading.cost,
             s.change,
             level=s.reading.level,
+            paused=s.reading.paused,
             title=s.title,
             speed_active=s.reading.speed.active if s.reading.speed else None,
             remaining=s.reading.remaining,
@@ -597,8 +598,10 @@ def analyze(
         deployments, selects, skill_events, retreats, departures, unread, stage.level.cost_devices, end.time
     )
     costs = [(s.time, s.cost) for s in scanned if s.cost is not None]
-    steps = cost_steps(costs, base, stage.level.cost, spans)
-    check = check_clock(steps, base, stage.level.cost, start.time, end.time)
+    # 费用参数按对局打的难度取（突袭和普通可能差一条 rune）；--difficulty 兼容时说不准打的是哪种
+    options = stage.level.cost({Difficulty.RAID: True, Difficulty.NORMAL: False}.get(level))
+    steps = cost_steps(costs, base, options, spans)
+    check = check_clock(steps, base, options, start.time, end.time)
     if check.problem is not None:
         raise UnsupportedVideo(check.problem)
     clock_result = game_clock(frames, check)

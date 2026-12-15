@@ -117,14 +117,28 @@ class CostOptions:
 
 @dataclass(frozen=True)
 class StageLevel:
-    """单关文件里的关卡装置和部署费用参数。"""
+    """单关文件里的关卡装置和部署费用参数。普通和突袭两条关卡记录共用一个单关文件，费用参数按难度各算一份（runes 可能
+    只对其中一种生效），用哪份要看对局实际打的难度，见 cost。"""
 
     token_cards: tuple[TokenCard, ...]
     token_insts: tuple[TokenInst, ...]
-    cost: CostOptions
+    normal_cost: CostOptions
+    raid_cost: CostOptions
     # 本关的关卡装置（tokenCards 和 tokenInsts）里，技能或天赋的说明提到部署费用的装置名字，例如指挥终端的技能消耗费用：
     # 点开这样的装置时费用可能因关卡机制变化
     cost_devices: frozenset[str]
+
+    def cost(self, raid: bool | None) -> CostOptions:
+        """对局打的难度下的部署费用参数：raid 为真是突袭、为假是普通；为 None 时说不准打的是哪种（兼容），两种难度下
+        不一样的那一项为 None。"""
+        if raid is not None:
+            return self.raid_cost if raid else self.normal_cost
+        a, b = self.normal_cost, self.raid_cost
+        return CostOptions(
+            a.initial if a.initial == b.initial else None,
+            a.max if a.max == b.max else None,
+            a.interval if a.interval == b.interval else None,
+        )
 
 
 @dataclass(frozen=True)
@@ -463,7 +477,9 @@ class Resources:
                 insts.append(TokenInst(token, cell, bool(entry.get("hidden"))))
         devices = {t.token for t in (*cards, *insts)}
         cost_devices = frozenset(t.name for t in devices if self._mentions_cost(t.token_id))
-        return StageLevel(tuple(cards), tuple(insts), cost_options(data, stage.stage_id), cost_devices)
+        base = stage.stage_id.removesuffix(_RAID_SUFFIX)
+        normal, raid = cost_options(data, base), cost_options(data, base + _RAID_SUFFIX)
+        return StageLevel(tuple(cards), tuple(insts), normal, raid, cost_devices)
 
     def _mentions_cost(self, token_id: str) -> bool:
         """召唤物或关卡装置的技能、天赋说明里提到部署费用（获得、消耗或返还都算）。"""

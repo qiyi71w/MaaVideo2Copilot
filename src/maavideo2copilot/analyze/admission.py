@@ -107,6 +107,7 @@ class AdmissionFrame:
     change: float = 0.0  # 整体差异分数：与上一个扫描帧之间，相邻两帧逐像素灰度差平均值的最大值
     operators: int | None = None  # 场上检测到的干员数量；只在候选对局的第一个战斗帧上检测
     level: float | None = None  # 常规机位画面战场中央的平均灰度，用来标出暂停
+    paused: bool | None = None  # 侧视机位画面中央有“暂停中”字样（见 screen.Reading.paused）
     title: str | None = None  # 读到的关卡代号
     speed_active: bool | None = None  # 常规机位上倍速按钮可点；对局结束后按钮变暗，读不出按钮时为 None
     remaining: int | None = None  # “剩余可放置角色”
@@ -214,19 +215,19 @@ def _next_stage(frames: Sequence[AdmissionFrame], first: int, k: int) -> int | N
     return start if before is not None and before > 0 else None
 
 
-def mark_pauses(frames: Sequence[AdmissionFrame], battle: Battle) -> list[AdmissionFrame]:
-    """把对局里明显比本对局常规机位画面暗的常规机位帧标为暂停。"""
+def mark_pauses(frames: Sequence[AdmissionFrame], battle: Battle, side: bool = True) -> list[AdmissionFrame]:
+    """把对局里的暂停帧标为暂停：常规机位按亮度，明显比本对局常规机位画面暗的算；side 为真时侧视机位（点开单位或拖卡
+    以后又暂停，面板还开着）画面中央读到“暂停中”字样的也算。"""
     inside = range(battle.first, battle.end + 1)
     levels = [frames[k].level for k in inside if frames[k].screen == Screen.BATTLE and frames[k].level is not None]
-    if not levels:
-        return list(frames)
-    dim = statistics.median(levels) * _PAUSE_LEVEL
-    return [
-        replace(f, screen=Screen.PAUSE)
-        if k in inside and f.screen == Screen.BATTLE and f.level is not None and f.level < dim
-        else f
-        for k, f in enumerate(frames)
-    ]
+    dim = statistics.median(levels) * _PAUSE_LEVEL if levels else None
+
+    def paused(f: AdmissionFrame) -> bool:
+        if f.screen == Screen.BATTLE:
+            return dim is not None and f.level is not None and f.level < dim
+        return side and f.screen == Screen.BATTLE_SIDE and bool(f.paused)
+
+    return [replace(f, screen=Screen.PAUSE) if k in inside and paused(f) else f for k, f in enumerate(frames)]
 
 
 def opening_problem(frames: Sequence[AdmissionFrame], battle: Battle) -> str | None:
@@ -453,7 +454,12 @@ def assess(
     """候选对局不受支持的原因（受支持时为 None），以及对局里可能剪掉了一段的位置。第一个战斗帧上应已检测干员数量。
     hidden_side 见 _sudden_changes。"""
     problem = opening_problem(frames, battle)
-    return (problem, ()) if problem is not None else _sudden_changes(mark_pauses(frames, battle), battle, hidden_side)
+    # 突变判断只把常规机位的暂停标出来：侧视机位本身就能解释突变，标成暂停反而会让 _previous 越过它往前找
+    return (
+        (problem, ())
+        if problem is not None
+        else _sudden_changes(mark_pauses(frames, battle, side=False), battle, hidden_side)
+    )
 
 
 def admit(
