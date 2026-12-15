@@ -169,17 +169,21 @@ class LeaveFinder:
         start = drags[d][0] if d < len(drags) else round(self.events[d].video_time * self.finder.video.fps)
         return next((s for s in reversed(self.battle) if s.index < start), None)
 
-    def _gone(self, tile: Tile, before: Sample, after: Sequence[Sample], absent: Sample | None) -> bool | None:
-        """before 时 tile 上的单位到 after 的各张画面上都不见了：格子的画面变化够大，而且（有 absent 时）比起 before
-        更像部署以前（absent）的样子。画面不可比时为 None：包括有 absent、却没法拿它比较（视角不同或拿不准、画面整体
-        变了），这时只凭格子变了说明不了单位不在（例如装置换了外观）。"""
+    def _gone(
+        self, tile: Tile, before: Sample, after: Sequence[Sample], absent: Sample | None, compare: bool = False
+    ) -> bool | None:
+        """before 时 tile 上的单位到 after 的各张画面上都不见了：格子的画面变化够大，而且（absent 可比时）比起 before
+        更像部署以前（absent）的样子。画面不可比时为 None。compare 为真时 absent 也必须可比（视角相同、画面整体没变）：
+        不占部署位的单位撤退只有画面这一个依据，只凭格子变了说明不了单位不在（例如装置换了外观）。"""
         if not after:
             return None
         verdicts = []
         for s in after:
             changed = self._diff(before.index, s.index)
             back = self._diff(absent.index, s.index) if absent is not None else None
-            if changed is None or tile not in changed or (absent is not None and (back is None or tile not in back)):
+            if back is not None and tile not in back:
+                back = None
+            if changed is None or tile not in changed or (compare and absent is not None and back is None):
                 return None
             verdicts.append(changed[tile] >= _GONE_MIN and (back is None or back[tile] < changed[tile]))
         return all(verdicts)
@@ -316,7 +320,8 @@ class LeaveFinder:
             gone = [
                 d
                 for d in candidates
-                if before is not None and self._gone(self.tiles[d], before, after, self._absent(d))
+                if before is not None
+                and self._gone(self.tiles[d], before, after, self._absent(d), compare=not self.occupies(d))
             ]
             if occupying and change == 1 and not gone:
                 gone = candidates  # 有单位撤下了，分不清是哪一个
