@@ -21,6 +21,7 @@ from maavideo2copilot.analyze.skills import (
     SelectRead,
     Span,
     associate,
+    merge_marker_reads,
     ready_spans,
     revise,
     skill_events,
@@ -29,6 +30,7 @@ from maavideo2copilot.observation import (
     Candidate,
     Direction,
     Evidence,
+    ReleaseBasis,
     SkillInfo,
     SkillTrigger,
     UnitSelect,
@@ -606,9 +608,11 @@ def test_select_without_a_ready_marker_followed_by_the_skill_effect_is_a_release
     rs = readings(idle(18.0, 22.4), steady(22.4, 26.0, ACTIVE))
     (event,) = skill_events([operator()], [select_at(20.6, 22.2)], {0: rs})
     assert (event.ready_start, event.released, event.select, event.unsure) == (None, 22.2, 0, False)
-    # 技能正在生效时点开看看：点开以前就是深色标记，不算
+    # 技能正在生效时点开看看：点开以前就是深色标记，那次点开不算，释放是深色标记开始的时候
     rs = readings(idle(18.0, 19.0), steady(19.0, 26.0, ACTIVE))
-    assert skill_events([operator()], [select_at(20.6, 22.2)], {0: rs}) == []
+    assert [(e.released, e.select) for e in skill_events([operator()], [select_at(20.6, 22.2)], {0: rs})] == [
+        (19.0, None)
+    ]
 
 
 def test_unit_hidden_by_its_skill_effect_is_not_taken_for_a_retreat(res, tmp_path):
@@ -632,3 +636,31 @@ def test_unit_hidden_by_its_skill_effect_is_not_taken_for_a_retreat(res, tmp_pat
     )
     _, _, skills, _ = follow(res, back, tmp_path / "retreat", [event])
     assert [(e.released, e.unsure) for e in skills] == [(None, False)]
+
+
+def test_each_run_of_the_skill_effect_is_one_release_even_with_no_marker_or_select_seen():
+    # 塔露拉那样：就绪标记只读到一次就换成一长串深色标记；撤下再放以后没读到就绪就又是一串深色标记
+    first = readings(idle(38.4, 41.8), [(41.8, READY)], steady(42.2, 60.2, ACTIVE), [(60.4, IDLE), (61.0, ACTIVE)])
+    events = skill_events([operator()], [select_at(60.4, 60.6), select_at(61.4, 61.6)], {0: first})
+    # 技能生效期间点开看看不是又放了一次
+    assert [(e.released, e.basis) for e in events] == [(42.2, ReleaseBasis.ACTIVE)]
+    again = readings(idle(100.2, 103.8), steady(104.0, 117.0, ACTIVE))
+    events = skill_events([operator(), operator()], [], {0: first, 1: again})
+    draft = compiled([operator(), operator()], [], events)
+    assert draft["copilot"]["opers"][0]["skill_usage"] == 1  # 一共放了两次：好了就用
+    assert not items_at(draft, "/opers/0/skill_usage")
+
+
+def test_one_release_is_not_counted_for_two_ready_spans():
+    # 歌蕾蒂娅那样：中间是点开的侧视机位（读不到），两段就绪之间没读到标记不在：同一段，点选只算一次
+    rs = readings(idle(50.0, 53.0), steady(53.0, 112.8), [(t, None) for t in (113.0, 113.4, 113.8)])
+    rs += readings(steady(114.4, 114.8), idle(114.8, 120.0))
+    events = skill_events([operator()], [select_at(113.0, 114.2)], {0: rs})
+    assert [(e.ready_start, e.released) for e in events] == [(53.0, 114.2)]
+
+
+def test_a_marker_sitting_lower_than_maa_crops_still_counts_as_ready():
+    # 稀音那样：MAA 的位置只裁到标记上沿（读成没有），往下一点的裁图读到就绪
+    assert merge_marker_reads(IDLE, READY) == READY
+    # 深色标记、读不到都按 MAA 的位置
+    assert merge_marker_reads(ACTIVE, IDLE) == ACTIVE and merge_marker_reads(None, IDLE) is None

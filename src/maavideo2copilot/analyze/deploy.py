@@ -57,7 +57,15 @@ from maavideo2copilot.analyze.screen import (
     Screen,
     ScreenReader,
 )
-from maavideo2copilot.analyze.skills import SelectRead, associate, marker_box, operator_deploy, overlaps
+from maavideo2copilot.analyze.skills import (
+    SelectRead,
+    associate,
+    marker_box,
+    marker_boxes,
+    merge_marker_reads,
+    operator_deploy,
+    overlaps,
+)
 from maavideo2copilot.analyze.video import Video
 from maavideo2copilot.draft import DEFAULT_THRESHOLDS
 from maavideo2copilot.draft.compiler import uncertainty
@@ -1034,12 +1042,13 @@ class DeployFinder:
             s = wanted[i]
             hud = [*_HUD, *(c.box for c in s.cards or ())]
             live = [d for d, (a, b) in windows.items() if a <= s.time < b and tiles[d] in self.geo.normal]
-            boxes = [marker_box(self.geo.normal[tiles[d]]) for d in live]
+            # 每个单位两处裁图（见 skills.marker_boxes），依次排在一起
+            boxes = [box for d in live for box in marker_boxes(self.geo.normal[tiles[d]])]
             clear = [k for k, box in enumerate(boxes) if not any(overlaps(box, h) for h in hud)]
             classes = classify(frame, [boxes[k] for k in clear])
             seen = dict(zip(clear, classes, strict=True))
             for k, d in enumerate(live):
-                readings[d].append((s.time, seen.get(k)))
+                readings[d].append((s.time, merge_marker_reads(seen.get(2 * k), seen.get(2 * k + 1))))
         return readings
 
     def _remaining_across(self, samples: Sequence[Sample], start: float, end: float) -> int | None:

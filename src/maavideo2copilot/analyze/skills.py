@@ -6,7 +6,7 @@
   被点开的单位上（评估视频上不同格子的单位，菱形都在画面同一处），菱形的位置因此定不了格子。
 - 技能就绪标记：手动触发的技能点满以后，场上单位头顶出现黄色菱形的就绪标记。用 MAA 判断技能好了没有的同一个模型
   （skill_ready_cls.onnx）在常规机位的扫描帧上逐个单位判断，裁图的位置也和 MAA 相同：格心向左 28、向上 140 像素起
-  64×64 的方块（见 marker_box）。模型分三类：就绪（READY）、没有标记（IDLE）、标记换成深色（ACTIVE，评估视频上
+  64×64 的方块（见 marker_box）；有的单位标记偏低，再往下裁一处（见 marker_boxes）。模型分三类：就绪（READY）、没有标记（IDLE）、标记换成深色（ACTIVE，评估视频上
   手动释放以后技能生效期间是这样）。就绪标记会闪，一两秒里有一秒左右读成没有，相隔不超过 _READY_GAP 秒的就绪
   读数连成一段（见 ready_spans）。自动触发的技能没有就绪标记。
 - 释放（见 skill_events）：手动技能要点开单位、点技能按钮才放，释放以后就绪标记消失。按画面上的依据判断：
@@ -18,6 +18,7 @@
     也算一次释放：不是技能正在生效时点开看看。
   - 点开的面板常常整段落在两张扫描帧之间、逐帧也没找到。没有释放的点选时，标记消失以后单位还在场上：接着读到
     深色标记（技能生效）的算释放；只是消失、没有别的依据的，按可能放了算、要核对（ReleaseBasis.VANISHED）。
+  - 接连读到深色标记（见 active_onsets）、前后又没有已经算上的释放：就绪标记和点开都落在扫描帧之间，也算一次释放。
   - 撤退的点选、单位离场时标记消失都不算释放。撤退和被打倒时“剩余可放置角色”加 1，读得出时按它判断单位还在
     不在（技能特效可能让检测框一时框不到单位），读不出时看检测框（见 DeployFinder.left_after、stays）。
   - 中间只有读不到的帧、没读到标记不在的两段就绪是同一段：标记没有被看到消失过。
@@ -59,6 +60,9 @@ Region = tuple[int, int, int, int]  # (x0, y0, x1, y1)
 READY, IDLE, ACTIVE = "ready", "idle", "active"
 _CLASSES = (ACTIVE, IDLE, READY)  # 模型输出的顺序（MAA 的 c、n、y）
 _MARKER_MOVE = (-28, -140, 64, 64)  # 就绪标记的裁图相对格心的位置和大小（MAA 的 BattleSkillReady.rectMove）
+# 有的单位头顶的标记比 MAA 的裁图位置低：评估视频上稀音的标记低 12–30 像素，MAA 的裁图只框到标记上沿和上面关卡格子的
+# 红框，读成没有标记。再往下这么多像素裁一次，两处有一处读到就绪就算就绪（见 merge_marker_reads）
+_MARKER_LOW = 12
 _MEAN = np.array([0.485, 0.456, 0.406], np.float32)
 _STD = np.array([0.229, 0.224, 0.225], np.float32)
 _MIN_PROB = 0.6  # 最可能的一类至少有这么大的概率，才算读出了；否则这一帧按读不到处理
@@ -81,6 +85,17 @@ def marker_box(center: tuple[float, float]) -> Region:
     dx, dy, w, h = _MARKER_MOVE
     x, y = round(center[0]) + dx, round(center[1]) + dy
     return x, y, x + w, y + h
+
+
+def marker_boxes(center: tuple[float, float]) -> tuple[Region, Region]:
+    """头顶就绪标记的两处裁图区域：MAA 的位置（marker_box）和往下 _MARKER_LOW 像素。"""
+    x0, y0, x1, y1 = marker_box(center)
+    return (x0, y0, x1, y1), (x0, y0 + _MARKER_LOW, x1, y1 + _MARKER_LOW)
+
+
+def merge_marker_reads(main: str | None, low: str | None) -> str | None:
+    """两处裁图的读数合成一次读数：有一处读到就绪就是就绪，否则取 MAA 位置的读数（深色标记按 MAA 的位置读得准）。"""
+    return READY if READY in (main, low) else main
 
 
 def overlaps(a: Region, b: Region) -> bool:
@@ -211,6 +226,26 @@ def _active(readings: Sequence[Reading], start: float, end: float, least: int = 
     return sum(c == ACTIVE and start < t <= end for t, c in readings) >= least
 
 
+_ACTIVE_GAP = 3.0  # 两次深色读数相隔不超过它（秒）、中间又没有就绪读数，算同一次技能生效（中间可能被界面或机位挡住）
+
+
+def active_onsets(readings: Sequence[Reading]) -> list[float]:
+    """技能生效的各段开始的时刻：深色读数连成的段（相隔不超过 _ACTIVE_GAP 秒、中间没有就绪读数），至少读到
+    _ACTIVE_MIN 次的才算（单独一次是误读）。"""
+    runs: list[list[float]] = []
+    ready_since = False  # 上一次深色读数以后读到过就绪
+    for t, c in readings:
+        if c == READY:
+            ready_since = True
+        elif c == ACTIVE:
+            if runs and not ready_since and t - runs[-1][-1] <= _ACTIVE_GAP:
+                runs[-1].append(t)
+            else:
+                runs.append([t])
+            ready_since = False
+    return [run[0] for run in runs if len(run) >= _ACTIVE_MIN]
+
+
 def _manual(
     events: list[SkillEvent],
     d: int,
@@ -262,9 +297,10 @@ def skill_events(
         by_cost = set(jumps.values())
         spans = ready_groups(rs)
         add = functools.partial(_manual, events, d, gives)
+        used: set[int] = set()  # 已经归给一段就绪的点选：一次点选只算一次释放
 
         for span in spans:
-            near = [(k, s) for k, s in mine if corroborates(s, span)]
+            near = [(k, s) for k, s in mine if corroborates(s, span) and k not in used]
             # 标记在点开以后才消失的点选才可能是释放；点开时看了一眼、标记还在的不是（撤退的那次点选已经剔除）
             vanished = [(k, s) for k, s in near if span.last <= s.end + _RELEASE_LAG]
             released, basis = None, None
@@ -279,9 +315,11 @@ def skill_events(
             items = ready_evidence(d, span)
             if released is not None:
                 k, s = released
+                used.add(k)
                 add(span, s.end, basis, k, items=items + s.evidence)
             unsure = [(k, s) for k, s in near if (k, s) != released] if multi_charge(event) else []
             for k, s in unsure:
+                used.add(k)
                 add(span, None, ReleaseBasis.SELECT, k, True, items + s.evidence)
             if released is not None or unsure:
                 continue
@@ -312,6 +350,13 @@ def skill_events(
                 continue
             add(None, s.end, basis, k, items=s.evidence)
             last = s.end
+        # 头顶接连读到深色标记（技能生效）、前后又没有已经算上的释放：就绪标记和点开都落在扫描帧之间（例如刚放下技能
+        # 就好了、马上放掉），也是一次释放，释放时刻取第一次读到深色标记
+        done = [e.released for e in events if e.deploy == d and e.released is not None]
+        for onset in active_onsets(rs) if manual else ():
+            if not any(t - _RELEASE_LAG <= onset <= t + _ACTIVE_WITHIN for t in done):
+                add(None, onset, ReleaseBasis.ACTIVE)
+                done.append(onset)
     return sorted(events, key=lambda e: (e.released or e.ready_start or 0.0, e.deploy))
 
 
