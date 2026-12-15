@@ -9,9 +9,17 @@ import pytest
 from maavideo2copilot.analyze import screen
 from maavideo2copilot.analyze.admission import split_battles
 from maavideo2copilot.analyze.deploy import Sample, find_cost_drops
-from maavideo2copilot.analyze.ocr import Text, decode
+from maavideo2copilot.analyze.ocr import Text, decode, decode_number
 from maavideo2copilot.analyze.pipeline import admission_frames, scan
-from maavideo2copilot.analyze.screen import BATTLE_SCREENS, DRONE, Card, RoleIcons, Screen, ScreenReader
+from maavideo2copilot.analyze.screen import (
+    BATTLE_SCREENS,
+    DRONE,
+    Card,
+    RoleIcons,
+    Screen,
+    ScreenReader,
+    without_lost_signs,
+)
 
 
 class NoIcons:
@@ -227,6 +235,96 @@ def test_digit_only_decoding_reads_a_lone_zero_but_not_noise():
     # 被遮住的费用：把握分散在各种字符上，只认数字也读不出有把握的数
     noise = np.array([[0.9, 0.05, 0.05, 0, 0], [0.05, 0.3, 0.1, 0.25, 0.3], [0.9, 0.05, 0.05, 0, 0]])
     assert decode(noise, chars, [1, 4]).score < 0.5
+
+
+# ---- 负数费用 ----
+
+NUMBER_CHARS = ["", "-", "5", "1"]  # 空白、负号和两个数字
+BLANK = [0.97, 0.01, 0.01, 0.01]
+FIVE = [0.01, 0.0, 0.99, 0.0]
+
+
+def number(minus_step):
+    return decode_number(np.array([BLANK, minus_step, BLANK, FIVE, BLANK]), NUMBER_CHARS, [2, 3], 1)
+
+
+def test_a_minus_sign_right_before_the_digits_is_read():
+    assert number([0.02, 0.97, 0.0, 0.01]).text == "-5"
+    assert number(BLANK).text == "5"
+
+
+def test_a_faint_dash_before_the_digits_is_not_a_minus_sign():
+    # 背景纹理、UI 线条读成负号时把握不高：只认负号很有把握的
+    faint = number([0.4, 0.6, 0.0, 0.0])
+    assert (faint.text, faint.score) == ("5", 0.99)
+
+
+def test_a_minus_sign_that_the_digits_disagree_with_is_unreadable():
+    # 只认数字时这一步读成“1”（“15”），允许负号时读成“-5”：读不出符号，按读不出处理
+    disagree = number([0.02, 0.93, 0.0, 0.05])
+    assert decode(np.array([BLANK, [0.02, 0.93, 0.0, 0.05], BLANK, FIVE, BLANK]), NUMBER_CHARS, [2, 3]).text == "15"
+    assert disagree.score == 0.0
+
+
+def test_a_negative_cost_is_read_as_a_negative_number():
+    # 110189：伊内丝放下后费用栏显示“−5”
+    ocr = CostOcr({UPPER: ("-5", 0.99), LOWER: ("", 0.0)})
+    reading = ScreenReader(ocr, elite_icons=None, role_icons=NO_ICONS).read(rows_frame())
+    assert (reading.screen, reading.cost) == (Screen.BATTLE, -5)
+
+
+def costs_script(*values):
+    """开场转场之后的战斗画面：常见位置的费用依次读成 values，低一些的位置读不出，击杀数一直是 0/7。"""
+    return OPENING + [{UPPER: (v, 0.99), "kills": "0/7"} for v in values]
+
+
+def battle_drops(samples, battle):
+    return find_cost_drops(
+        [
+            Sample(s.index, s.time, s.reading.screen, s.reading.cost)
+            for s in samples[battle.first : battle.end + 1]
+            if s.reading.screen in BATTLE_SCREENS
+        ]
+    )
+
+
+# 110189：费用 4 时放下伊内丝，费用降到 −5；撤下她返还 4 点，回到 −1；之后自然回费到 −1、0、1、2
+INES = ["4"] * 5 + ["-5"] * 5 + ["-1"] * 3 + ["0"] * 3 + ["1"] * 3 + ["2"] * 3
+
+
+def test_negative_to_negative_and_negative_to_positive_changes_are_not_cost_drops():
+    samples, (battle,) = scanned(costs_script(*INES))
+    assert [(d.before.cost, d.after.cost) for d in battle_drops(samples, battle)] == [(4, -5)]
+
+
+def test_the_refund_on_a_negative_cost_matches_half_of_the_signed_drop():
+    samples, (battle,) = scanned(costs_script(*INES))
+    (drop,) = battle_drops(samples, battle)
+    assert drop.amount == 9
+    refund = next(s.reading.cost for s in samples if s.index > drop.after.index and s.reading.cost != -5) - (-5)
+    assert refund == drop.amount // 2
+
+
+def test_a_reading_that_lost_its_minus_sign_is_unreadable():
+    # 伊内丝放下后有一帧没读出负号：“5”夹在 −5 之间，不能让骤降当成没有持续的误读
+    samples, (battle,) = scanned(costs_script(*(["4"] * 5 + ["-5", "5", "-5", "-5", "-5"] + ["-1"] * 5)))
+    lost = samples[len(OPENING) + 6]
+    assert (lost.reading.screen, lost.reading.cost) == (Screen.BATTLE, None)
+    assert [(d.before.cost, d.after.cost) for d in battle_drops(samples, battle)] == [(4, -5)]
+
+
+@pytest.mark.parametrize(
+    ("costs", "kept"),
+    [
+        ([-5, 5, 5, -1], [-5, None, None, -1]),
+        ([-1, 0, 1, -8], [-1, 0, 1, -8]),  # 读到了 0：费用真的回到过正数，之后又部署了一次
+        ([-5, 7, -5], [-5, 7, -5]),  # 添上负号也接不上前后，是别的误读，交给骤降的误读规则
+        ([4, 5, -5, None, -5], [4, 5, -5, None, -5]),  # 一边不是负数，不算夹在中间
+        ([-5, None, 5, None, -5], [-5, None, None, None, -5]),
+    ],
+)
+def test_only_positive_readings_between_negative_ones_lose_their_value(costs, kept):
+    assert without_lost_signs(costs) == kept
 
 
 def name_strip(*blocks, dot=None):

@@ -93,6 +93,7 @@ ROSTER_REGIONS = tuple((x + 5, 325, x + 125, 352) for x in _CARD_LEFTS) + tuple(
 )
 
 _MIN_SCORE = 0.8
+_COST = re.compile(r"-?\d{1,2}")  # 右下角的费用；费用为负时数字前面有负号
 _COUNT_SCORE = 0.7  # 卡片数量角标“×N”的文字识别把握下限；角标的字小，把握普遍比其他读数低
 _REMAINING_SCORE = 0.6  # “剩余可放置角色”整行的把握下限：前面的汉字常读错一两个（“剩杀可放置角色”），数字仍读得对
 _REMAINING = re.compile(r"置.*?(\d{1,2})\s*$")
@@ -193,6 +194,26 @@ def vote(votes: list[int], reads: Sequence[tuple[int | None, float]]) -> None:
 def leading(votes: Sequence[int]) -> int:
     """票数最多的位置；同样多时取前一个。"""
     return votes.index(max(votes))
+
+
+def without_lost_signs(costs: Sequence[int | None]) -> list[int | None]:
+    """费用读数里没读出负号的读数改成读不出（None）。费用为负时，个别帧可能只读出数字、没读出负号，例如 −5 中间
+    夹着一次 5，会把部署的骤降当成没有持续的误读。夹在两次负数读数之间的一段正数读数（中间读不出的不算），添上负号后
+    每个都落在两边的负数读数之间（含两端）时，就是这种读数。费用真的从负数回到正数、又因部署降回负数时，中间会读到 0，
+    不在此列。costs 是按时间排列的读数，读不出为 None。"""
+    result = list(costs)
+    last = None  # 上一次负数读数的下标；读到 0 以后为 None
+    for k, cost in enumerate(costs):
+        if cost is None or cost > 0:
+            continue
+        if cost < 0 and last is not None:
+            low, high = sorted((costs[last], cost))
+            between = [j for j in range(last + 1, k) if costs[j] is not None]
+            if all(low <= -costs[j] <= high for j in between):
+                for j in between:
+                    result[j] = None
+        last = k if cost < 0 else None
+    return result
 
 
 Region = tuple[int, int, int, int]  # (x0, y0, x1, y1)
@@ -487,11 +508,12 @@ class ScreenReader:
         return text.text if text.score >= _MIN_SCORE else None
 
     def _cost_reads(self, frame: np.ndarray) -> tuple[tuple[int | None, float], ...]:
-        """COST_REGIONS 的每个位置都只认数字地读一次：(读数, 把握)，读不出时是 (None, 0)。"""
+        """COST_REGIONS 的每个位置都只认数字（和数字前面的负号）地读一次：(读数, 把握)，读不出时是 (None, 0)。
+        费用可以是负数（伊内丝这类干员费用不够时也能部署），负号读得出时读数是负数。"""
         reads = []
         for region in COST_REGIONS:
             text = self._ocr(_crop(frame, region), digits=True)
-            readable = text.score >= _MIN_SCORE and text.text.isdigit() and len(text.text) <= 2
+            readable = text.score >= _MIN_SCORE and _COST.fullmatch(text.text)
             reads.append((int(text.text), text.score) if readable else (None, 0.0))
         return tuple(reads)
 
