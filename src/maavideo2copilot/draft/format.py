@@ -91,6 +91,26 @@ class UnitEventJSON(TypedDict):
     evidence: list[EvidenceJSON]
 
 
+class DepartureJSON(TypedDict):
+    """离场列表的一项：撤退以外的离场（被击倒、到时消失、被触发后消耗）。不写进作业；定稿的格子占用检查用它。"""
+
+    id: str  # 如 l1
+    unit: str  # 离场的单位的部署动作（/actions/M，按草稿里的原始位置）
+    pointer: str  # 离场的位置：离场之后的第一个动作之前（/actions/N，同核对型待确认项）
+    video_time: float
+    reason: Literal["defeated", "expired", "consumed"]  # 被击倒、到时消失、被触发后消耗
+    message: str
+    evidence: list[EvidenceJSON]
+
+
+class RetreatUnitJSON(TypedDict):
+    """撤退动作撤下的是哪一次部署：定稿时部署的类别由类别型待确认项定下来以后，撤退动作跟着改写（干员按名字，召唤物
+    和关卡装置按格子）。"""
+
+    retreat: str  # 撤退动作，/actions/N
+    unit: str  # 撤下的单位的部署动作，/actions/M
+
+
 class ResourcesJSON(TypedDict):
     maa: str  # 完整提交 SHA
     gamedata: str
@@ -108,3 +128,5 @@ class DraftJSON(TypedDict):
     unit_kinds: list[str | None]  # 每个动作部署的单位类别（UnitKind 的取值），不是部署动作时为 None；下标同上
     hints: list[HintJSON]  # 提示列表
     unit_events: list[UnitEventJSON]  # 点选和技能事件
+    departures: list[DepartureJSON]  # 离场列表
+    retreat_units: list[RetreatUnitJSON]  # 撤退动作撤下的部署

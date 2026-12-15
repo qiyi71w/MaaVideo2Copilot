@@ -20,6 +20,7 @@ from maavideo2copilot.draft.format import (
     KEEP,
     NONE_MISSING,
     REVIEW,
+    DepartureJSON,
     DifficultyBasisJSON,
     DraftJSON,
     EvidenceJSON,
@@ -30,7 +31,13 @@ from maavideo2copilot.draft.format import (
 
 REPORT_FILE = "report.html"
 
-_ACTION_TYPES = {"Deploy": "部署", "SpeedUp": "切换倍速", "SkillDaemon": "摆完挂机（SkillDaemon）"}
+_ACTION_TYPES = {
+    "Deploy": "部署",
+    "Retreat": "撤退",
+    "SpeedUp": "切换倍速",
+    "SkillDaemon": "摆完挂机（SkillDaemon）",
+}
+_LEAVE_REASONS = {"defeated": "被击倒", "expired": "到时消失", "consumed": "被触发后消耗"}
 _FIELDS = {
     "name": "干员",
     "role": "职业（role）",
@@ -111,7 +118,7 @@ def _value(field: str | None, value: Any, literal: bool = True) -> str:
 
 
 def _action_title(action: Any, kind: str | None = None) -> str:
-    """动作标题。召唤物和关卡装置的部署标出类别，干员的部署照旧只写名字。"""
+    """动作标题。召唤物和关卡装置的部署标出类别，干员的部署照旧只写名字；撤退写名字，按格子撤退时写“按格子”。"""
     if not isinstance(action, dict):
         return "动作"
     kind_of_action = action.get("type")
@@ -119,6 +126,8 @@ def _action_title(action: Any, kind: str | None = None) -> str:
     if kind_of_action == "Deploy":
         unit = _KINDS.get(kind) if kind not in (None, "operator") else None
         title += f"{unit or ''} {action.get('name') or ('（名字未定）' if unit else '（干员未定）')}"
+    elif kind_of_action == "Retreat":
+        title += f" {action['name']}" if action.get("name") else "（按格子）"
     return title
 
 
@@ -126,7 +135,7 @@ def _action_label(actions: list[Any], kinds: list[Any], i: int) -> str:
     """“第 N 个动作（部署 塔露拉，格子 [5, 3]）”。"""
     action = actions[i] if i < len(actions) else None
     detail = _action_title(action, kinds[i] if i < len(kinds) else None)
-    if isinstance(action, dict) and action.get("type") == "Deploy" and action.get("location") is not None:
+    if isinstance(action, dict) and action.get("type") in ("Deploy", "Retreat") and action.get("location") is not None:
         detail += f"，格子 {_literal(action['location'])}"
     return f"第 {i + 1} 个动作（{detail}）"
 
@@ -315,6 +324,33 @@ def _event_label(item: UnitEventJSON) -> str:
     return "技能释放" if item.get("released") is not None else "技能就绪"
 
 
+def _leave_row(item: DepartureJSON, actions: list[Any], kinds: list[Any]) -> str:
+    """时间线里离场列表的一项：时刻、原因、是哪个单位（链接到它的部署动作），以及离场前后的画面。"""
+    lid = _e(item["id"])
+    time = item.get("video_time")
+    stamp = f'<span class="time">{_e(clock(time))}</span> ' if isinstance(time, int | float) else ""
+    unit = _index(_tokens(item["unit"]), "actions")
+    who = (
+        f'<p class="event-unit">单位：<a href="#a{unit + 1}">{_e(_action_label(actions, kinds, unit))}</a></p>'
+        if unit is not None and unit < len(actions)
+        else ""
+    )
+    return (
+        f'<li class="leave" id="{lid}"><div class="n">离场</div><div class="body">'
+        f'<p class="event-line">{stamp}{_e(item["message"])}</p>{who}{_evidence(item["evidence"])}</div></li>'
+    )
+
+
+def _leave_links(items: list[DepartureJSON]) -> str:
+    """部署动作下面标出这个单位后来的离场（不写成动作）。"""
+    if not items:
+        return ""
+    links = "、".join(
+        f'<a href="#{_e(x["id"])}">{_e(x["id"])} {_e(_LEAVE_REASONS.get(x.get("reason"), "离场"))}</a>' for x in items
+    )
+    return f'<p class="leave-links">之后离场（不写成动作）：{links}</p>'
+
+
 def _event_row(item: UnitEventJSON, actions: list[Any], kinds: list[Any]) -> str:
     """时间线里的点选场上单位和技能事件：时刻、发生了什么、是哪个单位（链接到它的部署动作），以及证据图。"""
     eid = _e(item["id"])
@@ -350,28 +386,40 @@ def _timeline(draft: DraftJSON) -> str:
     hints = _by_action([h for h in draft.get("hints", []) if h.get("kind") != CAMERA_MOVE])
     moves = _by_action([h for h in draft.get("hints", []) if h.get("kind") == CAMERA_MOVE])
     events = _by_action(draft.get("unit_events", []))
+    leaves = _by_action(draft.get("departures", []))
+    left_from: dict[int, list[DepartureJSON]] = {}  # 部署动作的下标 -> 这个单位的离场
+    for x in draft.get("departures", []):
+        unit = _index(_tokens(x["unit"]), "actions")
+        if unit is not None:
+            left_from.setdefault(unit, []).append(x)
+
+    def happenings(i: int) -> list[str]:
+        """第 i 个动作之前的点选、技能事件和离场，按时间排列。"""
+        rows = [(item.get("video_time") or 0.0, _event_row(item, actions, kinds)) for item in events.get(i, [])]
+        rows += [(item.get("video_time") or 0.0, _leave_row(item, actions, kinds)) for item in leaves.get(i, [])]
+        return [row for _, row in sorted(rows, key=lambda r: r[0])]
+
     rows = []
     for i, action in enumerate(actions):
         rows += [_cut_row(item) for item in cuts.get(i, [])]
         rows += [_camera_row(hint) for hint in moves.get(i, [])]
-        rows += [_event_row(item, actions, kinds) for item in events.get(i, [])]
+        rows += happenings(i)
         # 草稿里没有动作本身的时刻（部署时刻是费用骤降那一帧，没有骤降的部署是拖卡界面结束后的第一帧），只有各条证据的
         # 视频时间，写在每张证据图下面。
         items = evidence[i] if i < len(evidence) else []
-        fields = _deploy_fields(action) if isinstance(action, dict) and action.get("type") == "Deploy" else ""
+        targeted = isinstance(action, dict) and action.get("type") in ("Deploy", "Retreat")
+        fields = _deploy_fields(action) if targeted else ""
         kind = kinds[i] if i < len(kinds) else None
         title = _action_title(action, kind)
         flags = _pending_links([(item, _tokens(item["pointer"])) for item in pending.get(i, [])], kind)
         rows.append(
             f'<li class="action" id="a{i + 1}"><div class="n">动作 {i + 1}</div>'
             f'<div class="body"><h3>{_e(title)}</h3>{fields}'
-            f"{flags}{_hint_links(hints.get(i, []))}{_evidence(items)}</div></li>"
+            f"{flags}{_hint_links(hints.get(i, []))}{_leave_links(left_from.get(i, []))}{_evidence(items)}</div></li>"
         )
     rows += [_cut_row(item) for i, group in sorted(cuts.items()) if i >= len(actions) for item in group]
     rows += [_camera_row(hint) for i, group in sorted(moves.items()) if i >= len(actions) for hint in group]
-    rows += [
-        _event_row(item, actions, kinds) for i, group in sorted(events.items()) if i >= len(actions) for item in group
-    ]
+    rows += [row for i in sorted(set(events) | set(leaves)) if i >= len(actions) for row in happenings(i)]
     return f'<ol class="timeline">{"".join(rows)}</ol>'
 
 
@@ -553,7 +601,7 @@ main > section { padding-top: 40px; scroll-margin-top: 48px; }
 h2 { font-size: 1.25rem; margin: 0 0 16px; font-weight: 650; }
 h3 { font-size: 1.05rem; margin: 0; font-weight: 600; line-height: 1.45; }
 .item, .hint { padding: 20px 0 28px; border-top: 1px solid var(--line); scroll-margin-top: 48px; }
-.item:target, .hint:target, .action:target, .cut:target, .move:target, .event:target { background: var(--attention-soft); margin: 0 -12px; padding-left: 12px; padding-right: 12px; }
+.item:target, .hint:target, .action:target, .cut:target, .move:target, .event:target, .leave:target { background: var(--attention-soft); margin: 0 -12px; padding-left: 12px; padding-right: 12px; }
 .item-head { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: baseline; gap: 4px 16px; }
 .pid { color: var(--attention); font-weight: 700; margin-right: 10px; font-variant-numeric: tabular-nums; }
 .hid { color: var(--muted); font-weight: 700; margin-right: 10px; font-variant-numeric: tabular-nums; }
@@ -599,7 +647,10 @@ figcaption .time { color: var(--ink); font-weight: 600; margin-right: 4px; }
 .event-line { margin: 0; max-width: 75ch; }
 .event-line .time, .event-unit .time { color: var(--ink); font-weight: 600; margin-right: 4px; }
 .event-unit { margin: 4px 0 0; color: var(--muted); }
-.event .evidence { margin-top: 10px; }
+.event .evidence, .leave .evidence { margin-top: 10px; }
+.leave { display: grid; grid-template-columns: 112px 1fr; gap: 16px; padding: 12px 0 16px;
+  border-top: 1px dotted var(--line); scroll-margin-top: 48px; }
+.leave .n { font-weight: 600; line-height: 1.45; color: var(--muted); }
 .fields { display: flex; flex-wrap: wrap; gap: 4px 32px; margin: 8px 0 0; }
 .fields > div, .info > div { display: flex; gap: 8px; }
 dt { color: var(--muted); }
@@ -608,7 +659,7 @@ dd { margin: 0; }
 .basis { margin: 2px 0 0; color: var(--muted); }
 .flags { margin: 8px 0 0; color: var(--attention); font-weight: 600; }
 .flags a { font-weight: 600; }
-.hint-links { margin: 8px 0 0; color: var(--muted); }
+.hint-links, .leave-links { margin: 8px 0 0; color: var(--muted); }
 .info { display: grid; gap: 8px; margin: 0; }
 .info dt { flex: 0 0 9em; }
 .opers { margin: 32px 0 64px; scroll-margin-top: 48px; }
@@ -616,7 +667,7 @@ dd { margin: 0; }
 @media (max-width: 640px) {
   header.page, main { padding-left: 16px; padding-right: 16px; }
   nav { gap: 16px; padding-left: 16px; }
-  .action, .cut, .move, .event { grid-template-columns: 1fr; gap: 4px; }
+  .action, .cut, .move, .event, .leave { grid-template-columns: 1fr; gap: 4px; }
   .candidates { min-width: 0; width: 100%; }
 }
 """

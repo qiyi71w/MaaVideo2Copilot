@@ -96,6 +96,7 @@ _UNSURE = "unsure"  # _preplaced_verdict：分不清是部署还是点开预置�
 _DRAG_LOOKBACK = 20.0  # 往前找拖卡界面的最长时间（秒）
 _DRAG_GAP = 1.0  # 拖卡界面最晚在骤降前多久结束（秒）
 _BEFORE = 3.0  # 拖卡之前取多长时间的常规机位画面判断格子占用（秒）
+_VACATED_FRAMES = 3  # 拖卡前最后这么多张常规机位画面上都没框到、又看到剩余可放置角色加 1，算格子已经空了
 _AFTER = 4.0  # 骤降之后取多长时间的常规机位画面确认干员出现（秒）
 _UI_MARGIN = 0.5  # 从拖卡开始前多久起找朝向选择 UI（秒）
 _UI_RUN_GAP = 5  # 朝向选择 UI 连续出现时允许缺的帧数
@@ -413,7 +414,8 @@ def _last_card_icon(icons: Sequence[bool | None]) -> bool | None:
     return values[-1] if len(values) - 1 - tail >= 2 else _majority(values)
 
 
-def _blurred(frame: np.ndarray) -> np.ndarray:
+def blurred(frame: np.ndarray) -> np.ndarray:
+    """逐格比较画面变化用的灰度模糊图。"""
     return cv2.GaussianBlur(cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY), (5, 5), 0).astype(np.float32)
 
 
@@ -425,6 +427,41 @@ def _patch(normal: Mapping[Tile, tuple[float, float]]) -> int:
     gaps = np.sqrt(((centers[:, None] - centers[None]) ** 2).sum(-1))
     np.fill_diagonal(gaps, np.inf)
     return max(6, round(float(np.median(gaps.min(axis=1))) * _PATCH))
+
+
+def tile_boxes(
+    normal: Mapping[Tile, tuple[float, float]], shape: tuple[int, ...], hud: Sequence[tuple[int, int, int, int]] = ()
+) -> dict[Tile, tuple[slice, slice]]:
+    """常规机位上逐格比较画面变化的区域（normal 是这一视角下的投影格心）：格心左右各取 _patch 像素，向上取两倍
+    （单位立在格子上方）。被 hud 里的区域（界面）挡住的格子不比较。"""
+    height, width = shape[:2]
+    r = _patch(normal)
+    boxes = {}
+    for t, (cx, cy) in normal.items():
+        x, y = round(cx), round(cy)
+        x0, y0, x1, y1 = max(0, x - r), max(0, y - 2 * r), min(width, x + r), min(height, y + r // 2)
+        if (
+            x0 < x1
+            and y0 < y1
+            and not any(x0 < hx1 and hx0 < x1 and y0 < hy1 and hy0 < y1 for hx0, hy0, hx1, hy1 in hud)
+        ):
+            boxes[t] = (slice(y0, y1), slice(x0, x1))
+    return boxes
+
+
+def _vacated(before: Sequence[set[Tile]], remaining: Sequence[int | None]) -> set[Tile]:
+    """拖卡前已经空了的格子：上面的单位被击倒或撤下了。before 是拖卡前各张常规机位画面上框到单位的格子，remaining
+    是同一批画面上的“剩余可放置角色”。一个格子最后一次框到以后，又有至少 _VACATED_FRAMES 张画面都没框到，而且
+    这之后“剩余可放置角色”的稳定读数加了 1，才算空了：检测框一时框不到单位很常见，只看检测框会把占着的格子放出来。"""
+    reads = [(k, r) for k, r in enumerate(remaining) if r is not None]
+    stable = [(k, r) for (k, r), (_, r2) in itertools.pairwise(reads) if r == r2]
+    rises = [k2 for (_, r1), (k2, r2) in itertools.pairwise(stable) if r2 - r1 == 1]
+    vacated = set()
+    for t in set().union(*before):
+        last = max(k for k, tiles in enumerate(before) if t in tiles)
+        if len(before) - 1 - last >= _VACATED_FRAMES and any(k > last for k in rises):
+            vacated.add(t)
+    return vacated
 
 
 def _card_name(card: Card) -> str:
@@ -514,6 +551,7 @@ class _Window:
     ui_frames: dict[int, np.ndarray] = field(default_factory=dict)  # 找到朝向选择 UI 的各帧
     # 检测框按画面记下，换算成格子要看部署时的视角（见 StageGeometry.at）
     before: list[list[Box]] = field(default_factory=list)  # 拖卡前的常规机位画面上的检测框
+    before_remaining: list[int | None] = field(default_factory=list)  # 同一批画面上的“剩余可放置角色”
     after: list[tuple[int, list[Box], np.ndarray]] = field(default_factory=list)  # 骤降后：(帧号, 检测框, 画面)
     panels: list[tuple[int, PanelText]] = field(default_factory=list)  # (帧号, 信息面板读数)
     side_frame: tuple[int, np.ndarray] | None = None  # 骤降前最后一张侧视机位画面
@@ -774,13 +812,15 @@ class DeployFinder:
     def _read_window(self, drop: CostDrop, drag_start: Sample | None, by_index: dict[int, Sample]) -> _Window:
         """逐帧读一次部署前后的画面。
         扫描帧里没有拖卡界面时（拖卡很快，落在两张扫描帧之间），骤降前一张扫描帧和骤降之间没抽到的帧也看一下
-        是不是侧视机位的拖卡界面：每次这样的骤降只多读几帧。"""
+        是不是侧视机位的拖卡界面：每次这样的骤降只多读几帧。
+        拖卡前点开过场上单位（侧视机位）、之后又有常规机位画面时，判断格子占用只用之后的画面：作者可能刚把单位撤下。"""
         fps = self.video.fps
         first = (drag_start or drop.before).index
         start = first - round(_BEFORE * fps)
         ui_start = first - round(_UI_MARGIN * fps)
         stop = drop.after.index + round(_AFTER * fps) + 1
         w = _Window()
+        stale = 0  # 拖卡前最后一次侧视机位之前的常规机位画面数
         for i, frame in self.video.frames(start, stop):
             sample = by_index.get(i)
             if w.drop_index is None:
@@ -803,14 +843,20 @@ class DeployFinder:
                     w.panels.append((i, self.reader.panel(frame)))
                     w.icons.append((i, self.reader.summon_panel(frame)))
                     w.side_frame = (i, frame)
+            if sample is not None and i < first and sample.screen == Screen.BATTLE_SIDE:
+                stale = len(w.before)
             if sample is None or sample.screen != Screen.BATTLE:
                 continue
             if i < first:
                 w.before.append(self.detector(frame))
+                w.before_remaining.append(sample.remaining)
                 if self.video.time(first) - self.video.time(i) >= _BASE_LEAD:
                     w.base = (i, frame)
             elif w.drop_index is not None and i > w.drop_index:
                 w.after.append((i, self.detector(frame), frame))
+        if stale < len(w.before):
+            w.before = w.before[stale:]
+            w.before_remaining = w.before_remaining[stale:]
         return w
 
     def _panel_evidence(self, panels: list[tuple[int, PanelText]], identity: Identity, number: int) -> Evidence | None:
@@ -940,11 +986,11 @@ class DeployFinder:
         w, identity = seen.w, seen.identity
         before = [occupied_tiles(boxes, geo.normal) for boxes in w.before]
         # 当时被占用的格子：之前部署过、拖卡前仍检测得到的格子（没有可用画面时按仍被占用处理）。干员按拖卡前
-        # _BEFORE 秒内的检测框，不放在任何占着的格子上；召唤物和关卡装置（例如落地即爆、常在同一格连续部署的棋子）
-        # 只看拖卡前最后一张常规机位画面：那时格子上还有单位才算占着。移动后的视角估不出来时，之前部署的格子也定不下来，
-        # 不按占用排除。
+        # _BEFORE 秒内的检测框，不放在任何占着的格子上（检测框会一时框不到单位），但拖卡前单位被击倒或撤下、格子已经
+        # 空了的不算（见 _vacated）；召唤物和关卡装置（例如落地即爆、常在同一格连续部署的棋子）只看拖卡前最后一张常规
+        # 机位画面：那时格子上还有单位才算占着。移动后的视角估不出来时，之前部署的格子也定不下来，不按占用排除。
         operator = all(c.value == UnitKind.OPERATOR for c in identity.kind)
-        seen_before = set().union(*before) if before else None
+        seen_before = set().union(*before) - _vacated(before, w.before_remaining) if before else None
         still = (before[-1] if before else None) if not operator else seen_before
         occupied = {t for t in deployed if still is None or t in still} if geo.known else set()
         allowed = self._allowed(identity, occupied)
@@ -1301,37 +1347,52 @@ class DeployFinder:
                 readings[d].append((s.time, reads[d].pop() if len(reads[d]) == 1 else None))
         return readings
 
-    def _remaining_across(self, samples: Sequence[Sample], start: float, end: float) -> int | None:
-        """start 以前和 end 以后（_SETTLE 到 _LEAVE_AFTER 秒）的常规机位画面上“剩余可放置角色”之差，见 remaining_change。"""
-        before = [s for s in samples if s.screen == Screen.BATTLE and start - _AFTER <= s.time < start]
-        after = [s for s in samples if s.screen == Screen.BATTLE and end + _SETTLE <= s.time <= end + _LEAVE_AFTER]
-        return remaining_change(before, after)
+    @staticmethod
+    def _settled_after(samples: Sequence[Sample], when: float, until: float | None) -> list[Sample]:
+        """when 以后 _SETTLE 到 _LEAVE_AFTER 秒内的常规机位扫描帧；给了 until 时只到 until 以前（下一次操作开始以前）。"""
+        stop = when + _LEAVE_AFTER
+        return [
+            s
+            for s in samples
+            if s.screen == Screen.BATTLE and when + _SETTLE <= s.time <= stop and (until is None or s.time < until)
+        ]
 
-    def left_after(self, samples: Sequence[Sample], select: UnitSelect, tile: Tile) -> bool:
+    def remaining_across(
+        self, samples: Sequence[Sample], start: float, end: float, until: float | None = None
+    ) -> int | None:
+        """start 以前和 end 以后（_SETTLE 到 _LEAVE_AFTER 秒，给了 until 时到 until 以前）的常规机位画面上
+        “剩余可放置角色”之差，见 remaining_change。"""
+        before = [s for s in samples if s.screen == Screen.BATTLE and start - _AFTER <= s.time < start]
+        return remaining_change(before, self._settled_after(samples, end, until))
+
+    def left_after(self, samples: Sequence[Sample], select: UnitSelect, tile: Tile, until: float | None = None) -> bool:
         """这次点选把单位撤下了（撤退），不是放技能。撤退时“剩余可放置角色”加 1：读得出时按它判断（不变就不是撤退，
         技能特效可能让检测框一时框不到单位）；加 1 时还要单位之后不是确定还在（见 present_after）。读不出时看检测框：
-        点选以前框到了 tile 上的单位，点选以后不在了。看不出来时为 False。"""
-        change = self._remaining_across(samples, select.start, select.end)
+        点选以前框到了 tile 上的单位，点选以后不在了。看不出来时为 False。until 是紧接着的下一次操作（点选、拖卡）
+        开始的时刻：之后的读数算那一次的，不拿来判断这一次。"""
+        change = self.remaining_across(samples, select.start, select.end, until)
         if change is not None:
-            return change == 1 and self.present_after(samples, tile, select.end) is not True
+            return change == 1 and self.present_after(samples, tile, select.end, until) is not True
         before = [s for s in samples if s.screen == Screen.BATTLE and select.start - _AFTER <= s.time < select.start]
         if not before:
             return False
         ((i, frame),) = self.video.pick([before[-1].index])
-        return self._boxed(i, frame, tile) is True and self.present_after(samples, tile, select.end) is False
+        return self._boxed(i, frame, tile) is True and self.present_after(samples, tile, select.end, until) is False
 
     def stays(self, samples: Sequence[Sample], tile: Tile, when: float) -> bool | None:
         """tile 上的单位在 when 前后还在场上：“剩余可放置角色”读得出时，不变为在、加 1 为不在（撤退和被打倒都会加 1；
         技能特效可能让检测框一时框不到单位）；读不出时看检测框（见 present_after）。看不出来时为 None。"""
-        change = self._remaining_across(samples, when, when)
+        change = self.remaining_across(samples, when, when)
         if change is not None:
             return {0: True, 1: False}.get(change)
         return self.present_after(samples, tile, when)
 
-    def present_after(self, samples: Sequence[Sample], tile: Tile, when: float) -> bool | None:
-        """when 以后 _SETTLE 到 _LEAVE_AFTER 秒内最早和最晚的两张常规机位画面上，检测框都框到了 tile 上的单位（True）、
-        都没有框到（False）。两张不一致或者画面不够、看不出来时为 None。"""
-        after = [s for s in samples if s.screen == Screen.BATTLE and when + _SETTLE <= s.time <= when + _LEAVE_AFTER]
+    def present_after(
+        self, samples: Sequence[Sample], tile: Tile, when: float, until: float | None = None
+    ) -> bool | None:
+        """when 以后 _SETTLE 到 _LEAVE_AFTER 秒内（给了 until 时到 until 以前）最早和最晚的两张常规机位画面上，检测框
+        都框到了 tile 上的单位（True）、都没有框到（False）。两张不一致或者画面不够、看不出来时为 None。"""
+        after = self._settled_after(samples, when, until)
         if len(after) < 2:
             return None
         seen = {self._boxed(i, f, tile) for i, f in self.video.pick([after[0].index, after[-1].index])}
@@ -1480,25 +1541,14 @@ class DeployFinder:
         两项都为空，没有哪个格子变化够大时候选为空。"""
         if base is None or not (early or landed):
             return {}, {}
-        reference = _blurred(base[1])
-        height, width = reference.shape
-        r = _patch(geo.normal)
-        boxes = {}
-        for t, (cx, cy) in geo.normal.items():
-            x, y = round(cx), round(cy)
-            x0, y0, x1, y1 = max(0, x - r), max(0, y - 2 * r), min(width, x + r), min(height, y + r // 2)
-            if (
-                x0 < x1
-                and y0 < y1
-                and not any(x0 < hx1 and hx0 < x1 and y0 < hy1 and hy0 < y1 for hx0, hy0, hx1, hy1 in hud)
-            ):
-                boxes[t] = (slice(y0, y1), slice(x0, x1))
+        reference = blurred(base[1])
+        boxes = tile_boxes(geo.normal, reference.shape, hud)
         if not boxes:
             return {}, {}
 
         def change(frame: np.ndarray) -> dict[Tile, float] | None:
             """一张画面上各格的变化量；整幅画面都变了时为 None。"""
-            diff = np.abs(_blurred(frame) - reference)
+            diff = np.abs(blurred(frame) - reference)
             result = {t: float(diff[box].mean()) for t, box in boxes.items()}
             return None if float(np.median(list(result.values()))) > _DROP_NOISE else result
 

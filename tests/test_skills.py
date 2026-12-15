@@ -358,7 +358,7 @@ def skill_finder(res, frames, tmp_path, devices=(), preplaced=None):
 def follow(res, frames, tmp_path, events):
     finder, samples, tl = skill_finder(res, frames, tmp_path)
     finder.units = list(finder.devices)  # 没跑 find：面板也要认得出本关的关卡装置
-    return follow_up(finder, samples, events, tl.classify)
+    return follow_up(finder, samples, events, tl.classify)[:4]
 
 
 def test_later_clear_panel_fixes_a_wrong_top_name(res, tmp_path):

@@ -304,6 +304,55 @@ class SkillEvent:
 
 
 @dataclass(frozen=True)
+class Retreat:
+    """撤退：作者点开场上单位以后，它离开了场上。
+
+    - deploy 是撤下的单位的部署（deployments 的下标）。同名的召唤物或关卡装置有几个同时在场、分不清撤下的是哪一个时，
+      deploy 为 None，location 列出各个可能的格子；撤下的是预先摆在地图上的单位时，deploy 也为 None，preplaced 是
+      它的名字。
+    - location 是撤下的单位所在的格子：召唤物、关卡装置和预置单位的撤退按格子写。
+    - 干员撤退返还这次部署实际付出费用的一半（向下取整）：expected 是按部署时的费用降幅算出的应返还量，refund 是
+      点选前后读到的费用变化；读不出、费用封顶或者不是干员时为 None。regen 是读到的跳升里可能含有的自然回费：按点选
+      之前的回费速度和跳升前后两次读数的间隔推算，推不出时为 0。"""
+
+    video_time: float  # 离场的时刻：点选面板最后一次出现的时刻
+    select: int | None  # 撤退的那次点选（selects 的下标）
+    deploy: int | None
+    location: tuple[Candidate[tuple[int, int]], ...]
+    refund: int | None
+    expected: int | None
+    evidence: tuple[Evidence, ...]
+    preplaced: str | None = None
+    regen: int = 0
+
+    def __post_init__(self):
+        if not self.evidence:
+            raise ValueError(f"{self.video_time} 秒的撤退没有证据")
+
+
+class LeaveReason(StrEnum):
+    """离场列表里离场的原因；撤退不在离场列表里，写成撤退动作。原因按画面推断，只供参考。"""
+
+    DEFEATED = "defeated"  # 被击倒：占用部署位的单位不是撤退而离场，或者别的单位离场时没有别的线索
+    EXPIRED = "expired"  # 到时消失：同名单位每次都在部署后差不多同样久消失（例如自爆榴弹爆炸）
+    CONSUMED = "consumed"  # 被触发后消耗：单位消失的那一刻击杀数增加（例如棋子被敌人踩到后爆炸）
+
+
+@dataclass(frozen=True)
+class Departure:
+    """离场列表的一项：撤退以外的离场（被击倒、到时消失、被触发后消耗），不写成动作。"""
+
+    deploy: int  # 离场的单位的部署（deployments 的下标）
+    video_time: float  # 看到它已经不在场上的时刻
+    reason: LeaveReason
+    evidence: tuple[Evidence, ...]
+
+    def __post_init__(self):
+        if not self.evidence:
+            raise ValueError(f"{self.video_time} 秒的离场没有证据")
+
+
+@dataclass(frozen=True)
 class DeploymentObservation:
     source: Source
     battle: TimeSpan  # 对局的视频时间段
@@ -321,3 +370,5 @@ class DeploymentObservation:
     skill_events: tuple[SkillEvent, ...] = ()  # 技能就绪和释放，按时间排列
     # 头顶的技能就绪标记大半时间读不到（在画面外或被界面挡住）的部署（deployments 的下标）：看不出放没放过技能
     skill_unread: tuple[int, ...] = ()
+    retreats: tuple[Retreat, ...] = ()  # 撤退，按时间排列
+    departures: tuple[Departure, ...] = ()  # 离场列表：撤退以外的离场，按时间排列

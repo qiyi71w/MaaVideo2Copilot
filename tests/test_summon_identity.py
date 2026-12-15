@@ -211,16 +211,16 @@ def test_summon_and_device_deploys_stay_out_of_the_oper_table():
     draft = compile_(
         observe(
             event(20.0, "凯尔希", direction=UP),
-            event(30.0, summon, direction=UP),
-            event(40.0, crate, direction_ui=False),
+            event(30.0, summon, location=(1, 2), direction=UP),
+            event(40.0, crate, location=(2, 2), direction_ui=False),
             units=(MON3TR, CRATE),
         )
     )
     actions = draft["copilot"]["actions"]
     assert actions[:3] == [
         {"type": "Deploy", "name": "凯尔希", "location": [1, 1], "direction": "Up"},
-        {"type": "Deploy", "name": "Mon3tr", "location": [1, 1], "direction": "Up"},
-        {"type": "Deploy", "name": "障碍物", "location": [1, 1], "direction": "None"},
+        {"type": "Deploy", "name": "Mon3tr", "location": [1, 2], "direction": "Up"},
+        {"type": "Deploy", "name": "障碍物", "location": [2, 2], "direction": "None"},
     ]
     assert [o["name"] for o in draft["copilot"]["opers"]] == draft["generated_opers"] == ["凯尔希"]
     assert draft["unit_kinds"] == ["operator", "summon", "device", None]

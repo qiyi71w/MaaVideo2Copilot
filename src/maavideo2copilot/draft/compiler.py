@@ -1,5 +1,6 @@
 """草稿编译：把一份部署观测编译成草稿。"""
 
+import math
 from dataclasses import dataclass
 from decimal import Decimal
 from enum import Enum
@@ -18,11 +19,13 @@ from maavideo2copilot.draft.format import (
     NONE_MISSING,
     REVIEW,
     CandidateJSON,
+    DepartureJSON,
     DraftJSON,
     EvidenceJSON,
     HintJSON,
     PendingJSON,
     ResourcesJSON,
+    RetreatUnitJSON,
     UnitEventJSON,
 )
 from maavideo2copilot.draft.usage import release_effect, same_release, usage_for
@@ -35,8 +38,10 @@ from maavideo2copilot.observation import (
     Doubt,
     Evidence,
     Flag,
+    LeaveReason,
     PossibleCut,
     ReleaseBasis,
+    Retreat,
     SkillEvent,
     SkillTrigger,
     Source,
@@ -44,6 +49,8 @@ from maavideo2copilot.observation import (
 )
 
 T = TypeVar("T")
+# 动作序列的一项：(视频时间, 先后次序, 动作, 证据, 部署事件或撤退；其他动作为 None)
+_Item = tuple[float, int, dict[str, Any], tuple[Evidence, ...], DeployEvent | Retreat | None]
 
 
 @dataclass(frozen=True)
@@ -76,7 +83,25 @@ DEFAULT_THRESHOLDS = Thresholds()
 FREE_DIRECTION = Direction.RIGHT  # 朝向不影响执行、又没有朝向候选时写的朝向：拖卡时攻击范围的预览默认朝右
 
 TOOL_MARK = "由工具生成（MaaVideo2Copilot）"
-REDEPLOY_REASON = "同一名干员离场后再次部署；里程碑 1 不生成撤退动作"
+REDEPLOY_REASON = (
+    "同一名干员再次部署，但没有看到上一次部署的它撤退或离场：可能读错了名字，也可能漏看了撤退；"
+    "对照证据图和视频决定保留还是删除"
+)
+OCCUPIED_REASON = "这一格上 {} 部署的单位还没有看到撤退或离场，同一格不能再部署：对照视频确认格子"
+SAME_UNIT_REASON = "撤下的是 {} 部署的单位，和那次部署填同一个值"
+RETREAT_WHICH_REASON = "同名的单位有几个同时在场，看不出撤下的是哪一格的：按视频选格子"
+RETREAT_PREPLACED_REASON = (
+    "撤下的是本关预先摆在地图上的单位 {}；工具不专门支持撤下预置单位，对照证据图和视频决定保留还是删除"
+)
+RETREAT_REFUND_REASON = (
+    "撤退时费用跳升了 {refund}，这次部署付出 {paid} 费，应返还一半（向下取整）即 {expected}，两者对不上："
+    "可能不是撤退（例如单位被击倒时正好点开了它）；对照证据图和视频决定保留还是删除"
+)
+DEPARTURE_MESSAGES = {
+    LeaveReason.DEFEATED: "离场（被击倒）：单位不是被撤下而离开了场上",
+    LeaveReason.EXPIRED: "离场（到时消失）：同名的单位每次都在部署后差不多同样久消失",
+    LeaveReason.CONSUMED: "离场（被触发后消耗）：单位消失的同时击杀数增加",
+}
 # 部署没有确认的原因，按实际的否定线索写（DeployEvent.doubts）；结尾都接 UNCONFIRMED_TAIL
 DOUBT_REASONS = {
     Doubt.NO_SIGNAL: (
@@ -276,12 +301,14 @@ def compile_draft(
         "/stage_name", stage.candidates, stage.evidence, thresholds.other, stage.doubts, notes=stage.notes
     )
 
-    # 动作序列：(视频时间, 先后次序, 动作, 证据, 部署事件)。同一时刻部署在倍速切换之前。
-    timeline: list[tuple[float, int, dict[str, Any], tuple[Evidence, ...], DeployEvent | None]] = []
+    # 动作序列：(视频时间, 先后次序, 动作, 证据, 部署或撤退)。同一时刻部署在撤退之前，撤退在倍速切换之前。
+    timeline: list[_Item] = []
     for event in obs.deployments:
         timeline.append((event.video_time, 0, {"type": "Deploy"}, event.evidence, event))
+    for retreat in obs.retreats:
+        timeline.append((retreat.video_time, 1, {"type": "Retreat"}, retreat.evidence, retreat))
     for toggle in obs.speed_toggles:
-        timeline.append((toggle.video_time, 1, {"type": "SpeedUp"}, toggle.evidence, None))
+        timeline.append((toggle.video_time, 2, {"type": "SpeedUp"}, toggle.evidence, None))
     timeline.sort(key=lambda item: item[:2])
     if obs.initial_speed.speed == 2:
         timeline.insert(0, (obs.battle.start, 0, {"type": "SpeedUp"}, obs.initial_speed.evidence, None))
@@ -296,6 +323,9 @@ def compile_draft(
     deployed: set[str] = set()
     unit_names = {u.name for u in obs.units}
     position: dict[int, int] = {}  # 部署事件（id）-> 它的动作下标
+    retreat_units: list[RetreatUnitJSON] = []
+    blocked, left_at = _occupancy(obs)
+    index_of = {id(e): d for d, e in enumerate(obs.deployments)}
     for index, (_, _, action, items, event) in enumerate(timeline):
         actions.append(action)
         evidence.append(_evidence(items))
@@ -303,6 +333,14 @@ def compile_draft(
         if event is None:
             continue
         where = f"/actions/{index}"
+        if isinstance(event, Retreat):
+            at = _retreat_action(
+                b, where, action, event, obs, _Placed(position, actions, unit_kinds, unsure_at), thresholds
+            )
+            if at is not None:
+                retreat_units.append({"retreat": where, "unit": f"/actions/{at}"})
+            continue
+        d = index_of[id(event)]
         if Flag.NOT_IN_ROSTER in event.flags:
             name = b.field(
                 f"{where}/name",
@@ -324,12 +362,19 @@ def compile_draft(
         if kind == UnitKind.OPERATOR and name in unit_names:
             # 同名冲突：干员一边写职业 role，MAA 选卡时按职业排除同名的召唤物和装置。
             action["role"] = b.field(f"{where}/role", event.role, event.evidence, thresholds.other)
+        occupant = blocked.get(d)
+        occupied = (
+            (OCCUPIED_REASON.format(f"/actions/{position[id(obs.deployments[occupant])]}"),)
+            if occupant is not None and id(obs.deployments[occupant]) in position
+            else ()
+        )
         action["location"] = b.field(
             f"{where}/location",
             event.location,
             event.evidence,
             thresholds.location,
-            extra_reasons=tuple(
+            extra_reasons=occupied
+            + tuple(
                 reason
                 for flag, reason in ((Flag.VIEW_UNKNOWN, VIEW_UNKNOWN_REASON), (Flag.VIEW_MOVING, VIEW_MOVING_REASON))
                 if flag in event.flags
@@ -372,7 +417,7 @@ def compile_draft(
         else:
             action["direction"] = NO_DIRECTION  # 召唤物和关卡装置部署时没有朝向选择界面
         operations = [
-            *([REDEPLOY_REASON] if Flag.REDEPLOY in event.flags else []),
+            *([REDEPLOY_REASON] if Flag.REDEPLOY in event.flags and not _redeploy_explained(obs, d, left_at) else []),
             *([_unconfirmed_reason(event)] if Flag.UNCONFIRMED in event.flags else []),
         ]
         if operations:
@@ -491,6 +536,8 @@ def compile_draft(
         "unit_kinds": unit_kinds,
         "hints": _all_hints(timeline, actions, unit_kinds, unsure_at, obs),
         "unit_events": _unit_events(obs, timeline, position, actions),
+        "departures": _departures(obs, timeline, position),
+        "retreat_units": retreat_units,
     }
 
 
@@ -538,6 +585,117 @@ def _unconfirmed_reason(event: DeployEvent) -> str:
     return "；".join([*doubts, UNCONFIRMED_TAIL])
 
 
+@dataclass(frozen=True)
+class _Placed:
+    """已经写下的动作：部署事件（id）-> 动作下标，动作，各动作部署的单位类别，类别未定的部署动作的下标。"""
+
+    position: dict[int, int]
+    actions: list[dict[str, Any]]
+    unit_kinds: list[str | None]
+    unsure_at: set[int]
+
+
+def _retreat_action(
+    b: _Builder,
+    where: str,
+    action: dict[str, Any],
+    retreat: Retreat,
+    obs: DeploymentObservation,
+    placed: _Placed,
+    thresholds: Thresholds,
+) -> int | None:
+    """撤退动作：干员按名字写（同名冲突时带上部署动作的职业 role）；召唤物、关卡装置、类别未定的单位和预置单位按格子写。
+    名字、格子跟着撤下的那次部署：部署的这一项列了待确认项（不论原因：把握不够、视角拿不准、格子被占用）时，撤退的
+    同一项也要确认。干员的返还对不上、撤下的是预置单位时，列操作型待确认项。返回撤下的那次部署的动作下标（不知道是
+    哪一次部署时为 None）。"""
+    deploy = obs.deployments[retreat.deploy] if retreat.deploy is not None else None
+    at = placed.position.get(id(deploy)) if deploy is not None else None
+    if at is not None:
+        same = (SAME_UNIT_REASON.format(f"/actions/{at}"),)
+        operator = placed.unit_kinds[at] == UnitKind.OPERATOR and at not in placed.unsure_at
+        field = "name" if operator and placed.actions[at].get("name") is not None else "location"
+        asked = any(p["pointer"] == f"/actions/{at}/{field}" for p in b.pending)
+        action[field] = b.field(
+            f"{where}/{field}",
+            deploy.name if field == "name" else deploy.location,
+            retreat.evidence,
+            thresholds.name if field == "name" else thresholds.location,
+            extra_reasons=same if asked else (),
+        )
+        if field == "name" and "role" in placed.actions[at]:
+            action["role"] = placed.actions[at]["role"]
+    else:
+        which = (RETREAT_WHICH_REASON,) if len(retreat.location) > 1 else ()
+        action["location"] = b.field(
+            f"{where}/location", retreat.location, retreat.evidence, thresholds.location, extra_reasons=which
+        )
+    operations = []
+    if retreat.preplaced is not None:
+        operations.append(RETREAT_PREPLACED_REASON.format(retreat.preplaced))
+    if not refund_matches(retreat):
+        paid = deploy.signals.cost_drop if deploy is not None else None
+        operations.append(RETREAT_REFUND_REASON.format(refund=retreat.refund, paid=paid, expected=retreat.expected))
+    if operations:
+        b.operation(where, "；".join(operations), retreat.evidence)
+    return at
+
+
+def refund_matches(retreat: Retreat) -> bool:
+    """干员撤退返还的费用和应返还的对得上：读到的跳升里可能含有至多 retreat.regen 点自然回费（按点选前的回费速度
+    推算，推不出时为 0）。读不出时不算对不上。"""
+    if retreat.refund is None or retreat.expected is None:
+        return True
+    return retreat.expected <= retreat.refund <= retreat.expected + retreat.regen
+
+
+def _occupancy(obs: DeploymentObservation) -> tuple[dict[int, int], dict[int, float]]:
+    """按时间走一遍部署、撤退和离场，返回（落在别的单位还在场的格子上的部署 -> 占着格子的部署，各次部署的单位撤退
+    或离场的时刻）。下标都是 deployments 的下标。撤退认出了部署时按部署，没认出时（同名的几个分不清、预置单位）按
+    最可能的格子；离场按部署。同一时刻先离开再部署。"""
+    steps: list[tuple[float, int, Any]] = [
+        *((e.video_time, 1, d) for d, e in enumerate(obs.deployments)),
+        *((r.video_time, 0, r) for r in obs.retreats),
+        *((x.video_time, 0, x) for x in obs.departures),
+    ]
+    field: dict[tuple[int, int], int] = {}  # 格子 -> 占着它的部署
+    blocked: dict[int, int] = {}
+    left_at: dict[int, float] = {}
+    for t, _, item in sorted(steps, key=lambda s: s[:2]):
+        if isinstance(item, int):
+            e = obs.deployments[item]
+            if e.location:
+                tile = _ranked(e.location)[0].value
+                if tile in field:
+                    blocked[item] = field[tile]
+                field[tile] = item
+            continue
+        d = item.deploy
+        if d is None and isinstance(item, Retreat) and item.location:
+            d = field.get(_ranked(item.location)[0].value)
+        if d is None:
+            continue
+        left_at.setdefault(d, t)
+        for tile in [tile for tile, held in field.items() if held == d]:
+            del field[tile]
+    return blocked, left_at
+
+
+def _redeploy_explained(obs: DeploymentObservation, d: int, left_at: dict[int, float]) -> bool:
+    """第 d 次部署的干员之前部署过，上一次部署的这名干员在这以前撤退或离场了。只看干员的部署：同名的召唤物或关卡装置
+    （例如召唤物 Mon3tr）撤下了，不说明干员离开了场上。"""
+    event = obs.deployments[d]
+    name = _ranked(event.name)[0].value if event.name else None
+    earlier = [
+        p
+        for p, e in enumerate(obs.deployments[:d])
+        if e.name
+        and _ranked(e.name)[0].value == name
+        and (not e.kind or _ranked(e.kind)[0].value == UnitKind.OPERATOR)
+        and e.video_time <= event.video_time
+    ]
+    return bool(earlier) and left_at.get(earlier[-1], math.inf) <= event.video_time
+
+
 def _skill_free(event: DeployEvent, unsure_at: set[int], position: dict[int, int], thresholds: Thresholds) -> bool:
     """这名干员带哪个技能都不影响执行（判定顺序第 4 步）：名字和类别都定了，可能的各技能（各形态的全部技能，不只是
     暂定的那个）都是手动触发、也没有被动。调用方另外要求整局没放过技能。"""
@@ -574,23 +732,50 @@ def _skill_message(event: SkillEvent) -> str:
     return f"技能就绪，没有释放{cost}"
 
 
+def _at(timeline: list[_Item], t: float) -> str:
+    """视频时间 t 之后的第一个动作之前的位置（同 /actions/N 的核对型待确认项）。"""
+    return f"/actions/{sum(1 for item in timeline if item[0] <= t)}"
+
+
+def _departures(obs: DeploymentObservation, timeline: list[_Item], position: dict[int, int]) -> list[DepartureJSON]:
+    """离场列表（不写进作业）：unit 指向离场的单位的部署动作，pointer 是离场的位置（离场之后的第一个动作之前）。"""
+    rows: list[DepartureJSON] = []
+    for x in obs.departures:
+        event = obs.deployments[x.deploy]
+        if id(event) not in position:
+            continue
+        rows.append(
+            {
+                "id": f"l{len(rows) + 1}",
+                "unit": f"/actions/{position[id(event)]}",
+                "pointer": _at(timeline, x.video_time),
+                "video_time": x.video_time,
+                "reason": x.reason.value,
+                "message": DEPARTURE_MESSAGES[x.reason],
+                "evidence": _evidence(x.evidence),
+            }
+        )
+    return rows
+
+
 def _unit_events(
     obs: DeploymentObservation,
-    timeline: list[tuple[float, int, dict[str, Any], tuple[Evidence, ...], DeployEvent | None]],
+    timeline: list[_Item],
     position: dict[int, int],
     actions: list[dict[str, Any]],
 ) -> list[UnitEventJSON]:
     """动作时间线上的点选和技能事件（不写进作业）。pointer 指向事件之后的第一个动作之前（同 /actions/N 的核对型
-    待确认项），unit 指向这名单位的部署动作。释放技能的那次点选并进技能事件，不单列。"""
+    待确认项），unit 指向这名单位的部署动作。释放技能和撤退的那次点选并进技能事件和撤退动作，不单列。"""
     deploy_action = {d: position[id(e)] for d, e in enumerate(obs.deployments) if id(e) in position}
 
     def at(t: float) -> str:
-        return f"/actions/{sum(1 for item in timeline if item[0] <= t)}"
+        return _at(timeline, t)
 
     def unit(d: int | None) -> str | None:
         return f"/actions/{deploy_action[d]}" if d in deploy_action else None
 
     used = {e.select for e in obs.skill_events if e.select is not None}
+    used |= {r.select for r in obs.retreats if r.select is not None}
     rows: list[tuple[float, UnitEventJSON]] = []
     for k, s in enumerate(obs.selects):
         if k in used:
@@ -632,7 +817,7 @@ def _unit_events(
 
 
 def _hints(
-    timeline: list[tuple[float, int, dict[str, Any], tuple[Evidence, ...], DeployEvent | None]],
+    timeline: list[_Item],
     actions: list[dict[str, Any]],
     unit_kinds: list[str | None],
     unsure_at: set[int],
@@ -652,7 +837,7 @@ def _hints(
     deployed: set[str] = set()
     for index, (_, _, action, _, event) in enumerate(timeline):
         name = action.get("name")
-        if event is None or name is None:
+        if not isinstance(event, DeployEvent) or name is None:
             continue
         unsure = index in unsure_at
         if unit_kinds[index] == UnitKind.OPERATOR and not unsure:

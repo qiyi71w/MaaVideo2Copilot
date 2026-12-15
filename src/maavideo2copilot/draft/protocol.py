@@ -15,6 +15,7 @@ REQUIRED_FIELDS: dict[str, tuple[str | tuple[str, ...], ...]] = {
     "Deploy": ("name", "location", "direction"),
     "SkillUsage": ("skill_usage",),
     "BulletTime": (("name", "location"),),
+    "Retreat": (("name", "location"),),
     "MoveCamera": ("distance",),
     "Click": (("rect", "location"),),
     "Swipe": ("begin", "end"),
