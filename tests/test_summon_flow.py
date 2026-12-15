@@ -28,6 +28,7 @@ from maavideo2copilot.draft.format import ACTION, CATEGORY, FIELD
 from maavideo2copilot.evaluate.compare import NOT_COMPARED, compare, reference_deploys
 from maavideo2copilot.observation import (
     Candidate,
+    Departure,
     DeploymentObservation,
     Difficulty,
     DifficultyBasis,
@@ -37,6 +38,7 @@ from maavideo2copilot.observation import (
     Estimate,
     Evidence,
     Flag,
+    LeaveReason,
     Source,
     SpeedState,
     TimeSpan,
@@ -249,7 +251,7 @@ def test_repeated_summon_deploys_are_not_flagged_as_redeploys(res, tmp_path):
 EVIDENCE = (Evidence("stage-title.jpg", "开场标题", 10.0),)
 
 
-def draft_of(res, events, units=None, roster=()):
+def draft_of(res, events, units=None, roster=(), retreats=(), departures=()):
     units = (
         units
         if units is not None
@@ -266,6 +268,8 @@ def draft_of(res, events, units=None, roster=()):
         deployments=tuple(events),
         battle_end=Evidence("battle-end.jpg", "结算", 99.0),
         units=tuple(units),
+        retreats=tuple(retreats),
+        departures=tuple(departures),
     )
     return compile_draft(obs, res.versions, load_protocol(res).minimum_required)
 
@@ -315,15 +319,16 @@ def test_summon_and_device_names_pass_without_tile_type_checks(res):
     events = [
         deploy_event("凯尔希", (2, 0)),
         deploy_event("Mon3tr", (0, 0), UnitKind.SUMMON, t=30.0),  # 突袭地图 (0, 0) 不可部署：召唤物不按格子类型拦截
-        deploy_event("障碍物", (2, 0), UnitKind.DEVICE, direction=None, t=40.0),
-        deploy_event("障碍物", (2, 0), UnitKind.DEVICE, direction=None, t=50.0),  # 同一格再放：不做占用检查
+        deploy_event("障碍物", (1, 1), UnitKind.DEVICE, direction=None, t=40.0),
+        deploy_event("障碍物", (1, 1), UnitKind.DEVICE, direction=None, t=50.0),  # 同一格再放：前一个已经离场
     ]
-    copilot = finalize(choose(draft_of(res, events)))
+    gone = Departure(2, 45.0, LeaveReason.DEFEATED, (Evidence("leave-01-after.jpg", "离场后", 45.0),))
+    copilot = finalize(choose(draft_of(res, events, departures=[gone])))
     assert copilot["opers"] == [{"name": "凯尔希", "skill": 1, "skill_usage": 0}]
     assert copilot["actions"][1:4] == [
         {"type": "Deploy", "name": "Mon3tr", "location": [0, 0], "direction": "Up"},
-        {"type": "Deploy", "name": "障碍物", "location": [2, 0], "direction": "None"},
-        {"type": "Deploy", "name": "障碍物", "location": [2, 0], "direction": "None"},
+        {"type": "Deploy", "name": "障碍物", "location": [1, 1], "direction": "None"},
+        {"type": "Deploy", "name": "障碍物", "location": [1, 1], "direction": "None"},
     ]
 
 

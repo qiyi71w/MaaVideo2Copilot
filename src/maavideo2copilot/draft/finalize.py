@@ -2,14 +2,16 @@
 
 检查分三段，前一段有问题时只报告这一段：
 1. 草稿结构；
-2. 待确认项：都已选定，指向的位置存在；干员表里生成的条目没有被插入、删除、挪动或改名；
+2. 待确认项：都已选定，指向的位置存在；干员表里生成的条目没有被插入、删除、挪动或改名；离场列表指向部署动作；
 3. 作业：先按原始位置应用选定值（含类别型待确认项）、删除选了删除的动作，再把核对型待确认项里补上的动作插到
-   它指向的位置，清理干员表，最后按作业协议和资源做检查。
+   它指向的位置，清理干员表，最后按作业协议和资源做检查。格子占用按撤退动作和离场列表释放：离场记录跟着它指向的
+   那个部署动作走，部署被删掉时离场记录也不再释放格子。
 """
 
 import json
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Collection, Mapping
+from types import MappingProxyType
 from typing import Any
 
 from maavideo2copilot.draft.format import (
@@ -59,6 +61,60 @@ class DraftRejected(Exception):
     def __init__(self, issues: list[str]):
         super().__init__(f"定稿检查发现 {len(issues)} 个问题")
         self.issues = issues
+
+
+def _departures(
+    copilot: dict[str, Any], data: dict[str, Any], protocol: CopilotProtocol
+) -> tuple[list[tuple[int, int]], list[str]]:
+    """离场列表各项（部署动作的原始下标, 离场位置：原始的第 N 个动作之前），以及格式不对的问题。旧草稿没有离场列表。"""
+    raw = data.get("departures", [])
+    if not isinstance(raw, list):
+        return [], ["草稿 /departures：必须是数组"]
+    actions = copilot["actions"]
+    result: list[tuple[int, int]] = []
+    issues: list[str] = []
+    for i, item in enumerate(raw):
+        unit, gap = (item.get(k) if isinstance(item, dict) else None for k in ("unit", "pointer"))
+        m = _ACTION_POINTER.fullmatch(unit) if isinstance(unit, str) else None
+        n = _ACTION_POINTER.fullmatch(gap) if isinstance(gap, str) else None
+        if m is None or n is None:
+            issues.append(f"草稿 /departures/{i}：离场记录必须有 unit（/actions/M）和 pointer（/actions/N）")
+            continue
+        at, before = int(m.group(1)), int(n.group(1))
+        target = actions[at] if at < len(actions) else None
+        if not (isinstance(target, dict) and action_type(target, protocol) == "Deploy" and at < before <= len(actions)):
+            issues.append(
+                f"草稿 /departures/{i}：unit 要指向一个部署动作，pointer 要是这个部署动作之后的位置；"
+                "离场列表由工具生成，不要改动"
+            )
+            continue
+        result.append((at, before))
+    return result, issues
+
+
+def _frees(originals: list[Any], actions: list[Any], departures: list[tuple[int, int]]) -> dict[int, list[int]]:
+    """离场列表换算到删除、补上动作以后的位置：第 n 个动作之前离场的部署动作（id）。离场的位置是原始的第 N 个动作
+    之前，换算成它前面最后一个留下的原始动作之后（补在这个位置的动作排在离场之后）；指向的部署被删掉时不再释放。"""
+    final = {id(a): k for k, a in enumerate(actions)}
+    frees: dict[int, list[int]] = {}
+    for m, n in departures:
+        if id(originals[m]) not in final:
+            continue
+        before = next((final[id(originals[i])] for i in range(n - 1, -1, -1) if id(originals[i]) in final), -1)
+        frees.setdefault(before + 1, []).append(id(originals[m]))
+    return frees
+
+
+def _withdraw(occupied: dict[tuple[int, int], tuple[str, str, int]], action: dict[str, Any]) -> None:
+    """撤退动作释放格子：写了格子时是那一格上的单位（协议规定同时写了名字时以格子为准），只写名字时是最早部署、
+    还在场上的同名单位（MAA 按名字找它登记的第一个单位）。"""
+    if is_location(action.get("location")):
+        occupied.pop(tuple(action["location"]), None)
+        return
+    name = action.get("name")
+    held = next((c for c, (_, other, _) in occupied.items() if other == name), None)
+    if held is not None:
+        del occupied[held]
 
 
 def _tokens(pointer: str) -> list[str] | None:
@@ -363,7 +419,7 @@ def skill_less_operators(res: Resources, copilot: Any) -> set[str]:
 
 class _Semantics:
     """按资源做的语义检查。同名干员有多种形态时，用 role 筛选；没写 role 时，任一形态同时满足格子类型和几技能即可。
-    部署的召唤物和关卡装置只检查格子在地图内，不检查格子类型和占用。"""
+    部署的召唤物和关卡装置只检查格子在地图内，不检查格子类型。格子占用对全部场上单位检查（见 check）。"""
 
     def __init__(self, res: Resources, protocol: CopilotProtocol, copilot: dict[str, Any]):
         self.res = res
@@ -433,7 +489,14 @@ class _Semantics:
             now = "没有写" if skill is None else f"是 {skill}"
             self.issues.append(f"{where}：干员 {name} 有 {count} 个技能，几技能（skill）要写 1–{count}，现在{now}")
 
-    def check(self, copilot: dict[str, Any], action_where: list[str], oper_ids: list[int]) -> list[str]:
+    def check(
+        self,
+        copilot: dict[str, Any],
+        action_where: list[str],
+        oper_ids: list[int],
+        frees: Mapping[int, Collection[int]] = MappingProxyType({}),
+    ) -> list[str]:
+        """frees 是离场列表：第 n 个动作之前离场的部署动作（id）。"""
         for i, oper in zip(oper_ids, copilot.get("opers", [])):
             self.check_oper(f"/opers/{i}", oper)
         for g, group in _groups(copilot):
@@ -442,10 +505,18 @@ class _Semantics:
 
         entries = _entries(copilot)
         units = self.units(entries)
-        # 占用检查只对干员做：召唤物和关卡装置（例如落地即爆的棋子）常在同一格连续部署，第一段还没有离场记录。
-        occupied: dict[tuple[int, int], tuple[str, str]] = {}
-        for where, action in zip(action_where, copilot["actions"]):
-            if not isinstance(action, dict) or action_type(action, self.protocol) != "Deploy":
+        # 格子占用：从部署起被占用，到撤退这个单位的动作、或者离场列表里它离场为止
+        occupied: dict[tuple[int, int], tuple[str, str, int]] = {}  # 格子 -> (部署动作的位置, 名字, 部署动作的 id)
+        for n, (where, action) in enumerate(zip(action_where, copilot["actions"])):
+            for gone in frees.get(n, ()):
+                for cell in [c for c, held in occupied.items() if held[2] == gone]:
+                    del occupied[cell]
+            if not isinstance(action, dict):
+                continue
+            kind = action_type(action, self.protocol)
+            if kind == "Retreat":
+                _withdraw(occupied, action)
+            if kind != "Deploy":
                 continue
             name = action.get("name")
             if not isinstance(name, str):
@@ -481,24 +552,27 @@ class _Semantics:
                         f"{where}：召唤物 {name} 的攻击范围随朝向变化，部署时要选朝向，朝向不能写 None（无）；"
                         "请按视频填 Up、Right、Down 或 Left"
                     )
-                continue
-            candidates = [
-                (entry, form)
-                for entry in entries.get(name, [])
-                for form in self.forms(entry["name"], _role(action.get("role"), entry.get("role")))
-            ]
-            if (
-                not candidates
-                and _role(action.get("role"))
-                and any(self.forms(e["name"], None) for e in entries.get(name, []))
-            ):
-                self.issues.append(f"{where}：干员 {name} 没有职业为 {action['role']} 的形态")
-            self.check_tile(where, name, (x, y), candidates)
-            if (x, y) in occupied:
-                first, other = occupied[(x, y)]
-                self.issues.append(f"{where}：格子 [{x}, {y}] 已经被 {first} 部署的 {other} 占用")
             else:
-                occupied[(x, y)] = (where, str(name))
+                candidates = [
+                    (entry, form)
+                    for entry in entries.get(name, [])
+                    for form in self.forms(entry["name"], _role(action.get("role"), entry.get("role")))
+                ]
+                if (
+                    not candidates
+                    and _role(action.get("role"))
+                    and any(self.forms(e["name"], None) for e in entries.get(name, []))
+                ):
+                    self.issues.append(f"{where}：干员 {name} 没有职业为 {action['role']} 的形态")
+                self.check_tile(where, name, (x, y), candidates)
+            if (x, y) in occupied:
+                first, other, _ = occupied[(x, y)]
+                self.issues.append(
+                    f"{where}：格子 [{x}, {y}] 已经被 {first} 部署的 {other} 占用，之后没有撤退它的动作，"
+                    "离场列表里也没有它离场"
+                )
+            else:
+                occupied[(x, y)] = (where, str(name), id(action))
         return self.issues
 
     def check_in_map(self, where: str, cell: tuple[int, int]) -> None:
@@ -571,11 +645,14 @@ def finalize_draft(text: str, open_res: Callable[..., Resources] = open_resource
     protocol = load_protocol(res)
     semantics = _Semantics(res, protocol, copilot)
     issues = _apply_categories(copilot, pending, semantics)
+    departures, problems = _departures(copilot, data, protocol)
+    issues += problems
     if issues:
         raise DraftRejected(issues)
 
     # 从后往前删除选了删除的动作。action_where 是各动作在报告问题时的位置。
     actions: list[Any] = copilot["actions"]
+    originals = list(actions)
     action_where = [f"/actions/{i}" for i in range(len(actions))]
     doomed = {
         int(item["pointer"].rsplit("/", 1)[1])
@@ -586,6 +663,7 @@ def finalize_draft(text: str, open_res: Callable[..., Resources] = open_resource
         del actions[index]
         del action_where[index]
     _insert_missing(actions, action_where, pending, doomed)
+    frees = _frees(originals, actions, departures)
 
     # 干员表：只删除工具生成、已经没有部署动作把它当干员部署的条目；留下的条目去掉 generated 标记。
     entries = _entries(copilot)
@@ -611,7 +689,7 @@ def finalize_draft(text: str, open_res: Callable[..., Resources] = open_resource
 
     issues = _duplicate_opers(copilot.get("opers", []), oper_ids)
     issues += check_copilot(copilot, protocol, action_where, oper_ids)
-    issues += semantics.check(copilot, action_where, oper_ids)
+    issues += semantics.check(copilot, action_where, oper_ids, frees)
     if issues:
         raise DraftRejected([f"作业 {m}" for m in issues])
     return copilot

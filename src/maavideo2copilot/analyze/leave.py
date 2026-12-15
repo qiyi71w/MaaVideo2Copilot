@@ -1,0 +1,469 @@
+"""撤退与离场：部署识别和点选之后，看场上单位什么时候离开、是不是作者撤下的（spec“撤退与离场”）。
+
+- 撤退：点开场上单位以后它离开了场上。
+  - 占用部署位的单位（干员，以及放下时“剩余可放置角色”减 1 的召唤物，例如桑特拉）沿用技能判断的口径
+    （DeployFinder.left_after）：“剩余可放置角色”加 1，单位之后也不是确定还在。技能判断用同一份撤退结果，同一次
+    点选不会既算撤退又算释放。
+  - 不占部署位的召唤物和关卡装置（棋子、障碍物）看格子：点选前后常规机位上这一格的画面变了，而且变得更像部署
+    之前的样子（见 _gone）。
+  - 同名的召唤物或关卡装置有几个同时在场时，点选对不上是哪一个：看哪一格的单位不见了；分不清时列出各个格子。
+  - 点开的是预先摆在地图上的装置、它又不见了：同样算撤退，撤退的是预置单位（草稿列为待确认项）。
+  - 干员撤退返还这次部署实际付出费用的一半（向下取整）：点选前后费用的跳升和部署时的费用降幅对照（见 _refund）。
+- 离场列表：撤退以外的离场（被击倒、到时消失、被触发后消耗），不写成动作。
+  - 每次部署从放下以后到同一格的下一次部署（同名干员是下一次部署）、或者对局结束，大约每秒看一次格子：格子的画面
+    和刚放下时相比变了、又更像部署之前的样子，连续两次，算离场。占用部署位的单位还要“剩余可放置角色”在这时加 1
+    （读得出时）。占用部署位的单位这样离场时，先逐帧找有没有没扫描到的点选：有就是撤退。
+  - 同一格后来又部署了单位、前一个单位没有撤退也没有看出离场时：不占部署位的单位按新部署拖卡前的画面记离场；
+    干员和占用部署位的单位要找到这段时间里“剩余可放置角色”加 1 才记，找不到时草稿按再部署和格子占用的规则提问。
+  - 原因按画面推断，只供参考：占用部署位的单位是被击倒；其他单位消失时击杀数增加是被触发后消耗，同名单位都在
+    部署后差不多同样久消失是到时消失，其余按被击倒。
+格子都按部署识别用的同一份 StageGeometry 换算（见 deploy.py）。
+"""
+
+import itertools
+import sys
+from collections.abc import Sequence
+from dataclasses import dataclass
+
+import numpy as np
+
+from maavideo2copilot.analyze import evidence
+from maavideo2copilot.analyze.deploy import DeployFinder, Sample, blurred
+from maavideo2copilot.analyze.screen import Screen
+from maavideo2copilot.analyze.skills import associate, operator_deploy
+from maavideo2copilot.observation import (
+    Candidate,
+    Departure,
+    DeployEvent,
+    Evidence,
+    LeaveReason,
+    Retreat,
+    UnitSelect,
+)
+
+Tile = tuple[int, int]
+
+_LOOK_BEFORE = 4.0  # 点选以前最多往前这么久找常规机位画面（秒）
+_SETTLE = 0.4  # 点选结束以后过这么久，画面回到常规机位（秒）
+_LOOK_AFTER = 2.0  # 点选结束以后最多看这么久（秒）
+_LANDED = 0.8  # 放下以后过这么久，单位落地、画面稳定，取作“在场”的样子（秒）
+_PROBE_STEP = 1.0  # 看离场时相邻两次看格子至少相隔这么久（秒）
+_GONE_RUN = 2  # 连续这么多次看出不在了，才算离场
+_GONE_MIN = 12.0  # 格子上的平均灰度变化至少这么大，才算单位不见了（同 deploy._DROP_MIN）
+_NOISE = 8.0  # 全部格子变化的中位数超过它时，两张画面整体变了（机位、特效），不拿来比较（同 deploy._DROP_NOISE）
+_REMAINING_NEAR = 1.0  # 看离场时，“剩余可放置角色”加 1 最多比看出不在早或晚这么久（秒）
+_REFUND_WITHIN = 1.0  # 撤退以后这么多秒内的费用跳升算返还（秒）
+_REFUND_GAP = 0.6  # 返还前后两次费用读数最多相隔这么久（秒）
+_REGEN = 1  # 返还前后两次读数之间自然回费最多这么多
+_KILLS_NEAR = 0.6  # 单位消失前后这么多秒内击杀数增加，算被触发后消耗（秒）
+_LIFETIME_SPREAD = 1.0  # 同名单位在场的时长相差不超过它，算到时消失（秒）
+_HIDDEN_BACK = 1.0  # 占用部署位的单位离场时，从最后一次看到它以前这么多秒起逐帧找没扫描到的点选（秒）
+MAX_COST = 99  # 费用封顶时读不出返还
+REASON_NOTES = {
+    LeaveReason.DEFEATED: "被击倒",
+    LeaveReason.EXPIRED: "到时消失",
+    LeaveReason.CONSUMED: "被触发后消耗",
+}
+
+
+@dataclass(frozen=True)
+class _Seen:
+    """一次部署的单位离场的画面依据：最后一次还在、第一次看出不在的扫描帧（帧号, 视频时间）。probed 为假时是按同一格
+    后来的部署补记的（见 LeaveFinder._infer），gone 只是那时已经不在。"""
+
+    last: tuple[int, float] | None
+    gone: tuple[int, float]
+    probed: bool = True
+
+
+class LeaveFinder:
+    """撤退和离场列表，见模块说明。samples 是对局内的扫描结果，events 是部署，selects 是点选（按时间排列），
+    kills 是 (视频时间, 击杀数) 读数，end 是对局结束的视频时间。"""
+
+    def __init__(
+        self,
+        finder: DeployFinder,
+        samples: Sequence[Sample],
+        events: Sequence[DeployEvent],
+        selects: Sequence[UnitSelect],
+        kills: Sequence[tuple[float, int]],
+        end: float,
+    ):
+        self.finder = finder
+        self.samples = samples
+        self.battle = [s for s in samples if s.screen == Screen.BATTLE]
+        self.events = events
+        self.selects = selects
+        self.kills = kills
+        self.end = end
+        self.tiles = {d: e.location[0].value for d, e in enumerate(events) if e.location}
+        self._images: dict[int, np.ndarray] = {}
+        self._boxes: dict[Tile, tuple[slice, slice]] = {}
+        self._diffs: dict[tuple[int, int], dict[Tile, float] | None] = {}
+        self._number = len(selects)  # 逐帧补找到的点选的证据编号接在点选后面
+        self._saved = {"retreat": 0, "leave": 0}  # 已经写了几组撤退、离场的证据图
+
+    # ---- 画面 ----
+
+    def _load(self, indices: set[int]) -> None:
+        """解码还没读过的扫描帧，存模糊后的灰度图（逐格比较用）。"""
+        for i, frame in self.finder.video.pick(i for i in indices if i not in self._images):
+            img = blurred(frame)
+            self._images[i] = img
+            if not self._boxes:
+                self._boxes = self.finder.tile_boxes(img.shape)
+
+    def _diff(self, a: int, b: int) -> dict[Tile, float] | None:
+        """两张扫描帧各格的平均灰度变化；整幅画面都变了（机位、特效）或者画面没读到时为 None。"""
+        key = (min(a, b), max(a, b))
+        if key not in self._diffs:
+            if a not in self._images or b not in self._images or not self._boxes:
+                return None
+            diff = np.abs(self._images[a] - self._images[b])
+            result = {t: float(diff[box].mean()) for t, box in self._boxes.items()}
+            self._diffs[key] = None if float(np.median(list(result.values()))) > _NOISE else result
+        return self._diffs[key]
+
+    def _before(self, when: float, within: float = _LOOK_BEFORE) -> Sample | None:
+        """when 以前 within 秒内最后一张常规机位扫描帧。"""
+        return next((s for s in reversed(self.battle) if when - within <= s.time < when), None)
+
+    def _after(self, when: float) -> list[Sample]:
+        """when 以后 _SETTLE 到 _LOOK_AFTER 秒内最早和最晚的两张常规机位扫描帧。"""
+        after = [s for s in self.battle if when + _SETTLE <= s.time <= when + _LOOK_AFTER]
+        return [after[0], after[-1]] if len(after) >= 2 else after
+
+    def _absent(self, d: int) -> Sample | None:
+        """第 d 次部署拖卡以前最后一张常规机位扫描帧：格子上还没有这个单位时的样子。"""
+        drags = self.finder.drags
+        start = drags[d][0] if d < len(drags) else round(self.events[d].video_time * self.finder.video.fps)
+        return next((s for s in reversed(self.battle) if s.index < start), None)
+
+    def _gone(self, tile: Tile, before: Sample, after: Sequence[Sample], absent: Sample | None) -> bool | None:
+        """before 时 tile 上的单位到 after 的各张画面上都不见了：格子的画面变化够大，而且（有 absent 时）比起 before
+        更像部署以前（absent）的样子。画面不可比时为 None。"""
+        if not after or tile not in self._boxes:
+            return None
+        verdicts = []
+        for s in after:
+            changed = self._diff(before.index, s.index)
+            if changed is None:
+                return None
+            back = self._diff(absent.index, s.index) if absent is not None else None
+            verdicts.append(changed[tile] >= _GONE_MIN and (back is None or back[tile] < changed[tile]))
+        return all(verdicts)
+
+    def _image(self, sample: Sample, tile: Tile | None, name: str, note: str) -> Evidence:
+        frame = self.finder.video.frame(sample.index)
+        geo = self.finder.geo
+        img = evidence.draw_grid(frame, geo.normal, geo.tiles, tile) if tile is not None else frame
+        return Evidence(evidence.save(self.finder.out_dir, name, img), note, sample.time)
+
+    # ---- 读数 ----
+
+    def occupies(self, d: int) -> bool:
+        """第 d 次部署的单位占用部署位：确定是干员，或者放下时“剩余可放置角色”减 1。"""
+        e = self.events[d]
+        return operator_deploy(e) or e.signals.remaining_change == -1
+
+    def _remaining_up(self, start: float, end: float) -> bool | None:
+        """start 到 end 之间“剩余可放置角色”的稳定读数加过 1；读不出时为 None。"""
+        values = [s.remaining for s in self.battle if start <= s.time <= end and s.remaining is not None]
+        stable = [a for a, b in itertools.pairwise(values) if a == b]
+        if len(stable) < 2:
+            return None
+        return any(b - a == 1 for a, b in itertools.pairwise(stable))
+
+    def _refund(self, select: UnitSelect) -> int | None:
+        """撤退时费用的跳升：点开以后到面板消失后 _REFUND_WITHIN 秒内，相邻两次费用读数（相隔不超过 _REFUND_GAP 秒）
+        最大的一次增加，之后的读数没有回落（不是误读）。费用封顶、读不出时为 None。"""
+        costs = [
+            (s.time, s.cost)
+            for s in self.samples
+            if s.cost is not None and select.start - _REFUND_GAP <= s.time <= select.end + _REFUND_WITHIN
+        ]
+        best = None
+        for k in range(1, len(costs)):
+            (t0, c0), (t1, c1) = costs[k - 1], costs[k]
+            if t1 - t0 > _REFUND_GAP or c0 >= MAX_COST or c1 >= MAX_COST:
+                continue
+            if all(c >= c1 for _, c in costs[k + 1 : k + 3]) and (best is None or c1 - c0 > best):
+                best = c1 - c0
+        if best is None or any(c >= MAX_COST for _, c in costs):
+            return None
+        return best
+
+    def _expected(self, d: int) -> int | None:
+        """第 d 次部署的干员撤退时应返还的费用：部署时的费用降幅（实际付出的费用）的一半，向下取整。不是干员、
+        没有费用骤降（费用封顶、部署时返还费用）时为 None。"""
+        e = self.events[d]
+        paid = e.signals.cost_drop
+        return paid // 2 if operator_deploy(e) and paid else None
+
+    def _kills_rose(self, start: float, end: float) -> bool:
+        values = [k for t, k in self.kills if start - _KILLS_NEAR <= t <= end + _KILLS_NEAR]
+        return len(values) >= 2 and max(values) > values[0]
+
+    # ---- 撤退 ----
+
+    def _candidates(self, select: UnitSelect) -> list[int]:
+        """点选可能对应的部署：对上了一次部署时就是它；面板上的名字有几个同名的单位同时在场时是它们全部。"""
+        if select.deploy is not None:
+            return [select.deploy]
+        if not select.name or select.name[0].confidence < 0.5:
+            return []
+        return associate(self.events, select.start, select.name[0].value)
+
+    def _retreat(self, k: int, select: UnitSelect, retreated: set[int]) -> Retreat | None:
+        candidates = [d for d in self._candidates(select) if d in self.tiles and d not in retreated]
+        before = self._before(select.start)
+        after = self._after(select.end)
+        self._load({s.index for s in [*([before] if before else []), *after]} | self._absent_indices(candidates))
+        preplaced = None
+        if candidates:
+            if len(candidates) == 1 and self.occupies(candidates[0]):
+                d = candidates[0]
+                gone = [d] if self.finder.left_after(self.samples, select, self.tiles[d]) else []
+            else:
+                occupying = any(self.occupies(d) for d in candidates)
+                change = self.finder.remaining_across(self.samples, select.start, select.end)
+                if occupying and change == 0:
+                    return None
+                gone = [
+                    d
+                    for d in candidates
+                    if before is not None and self._gone(self.tiles[d], before, after, self._absent(d))
+                ]
+                if occupying and change == 1 and not gone:
+                    gone = candidates  # 有单位撤下了，分不清是哪一个
+            if not gone:
+                return None
+            tiles = [self.tiles[d] for d in gone]
+            deploy = gone[0] if len(gone) == 1 else None
+        else:
+            name = select.name[0].value if select.name and select.name[0].confidence >= 0.5 else None
+            spots = [t for t, u in self.finder.preplaced.items() if u.name == name]
+            if before is None or not spots:
+                return None
+            tiles = [t for t in spots if self._gone(t, before, after, None)]
+            if not tiles:
+                return None
+            deploy, preplaced = None, name
+        share = round(1 / len(tiles), 3)
+        location = tuple(Candidate(t, 1.0 if len(tiles) == 1 else share) for t in tiles)
+        refund = self._refund(select) if deploy is not None and operator_deploy(self.events[deploy]) else None
+        expected = self._expected(deploy) if deploy is not None else None
+        return self._record(select, k, deploy, location, refund, expected, before, after, preplaced)
+
+    def _absent_indices(self, candidates: Sequence[int]) -> set[int]:
+        return {s.index for d in candidates if (s := self._absent(d)) is not None}
+
+    def _record(
+        self,
+        select: UnitSelect,
+        k: int | None,
+        deploy: int | None,
+        location: tuple[Candidate[Tile], ...],
+        refund: int | None,
+        expected: int | None,
+        before: Sample | None,
+        after: Sequence[Sample],
+        preplaced: str | None,
+    ) -> Retreat:
+        self._saved["retreat"] += 1
+        n = self._saved["retreat"]
+        tile = location[0].value if len(location) == 1 else None
+        items = list(select.evidence)
+        if before is not None:
+            items.append(
+                self._image(before, tile, f"retreat-{n:02d}-before.jpg", "撤退前：常规机位画面，突出这名单位的格子")
+            )
+        if after:
+            items.append(self._image(after[-1], tile, f"retreat-{n:02d}-after.jpg", "撤退后：这名单位已经不在格子上"))
+        what = (
+            f"第 {deploy + 1} 次部署的单位"
+            if deploy is not None
+            else f"预置单位 {preplaced}"
+            if preplaced
+            else "同名单位之一"
+        )
+        cells = "、".join(f"[{c.value[0]}, {c.value[1]}]" for c in location)
+        paid = f"，返还 {refund}，应返还 {expected}" if expected is not None else ""
+        print(f"  {select.end:.1f} 秒：撤退，{what}（格子 {cells}{paid}）", file=sys.stderr)
+        return Retreat(
+            video_time=select.end,
+            select=k,
+            deploy=deploy,
+            location=location,
+            refund=refund,
+            expected=expected,
+            evidence=tuple(items),
+            preplaced=preplaced,
+        )
+
+    # ---- 离场 ----
+
+    def _next(self, d: int) -> int | None:
+        """第 d 次部署之后，同一格（干员还有同名干员）的下一次部署：那时这个单位一定已经不在原来的格子上了。"""
+        e = self.events[d]
+        tile = self.tiles.get(d)
+        for n in range(d + 1, len(self.events)):
+            later = self.events[n]
+            same_tile = tile is not None and later.location and later.location[0].value == tile
+            same_operator = operator_deploy(e) and operator_deploy(later) and later.name[0].value == e.name[0].value
+            if same_tile or same_operator:
+                return n
+        return None
+
+    def _window(self, d: int, retreats: Sequence[Retreat]) -> float:
+        """第 d 次部署的单位最晚在场到什么时候：撤退、同一格的下一次部署、同名干员的下一次部署或者对局结束。"""
+        later = self._next(d)
+        stops = [r.video_time for r in retreats if r.deploy == d]
+        return min([*stops, *([self.events[later].video_time] if later is not None else []), self.end])
+
+    def _probe(self, d: int, stop: float) -> _Seen | None:
+        """第 d 次部署的单位放下以后到 stop 之间第一次连续看出不在的时刻；看不出时为 None。"""
+        tile = self.tiles.get(d)
+        absent = self._absent(d)
+        start = self.events[d].video_time + _LANDED
+        picks: list[Sample] = []
+        for s in self.battle:
+            if start <= s.time < stop and (not picks or s.time - picks[-1].time >= _PROBE_STEP):
+                picks.append(s)
+        if tile is None or absent is None or len(picks) < 1 + _GONE_RUN:
+            return None
+        self._load({absent.index, *(s.index for s in picks)})
+        present = picks[0]
+        shown = self._diff(absent.index, present.index)
+        if shown is None or tile not in shown or shown[tile] < _GONE_MIN:
+            return None  # 放下以后格子看不出有单位（例如落地即消耗），跟不住
+        run: list[Sample] = []
+        last = present
+        for s in picks[1:]:
+            verdict = self._gone(tile, present, [s], absent)
+            if verdict is None:
+                continue
+            if not verdict:
+                run, last = [], s
+                continue
+            run.append(s)
+            if len(run) < _GONE_RUN:
+                continue
+            if (
+                self.occupies(d)
+                and self._remaining_up(last.time - _REMAINING_NEAR, run[0].time + _REMAINING_NEAR) is False
+            ):
+                run, last = [], s  # 剩余可放置角色没有加 1：格子上是别的东西挡住了
+                continue
+            return _Seen((last.index, last.time), (run[0].index, run[0].time))
+        return None
+
+    def _missed_select(self, d: int, seen: _Seen) -> tuple[int | None, UnitSelect] | None:
+        """占用部署位的单位离场前后这名单位的点选（selects 的下标，点选）：扫描到的点选里没有时逐帧找。有就是撤退。"""
+        last = seen.last[1] if seen.last else seen.gone[1] - _PROBE_STEP
+        for k, s in enumerate(self.selects):
+            if s.deploy == d and last - _HIDDEN_BACK <= s.end <= seen.gone[1]:
+                return k, s
+        fps = self.finder.video.fps
+        self._number += 1
+        read = self.finder.hidden_select(round((last - _HIDDEN_BACK) * fps), seen.gone[0], self.events, self._number, d)
+        return (None, read.select) if read is not None else None
+
+    def _departure(self, d: int, seen: _Seen, reason: LeaveReason) -> Departure:
+        self._saved["leave"] += 1
+        n = self._saved["leave"]
+        tile = self.tiles.get(d)
+        by_index = {s.index: s for s in self.battle}
+        items = []
+        if seen.last is not None and seen.last[0] in by_index:
+            items.append(
+                self._image(by_index[seen.last[0]], tile, f"leave-{n:02d}-before.jpg", "离场前：这名单位还在格子上")
+            )
+        gone = by_index[seen.gone[0]]
+        items.append(self._image(gone, tile, f"leave-{n:02d}-after.jpg", "离场后：这名单位已经不在格子上"))
+        print(f"  {gone.time:.1f} 秒：离场，第 {d + 1} 次部署的单位（{REASON_NOTES[reason]}）", file=sys.stderr)
+        return Departure(d, round(gone.time, 3), reason, tuple(items))
+
+    def _reason(self, d: int, seen: _Seen) -> LeaveReason:
+        if self.occupies(d):
+            return LeaveReason.DEFEATED
+        start = seen.last[1] if seen.last else seen.gone[1]
+        return LeaveReason.CONSUMED if self._kills_rose(start, seen.gone[1]) else LeaveReason.DEFEATED
+
+    def find(self) -> tuple[list[Retreat], list[Departure]]:
+        """撤退和离场列表，各按时间排列。"""
+        retreats: list[Retreat] = []
+        for k, select in enumerate(self.selects):
+            r = self._retreat(k, select, {r.deploy for r in retreats if r.deploy is not None})
+            if r is not None:
+                retreats.append(r)
+        seen: dict[int, _Seen] = {}
+        for d in range(len(self.events)):
+            if not any(r.deploy == d for r in retreats):
+                found = self._probe(d, self._window(d, retreats))
+                if found is not None:
+                    seen[d] = found
+        for d in range(len(self.events)):
+            if d not in seen and not any(r.deploy == d for r in retreats):
+                found = self._infer(d, retreats)
+                if found is not None:
+                    seen[d] = found
+        for d in [d for d in seen if self.occupies(d)]:
+            # 占用部署位的单位离场：先找没扫描到的点选，有就是撤退
+            found = self._missed_select(d, seen[d])
+            if found is None:
+                continue
+            del seen[d]
+            k, select = found
+            refund = self._refund(select) if operator_deploy(self.events[d]) else None
+            location = (Candidate(self.tiles[d], 1.0),)
+            before, after = self._before(select.start), self._after(select.end)
+            retreats.append(self._record(select, k, d, location, refund, self._expected(d), before, after, None))
+        reasons = self._reasons(seen)
+        departures = [self._departure(d, s, reasons[d]) for d, s in sorted(seen.items(), key=lambda x: x[1].gone)]
+        return sorted(retreats, key=lambda r: r.video_time), departures
+
+    def _infer(self, d: int, retreats: Sequence[Retreat]) -> _Seen | None:
+        """同一格（同名干员）后来又部署了、第 d 次部署的单位没有撤退也没有看出离场时补记离场：不占部署位的单位按新
+        部署拖卡前最后一张常规机位画面（部署识别看过这时格子上没有单位）；占用部署位的单位要在这段时间里看到撤退以外的
+        “剩余可放置角色”加 1。"""
+        later = self._next(d)
+        if later is None:
+            return None
+        free = self._absent(later)
+        start = self.events[d].video_time
+        if free is None or free.time <= start:
+            return None
+        if self.occupies(d):
+            return self._remaining_step(start, free.time, [r.video_time for r in retreats])
+        last = self._before(free.time, free.time - start)
+        return _Seen((last.index, last.time) if last else None, (free.index, free.time), probed=False)
+
+    def _remaining_step(self, start: float, end: float, retreats: Sequence[float]) -> _Seen | None:
+        """start 到 end 之间“剩余可放置角色”的稳定读数最后一次加 1、附近又没有撤退的前后两张扫描帧。"""
+        reads = [s for s in self.battle if start < s.time <= end and s.remaining is not None]
+        stable = [a for a, b in itertools.pairwise(reads) if a.remaining == b.remaining]
+        for a, b in reversed(list(itertools.pairwise(stable))):
+            near = any(a.time - _REMAINING_NEAR <= t <= b.time + _REMAINING_NEAR for t in retreats)
+            if b.remaining - a.remaining == 1 and not near:
+                return _Seen((a.index, a.time), (b.index, b.time))
+        return None
+
+    def _reasons(self, seen: dict[int, _Seen]) -> dict[int, LeaveReason]:
+        """各次离场的原因：占用部署位的单位是被击倒。其他单位：同名的至少两次离场、每次在场的时长相差不超过
+        _LIFETIME_SPREAD 秒是到时消失；消失前后击杀数增加是被触发后消耗；其余按被击倒。"""
+        reasons = {}
+        lifetimes: dict[str, list[int]] = {}
+        for d, s in seen.items():
+            if self.occupies(d):
+                reasons[d] = LeaveReason.DEFEATED
+                continue
+            start = s.last[1] if s.last else s.gone[1]
+            reasons[d] = LeaveReason.CONSUMED if self._kills_rose(start, s.gone[1]) else LeaveReason.DEFEATED
+            if self.events[d].name and s.probed:
+                lifetimes.setdefault(self.events[d].name[0].value, []).append(d)
+        for members in lifetimes.values():
+            spans = [seen[d].gone[1] - self.events[d].video_time for d in members]
+            if len(members) >= 2 and max(spans) - min(spans) <= _LIFETIME_SPREAD:
+                reasons.update(dict.fromkeys(members, LeaveReason.EXPIRED))
+        return reasons

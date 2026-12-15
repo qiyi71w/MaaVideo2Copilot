@@ -4,7 +4,13 @@ from dataclasses import replace
 import pytest
 
 from maavideo2copilot.draft import Threshold, Thresholds, compile_draft
-from maavideo2copilot.draft.compiler import DOUBT_REASONS, SKILL_UNREAD_REASON, SKILL_UNSURE_REASON, UNCONFIRMED_TAIL
+from maavideo2copilot.draft.compiler import (
+    DOUBT_REASONS,
+    REDEPLOY_REASON,
+    SKILL_UNREAD_REASON,
+    SKILL_UNSURE_REASON,
+    UNCONFIRMED_TAIL,
+)
 from maavideo2copilot.observation import (
     Candidate,
     DeployEvent,
@@ -121,7 +127,8 @@ def test_opening_2x_adds_leading_speed_action_with_operation_item():
     assert all(p["kind"] == "field" for p in one_x["pending"])
 
 
-def test_redeploy_item_points_at_the_whole_action_with_keep_or_delete():
+def test_unexplained_redeploy_item_points_at_the_whole_action_with_keep_or_delete():
+    # 同一名干员第二次部署，之前没有它的撤退，离场列表里也没有它
     obs = observe([deploy(18.0, "德克萨斯"), deploy(60.0, "德克萨斯", flags=[Flag.REDEPLOY], location=(2, 1))])
     draft = compile_(obs)
     assert draft["copilot"]["actions"][1] == {
@@ -132,7 +139,7 @@ def test_redeploy_item_points_at_the_whole_action_with_keep_or_delete():
     }
     [item] = items_at(draft, "/actions/1")
     assert item["kind"] == "action"
-    assert "里程碑 1 不生成撤退动作" in item["reason"]
+    assert item["reason"] == REDEPLOY_REASON
     assert [c["value"] for c in item["candidates"]] == ["keep", "delete"]
     assert [o["name"] for o in draft["copilot"]["opers"]] == ["德克萨斯"]
 

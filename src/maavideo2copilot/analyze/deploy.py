@@ -344,7 +344,8 @@ def _last_card_icon(icons: Sequence[bool | None]) -> bool | None:
     return values[-1] if len(values) - 1 - tail >= 2 else _majority(values)
 
 
-def _blurred(frame: np.ndarray) -> np.ndarray:
+def blurred(frame: np.ndarray) -> np.ndarray:
+    """逐格比较画面变化用的灰度模糊图。"""
     return cv2.GaussianBlur(cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY), (5, 5), 0).astype(np.float32)
 
 
@@ -625,13 +626,15 @@ class DeployFinder:
     def _read_window(self, drop: CostDrop, drag_start: Sample | None, by_index: dict[int, Sample]) -> _Window:
         """逐帧读一次部署前后的画面。
         扫描帧里没有拖卡界面时（拖卡很快，落在两张扫描帧之间），骤降前一张扫描帧和骤降之间没抽到的帧也看一下
-        是不是侧视机位的拖卡界面：每次这样的骤降只多读几帧。"""
+        是不是侧视机位的拖卡界面：每次这样的骤降只多读几帧。
+        拖卡前点开过场上单位（侧视机位）、之后又有常规机位画面时，判断格子占用只用之后的画面：作者可能刚把单位撤下。"""
         fps = self.video.fps
         first = (drag_start or drop.before).index
         start = first - round(_BEFORE * fps)
         ui_start = first - round(_UI_MARGIN * fps)
         stop = drop.after.index + round(_AFTER * fps) + 1
         w = _Window()
+        stale = 0  # 拖卡前最后一次侧视机位之前的常规机位画面数
         for i, frame in self.video.frames(start, stop):
             sample = by_index.get(i)
             if w.drop_index is None:
@@ -654,6 +657,8 @@ class DeployFinder:
                     w.panels.append((i, self.reader.panel(frame)))
                     w.icons.append((i, self.reader.summon_panel(frame)))
                     w.side_frame = (i, frame)
+            if sample is not None and i < first and sample.screen == Screen.BATTLE_SIDE:
+                stale = len(w.before)
             if sample is None or sample.screen != Screen.BATTLE:
                 continue
             if i < first:
@@ -663,6 +668,8 @@ class DeployFinder:
             elif w.drop_index is not None and i > w.drop_index:
                 boxes = self.detector(frame)
                 w.after.append((i, occupied_tiles(boxes, self.geo.normal), boxes, frame))
+        if stale < len(w.before):
+            w.before = w.before[stale:]
         return w
 
     def _panel_evidence(self, panels: list[tuple[int, PanelText]], identity: Identity, number: int) -> Evidence | None:
@@ -1051,7 +1058,7 @@ class DeployFinder:
                 readings[d].append((s.time, merge_marker_reads(seen.get(2 * k), seen.get(2 * k + 1))))
         return readings
 
-    def _remaining_across(self, samples: Sequence[Sample], start: float, end: float) -> int | None:
+    def remaining_across(self, samples: Sequence[Sample], start: float, end: float) -> int | None:
         """start 以前和 end 以后（_SETTLE 到 _LEAVE_AFTER 秒）的常规机位画面上“剩余可放置角色”之差，见 remaining_change。"""
         before = [s for s in samples if s.screen == Screen.BATTLE and start - _AFTER <= s.time < start]
         after = [s for s in samples if s.screen == Screen.BATTLE and end + _SETTLE <= s.time <= end + _LEAVE_AFTER]
@@ -1061,7 +1068,7 @@ class DeployFinder:
         """这次点选把单位撤下了（撤退），不是放技能。撤退时“剩余可放置角色”加 1：读得出时按它判断（不变就不是撤退，
         技能特效可能让检测框一时框不到单位）；加 1 时还要单位之后不是确定还在（见 present_after）。读不出时看检测框：
         点选以前框到了 tile 上的单位，点选以后不在了。看不出来时为 False。"""
-        change = self._remaining_across(samples, select.start, select.end)
+        change = self.remaining_across(samples, select.start, select.end)
         if change is not None:
             return change == 1 and self.present_after(samples, tile, select.end) is not True
         before = [s for s in samples if s.screen == Screen.BATTLE and select.start - _AFTER <= s.time < select.start]
@@ -1075,7 +1082,7 @@ class DeployFinder:
     def stays(self, samples: Sequence[Sample], tile: Tile, when: float) -> bool | None:
         """tile 上的单位在 when 前后还在场上：“剩余可放置角色”读得出时，不变为在、加 1 为不在（撤退和被打倒都会加 1；
         技能特效可能让检测框一时框不到单位）；读不出时看检测框（见 present_after）。看不出来时为 None。"""
-        change = self._remaining_across(samples, when, when)
+        change = self.remaining_across(samples, when, when)
         if change is not None:
             return {0: True, 1: False}.get(change)
         return self.present_after(samples, tile, when)
@@ -1217,25 +1224,14 @@ class DeployFinder:
         两项都为空，没有哪个格子变化够大时候选为空。"""
         if base is None or not (early or landed):
             return {}, {}
-        reference = _blurred(base[1])
-        height, width = reference.shape
-        r = self._patch()
-        boxes = {}
-        for t, (cx, cy) in self.geo.normal.items():
-            x, y = round(cx), round(cy)
-            x0, y0, x1, y1 = max(0, x - r), max(0, y - 2 * r), min(width, x + r), min(height, y + r // 2)
-            if (
-                x0 < x1
-                and y0 < y1
-                and not any(x0 < hx1 and hx0 < x1 and y0 < hy1 and hy0 < y1 for hx0, hy0, hx1, hy1 in hud)
-            ):
-                boxes[t] = (slice(y0, y1), slice(x0, x1))
+        reference = blurred(base[1])
+        boxes = self.tile_boxes(reference.shape, hud)
         if not boxes:
             return {}, {}
 
         def change(frame: np.ndarray) -> dict[Tile, float] | None:
             """一张画面上各格的变化量；整幅画面都变了时为 None。"""
-            diff = np.abs(_blurred(frame) - reference)
+            diff = np.abs(blurred(frame) - reference)
             result = {t: float(diff[box].mean()) for t, box in boxes.items()}
             return None if float(np.median(list(result.values()))) > _DROP_NOISE else result
 
@@ -1259,6 +1255,25 @@ class DeployFinder:
         best = sorted(weights.items(), key=lambda item: -item[1])[:_DROP_CANDIDATES]
         total = sum(w for _, w in best)
         return values, {t: w / total * _DROP_ONLY for t, w in best}
+
+    def tile_boxes(
+        self, shape: tuple[int, ...], hud: Sequence[tuple[int, int, int, int]] = ()
+    ) -> dict[Tile, tuple[slice, slice]]:
+        """常规机位上逐格比较画面变化的区域：格心左右各取 _patch 像素，向上取两倍（单位立在格子上方）。被 hud 里的
+        区域（界面）挡住的格子不比较。"""
+        height, width = shape[:2]
+        r = self._patch()
+        boxes = {}
+        for t, (cx, cy) in self.geo.normal.items():
+            x, y = round(cx), round(cy)
+            x0, y0, x1, y1 = max(0, x - r), max(0, y - 2 * r), min(width, x + r), min(height, y + r // 2)
+            if (
+                x0 < x1
+                and y0 < y1
+                and not any(x0 < hx1 and hx0 < x1 and y0 < hy1 and hy0 < y1 for hx0, hy0, hx1, hy1 in hud)
+            ):
+                boxes[t] = (slice(y0, y1), slice(x0, x1))
+        return boxes
 
     def _patch(self) -> int:
         """比较格子变化的半宽（像素）：相邻格心间距的 _PATCH 倍。"""
