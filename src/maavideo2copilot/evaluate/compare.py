@@ -7,7 +7,7 @@
 """
 
 from collections import Counter, defaultdict
-from collections.abc import Callable, Collection
+from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass
 from itertools import islice, product
 from typing import Any
@@ -536,10 +536,12 @@ def compare(
     skill_less: Collection[str] = (),
     unverifiable: Collection[str] = (),
     symmetric: Collection[str] = (),
+    self_triggered: Mapping[str, Collection[int]] | None = None,
 ) -> dict[str, Any]:
     """返回 JSON 结构的比较结果：各字段四类计数，部署的逐位对照，其他动作的对照和技能用法的对照。
     units、skill_less、unverifiable 见 reference_deploys；symmetric 是人写作业里朝向不影响执行的干员
-    （analyze.identity.symmetric_operators）。人写作业不能用来比较时抛 InvalidReference（见 check_reference）。"""
+    （analyze.identity.symmetric_operators）；self_triggered 是干员名到它的自动触发和被动技能（几技能）的映射
+    （evaluate.manifest.self_triggered_skills），见 _usage。人写作业不能用来比较时抛 InvalidReference（见 check_reference）。"""
     ref = check_reference(reference, protocol, units, skill_less, unverifiable)
     tool = _tool_deploys(draft, protocol)
     counts = {f: dict.fromkeys(CATEGORIES, 0) for f in FIELDS}
@@ -620,7 +622,9 @@ def compare(
         # 参照无法核对的字段：按人写作业的全部部署计，部署对应不上时这些字段同样没有比较。
         "reference_unverifiable": {f: sum(getattr(r, f) is None for r in ref) for f in UNVERIFIABLE_FIELDS},
         "positions": positions,
-        **_compare_actions(draft, reference, protocol, units, skill_less, tool, ref, alignment, counts),
+        **_compare_actions(
+            draft, reference, protocol, units, skill_less, self_triggered or {}, tool, ref, alignment, counts
+        ),
     }
 
 
@@ -899,12 +903,15 @@ def _usage(
     skill_pairs: list[tuple[int, int]],
     options: tuple[Options, Options],
     skill_less: Collection[str],
+    self_triggered: Mapping[str, Collection[int]],
 ) -> tuple[list[dict[str, Any]], set[int], set[int]]:
     """技能用法按对象比较释放效果，返回（逐个对象的结果，归入技能用法的草稿技能动作，归入技能用法的人写作业技能动作）。
 
     比较的对象：两边都按干员部署、草稿干员表里也有条目的干员（没有技能的干员除外），以及两边技能用法动作的其他对象。
     释放效果按先后算（_segments）：干员条目和技能用法动作的各次设定，加上这个对象上没有对应上的技能动作；两边相同时，
-    这些技能动作归入技能用法、不单独计分。不同时技能动作照常按漏掉、多出计分，技能用法只比较设定的释放。"""
+    这些技能动作归入技能用法、不单独计分。不同时技能动作照常按漏掉、多出计分，技能用法只比较设定的释放。
+    两边用的是同一个自动触发或被动技能（_unprompted）时，MAA 不会点它释放，释放效果一律算相同，这个干员身上没有对应上的
+    技能动作也归入技能用法。"""
     tool_acts, ref_acts = acts
     tool_options, ref_options = options
     tool_index: dict[Any, int] = {}
@@ -941,10 +948,16 @@ def _usage(
     for subject in subjects:
         tool_phases, extra, missing = phases[0][subject], unmatched[0][subject], unmatched[1][subject]
         reference_auto = _effect(phases[1][subject], [])[0]
-        reference_all = _effect(phases[1][subject], [index for _, index in missing])[0]
-        absorbed = any(_same_effect(v, reference_all) for v in _effect(tool_phases, [index for _, index in extra]))
-        same = absorbed or any(_same_effect(v, reference_auto) for v in _effect(tool_phases, []))
         pending = any(p.pending for _, p in tool_phases)
+        if subject[0] == "op" and _unprompted(subject[1], copilot, tool_index, entries, self_triggered):
+            # 两边用的是同一个自动触发或被动技能：MAA 不会去点它，技能用法写什么、写没写技能动作，效果都一样。
+            same = absorbed = unprompted = True
+        else:
+            unprompted = False
+            reference_all = _effect(phases[1][subject], [index for _, index in missing])[0]
+            tool_all = _effect(tool_phases, [index for _, index in extra])
+            absorbed = any(_same_effect(v, reference_all) for v in tool_all)
+            same = absorbed or any(_same_effect(v, reference_auto) for v in _effect(tool_phases, []))
         result = (PENDING_HIT if same else PENDING_MISS) if pending else (CORRECT if same else SILENT_ERROR)
         if absorbed:
             absorbed_tool.update(k for k, _ in extra)
@@ -952,16 +965,33 @@ def _usage(
         written = None
         if not any(p.value[0] is None for _, p in tool_phases if p.pending):
             written = _segments([(pos, _auto(*p.value)) for pos, p in tool_phases], [])
-        results.append(
-            {
-                "subject": _subject_label(subject, ref),
-                "tool": {"skill_usage": written, "pending": pending, "unmatched_skills": len(extra)},
-                "reference": {"skill_usage": reference_auto, "unmatched_skills": len(missing)},
-                "result": result,
-                "normalized": len(extra) + len(missing) if absorbed else 0,
-            }
-        )
+        entry = {
+            "subject": _subject_label(subject, ref),
+            "tool": {"skill_usage": written, "pending": pending, "unmatched_skills": len(extra)},
+            "reference": {"skill_usage": reference_auto, "unmatched_skills": len(missing)},
+            "result": result,
+            "normalized": len(extra) + len(missing) if absorbed else 0,
+        }
+        if unprompted:
+            entry["note"] = UNPROMPTED_NOTE
+        results.append(entry)
     return results, absorbed_tool, absorbed_ref
+
+
+UNPROMPTED_NOTE = "两边用的是同一个自动触发或被动技能，MAA 不会点它释放，技能用法写什么效果都一样"
+
+
+def _unprompted(
+    name: str,
+    copilot: dict[str, Any],
+    tool_index: Mapping[Any, int],
+    entries: Mapping[str, dict[str, Any]],
+    self_triggered: Mapping[str, Collection[int]],
+) -> bool:
+    """人写作业里这名干员用的几技能是自动触发或被动技能，草稿干员表里写的（最高候选的）几技能也是这一个。
+    两边几技能不同时不归一：几技能的错误或待确认已经计在“几技能”字段，技能用法按写下的值照常比较。"""
+    skill = entries[name].get("skill")
+    return skill in self_triggered.get(name, ()) and copilot["opers"][tool_index[name]].get("skill") == skill
 
 
 def _timed(action: dict[str, Any]) -> bool:
@@ -983,6 +1013,7 @@ def _compare_actions(
     protocol: CopilotProtocol,
     units: Collection[str],
     skill_less: Collection[str],
+    self_triggered: Mapping[str, Collection[int]],
     tool: list[_ToolDeploy],
     ref: list[_RefDeploy],
     alignment: _DeployAlignment,
@@ -1051,6 +1082,7 @@ def _compare_actions(
         ordered[SKILL] + moved[SKILL],
         (tool_options, ref_options),
         skill_less,
+        self_triggered,
     )
     for entry in usage:
         counts["skill_usage"][entry["result"]] += 1

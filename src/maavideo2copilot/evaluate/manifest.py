@@ -5,14 +5,18 @@ import http.client
 import json
 import re
 import urllib.request
-from collections.abc import Callable, Collection
-from dataclasses import dataclass
+from collections.abc import Callable, Collection, Mapping
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 from maavideo2copilot.draft.finalize import locate
 from maavideo2copilot.draft.protocol import CopilotProtocol, is_int
 from maavideo2copilot.evaluate.compare import InvalidReference, check_reference, operator_entries
+from maavideo2copilot.resources import Resources, UnknownOperator
+
+# 游戏数据技能表 skillType 里 MAA 不会点技能按钮释放的两种：自动触发和被动。
+SELF_TRIGGERED = ("AUTO", "PASSIVE")
 
 COPILOT_SITE = "https://prts.maa.plus/copilot/get/{id}"
 _SAMPLE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
@@ -50,7 +54,7 @@ class Sample:
 @dataclass(frozen=True)
 class Case:
     """准备好的样本：视频路径、应用过标签更正的人写作业，以及这份作业里可以部署的召唤物和关卡装置的名字、
-    干员表里没有技能的干员的名字、干员表里朝向不影响执行的干员的名字。"""
+    干员表里没有技能的干员的名字、干员表里朝向不影响执行的干员的名字，以及各干员的自动触发和被动技能（几技能）。"""
 
     sample: Sample
     video: Path
@@ -58,6 +62,7 @@ class Case:
     units: frozenset[str] = frozenset()
     skill_less: frozenset[str] = frozenset()
     symmetric: frozenset[str] = frozenset()
+    self_triggered: Mapping[str, frozenset[int]] = field(default_factory=dict)
 
 
 def _text(item: dict[str, Any], key: str, where: str) -> str:
@@ -192,12 +197,14 @@ def prepare(
     units: Callable[[Any], Collection[str]] = lambda copilot: (),
     skill_less: Callable[[Any], Collection[str]] = lambda copilot: (),
     symmetric: Callable[[Any], Collection[str]] = lambda copilot: (),
+    self_triggered: Callable[[Any], Mapping[str, frozenset[int]]] = lambda copilot: {},
 ) -> list[Case]:
     """读清单，找到各样本的视频，取得人写作业并应用标签更正；有任何问题都在运行 analyze 之前报出。
     units 给出一份作业里可以部署的召唤物和关卡装置的名字（draft.finalize.copilot_units），用来判断部署的类别；
     skill_less 给出干员表里没有技能的干员的名字（draft.finalize.skill_less_operators），这些干员不比较几技能；
     symmetric 给出干员表里朝向不影响执行的干员的名字（analyze.identity.symmetric_operators；经标签更正换上的干员组里的
-    干员也算），工具没有问朝向时这些干员的朝向不比较。"""
+    干员也算），工具没有问朝向时这些干员的朝向不比较；self_triggered 给出各干员的自动触发和被动技能
+    （self_triggered_skills），用这些技能时技能用法不影响执行。"""
     try:
         text = manifest.read_text("utf-8")
     except (OSError, UnicodeDecodeError) as e:
@@ -222,5 +229,28 @@ def prepare(
         except InvalidReference as e:
             raise ManifestError(f"样本 {sample.id} 的人写作业不能用来比较：{e}") from None
         symmetric_names = frozenset(symmetric({"opers": list(operator_entries(reference).values())}))
-        cases.append(Case(sample, video, reference, names, no_skills, symmetric_names))
+        triggered = self_triggered(reference)
+        cases.append(Case(sample, video, reference, names, no_skills, symmetric_names, triggered))
     return cases
+
+
+def self_triggered_skills(res: Resources, copilot: Any) -> dict[str, frozenset[int]]:
+    """人写作业干员表和干员组里各干员的自动触发和被动技能（几技能，从 1 数）：游戏数据技能表的 skillType 是 AUTO 或
+    PASSIVE。MAA 只点手动技能的按钮，这些技能不论技能用法写什么都一样。同名的几个形态都有第 n 个技能时，都是自动或
+    被动才算；游戏数据里没有的干员不算。"""
+    # 读技能表的 skillType：资源层的 Skill 还没有触发方式这一项，有了以后改用它。
+    table = res._skill_table
+    result = {}
+    for name in operator_entries(copilot):
+        kinds: dict[int, set[Any]] = {}
+        for form in res.operators(name):
+            try:
+                skills = res.skills(form.char_id)
+            except UnknownOperator:
+                continue
+            for n, skill in enumerate(skills, 1):
+                kinds.setdefault(n, set()).add(table[skill.skill_id]["levels"][0].get("skillType"))
+        triggered = frozenset(n for n, seen in kinds.items() if seen <= set(SELF_TRIGGERED))
+        if triggered:
+            result[name] = triggered
+    return result

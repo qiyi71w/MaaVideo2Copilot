@@ -14,7 +14,16 @@ from maavideo2copilot.analyze.identity import Identifier, symmetric_operators
 from maavideo2copilot.analyze.ocr import Text
 from maavideo2copilot.analyze.screen import PanelText
 from maavideo2copilot.draft import parse_protocol
-from maavideo2copilot.evaluate import Case, ManifestError, Sample, compare, evaluate, prepare, summary_lines
+from maavideo2copilot.evaluate import (
+    Case,
+    ManifestError,
+    Sample,
+    compare,
+    evaluate,
+    prepare,
+    self_triggered_skills,
+    summary_lines,
+)
 from maavideo2copilot.evaluate import manifest as manifest_module
 from maavideo2copilot.evaluate.compare import InvalidReference, reference_deploys
 from maavideo2copilot.evaluate.run import OutputConflict
@@ -1057,3 +1066,69 @@ def test_operator_in_two_groups_with_different_settings_cannot_be_compared(swap)
     # 把实际上场的那一条写进干员表以后可以比较，结果与组的先后无关。
     corrected["opers"] = [{"name": X, "skill": 3, "skill_usage": 0}]
     assert [d.skill for d in reference_deploys(corrected, PROTOCOL)] == [1, 3]
+
+
+# 自动触发和被动技能：MAA 只点手动技能的按钮，技能用法写什么都一样。self_triggered 的取值由 self_triggered_skills 读出。
+
+
+@pytest.mark.parametrize(("written", "reference_usage"), [(0, 1), (1, 0), ((2, 1), 0), (3, 1)])
+def test_self_triggered_skill_usage_is_the_same_whatever_is_written(written, reference_usage):
+    draft = raw_draft([deploy(X, [5, 3])], {X: written})
+    truth = raw_reference([deploy(X, [5, 3])], {X: reference_usage})
+    result = compare(draft.data, truth, PROTOCOL, self_triggered={X: {1}})
+    assert counts(result, "skill_usage") == {"correct": 1}
+    assert result["skill_usage"][0]["note"]
+    # 手动技能照旧按释放效果比较。
+    assert counts(compare(draft.data, truth, PROTOCOL), "skill_usage") == {"silent_error": 1}
+
+
+def test_skill_actions_on_a_self_triggered_skill_are_folded_into_skill_usage():
+    # 人写作业对自动技能也写了技能动作：MAA 不会点它，归入技能用法，不按漏掉计分。
+    draft = raw_draft([deploy(X, [5, 3])], {X: 0})
+    truth = raw_reference([deploy(X, [5, 3]), act("Skill", name=X), act("Skill", name=X)], {X: 0})
+    result = compare(draft.data, truth, PROTOCOL, self_triggered={X: {1}})
+    assert counts(result, "skill_usage") == {"correct": 1}
+    assert counts(result, "skill_action") == {}
+    assert results(result, "Skill") == ["normalized", "normalized"]
+
+
+def test_self_triggered_rule_needs_both_sides_on_that_skill():
+    # 人写作业用的二技能是自动技能，草稿写成一技能（手动）：几技能计静默错误，技能用法按写下的值照常比较。
+    draft = raw_draft([deploy(X, [5, 3])], {X: 0})
+    truth = raw_reference([deploy(X, [5, 3])], {X: 1})
+    truth["opers"][0]["skill"] = 2
+    result = compare(draft.data, truth, PROTOCOL, self_triggered={X: {2}})
+    assert counts(result, "skill") == {"silent_error": 1}
+    assert counts(result, "skill_usage") == {"silent_error": 1}
+    # 技能用法列为待确认项时，候选怎么选都一样，计“待确认且候选中有正确值”。
+    pending = raw_draft([deploy(X, [5, 3])], {X: None}).field("/opers/0/skill_usage")
+    result = compare(pending.data, raw_reference([deploy(X, [5, 3])], {X: 1}), PROTOCOL, self_triggered={X: {1}})
+    assert counts(result, "skill_usage") == {"pending_hit": 1}
+
+
+@pytest.fixture
+def trigger_res(fake):
+    maa, gamedata = maa_files("v1"), gamedata_files("v1")
+    battle = json.loads(maa[up.BATTLE_DATA])
+    chars, skills = json.loads(gamedata[up.CHARACTER_TABLE]), json.loads(gamedata[up.SKILL_TABLE])
+    forms = {
+        "char_900_trig": ("三种技能", ["MANUAL", "AUTO", "PASSIVE"]),
+        "char_901_mixa": ("两种形态", ["AUTO", "AUTO"]),
+        "char_902_mixb": ("两种形态", ["MANUAL", "AUTO"]),
+    }
+    for char_id, (name, types) in forms.items():
+        ids = [f"sk_{char_id}_{n}" for n in range(len(types))]
+        skills.update({s: {"levels": [{"name": s, "skillType": t}]} for s, t in zip(ids, types, strict=True)})
+        battle["chars"][char_id] = {"name": name, "position": "MELEE", "profession": "TANK", "rangeId": ["cross"] * 3}
+        chars[char_id] = {"name": name, "skills": [{"skillId": s} for s in ids], "phases": _phases(), "talents": []}
+    battle["ranges"].update(cross=CROSS)
+    maa[up.BATTLE_DATA] = json.dumps(battle).encode()
+    gamedata[up.CHARACTER_TABLE] = json.dumps(chars).encode()
+    gamedata[up.SKILL_TABLE] = json.dumps(skills).encode()
+    return open_resources(fake.publish(MAA, maa), fake.publish(GAMEDATA, gamedata))
+
+
+def test_self_triggered_skills_are_read_from_the_skill_type(trigger_res):
+    copilot = reference(("三种技能", [4, 4], "Up"), ("两种形态", [3, 3], "Up"), ("新干员", [2, 2], "Up"))
+    # 自动和被动都算；同名形态里有一个是手动的那一位不算。
+    assert self_triggered_skills(trigger_res, copilot) == {"三种技能": {2, 3}, "两种形态": {2}}
