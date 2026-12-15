@@ -664,3 +664,25 @@ def test_a_marker_sitting_lower_than_maa_crops_still_counts_as_ready():
     assert merge_marker_reads(IDLE, READY) == READY
     # 深色标记、读不到都按 MAA 的位置
     assert merge_marker_reads(ACTIVE, IDLE) == ACTIVE and merge_marker_reads(None, IDLE) is None
+
+
+def test_later_runs_of_the_effect_without_a_ready_marker_are_not_new_releases():
+    # 结城理那样：放过一次以后每隔十几秒又出现一段深色标记，前面没有就绪标记
+    rs = readings(idle(40.0, 48.2), steady(48.2, 49.2), steady(49.2, 51.0, ACTIVE))
+    for start in (62.6, 85.0, 102.0):
+        rs += readings(idle(rs[-1][0] + 0.2, start), steady(start, start + 1.0, ACTIVE))
+    events = skill_events([operator()], [], {0: rs}, present=lambda d, t: True)
+    assert [e.released for e in events] == [49.2]
+    # 放下时落地动画误读的一两次深色标记不算
+    rs = readings(
+        [(18.2, ACTIVE), (18.4, IDLE), (18.6, ACTIVE)], idle(18.8, 20.0), steady(20.0, 20.6), idle(20.8, 24.0)
+    )
+    events = skill_events([operator()], [select_at(20.4, 20.8)], {0: rs})
+    assert [e.released for e in events] == [20.8]
+
+
+def test_one_panel_read_as_two_selects_is_one_release():
+    # 维什戴尔那样：同一次点开被读成 37.6–37.8 和 37.9–38.0 两次点选，后一次落在就绪段里
+    rs = readings(idle(30.0, 38.2), steady(38.2, 38.6), steady(38.6, 44.0, ACTIVE))
+    events = skill_events([operator()], [select_at(37.6, 37.8), select_at(37.9, 38.0)], {0: rs})
+    assert [(e.released, e.select) for e in events] == [(38.0, 1)]

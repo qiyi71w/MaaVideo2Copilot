@@ -29,7 +29,6 @@
 """
 
 import functools
-import math
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 
@@ -227,23 +226,35 @@ def _active(readings: Sequence[Reading], start: float, end: float, least: int = 
 
 
 _ACTIVE_GAP = 3.0  # 两次深色读数相隔不超过它（秒）、中间又没有就绪读数，算同一次技能生效（中间可能被界面或机位挡住）
+_ACTIVE_LONG = (
+    10  # 之前没读到就绪标记的深色读数段，至少要有这么多次（约 2 秒）才算放了技能（放下时落地动画会误读一两次）
+)
 
 
 def active_onsets(readings: Sequence[Reading]) -> list[float]:
-    """技能生效的各段开始的时刻：深色读数连成的段（相隔不超过 _ACTIVE_GAP 秒、中间没有就绪读数），至少读到
-    _ACTIVE_MIN 次的才算（单独一次是误读）。"""
-    runs: list[list[float]] = []
+    """看得出是放了技能的技能生效段的开始时刻。深色读数连成段（相隔不超过 _ACTIVE_GAP 秒、中间没有就绪读数），
+    至少读到 _ACTIVE_MIN 次（单独一次是误读）；而且这段之前（上一段以后）读到过就绪标记，或者这是这名单位的第一段、
+    够长（_ACTIVE_LONG）：放下就好了、马上放掉。评估视频上有的技能放过以后每隔十几秒又出现一段深色标记（结城理、
+    塔露拉），前面没有就绪标记，不是又放了一次。"""
+    runs: list[tuple[bool, list[float]]] = []  # (这段之前读到过就绪, 各次深色读数的时刻)
     ready_since = False  # 上一次深色读数以后读到过就绪
     for t, c in readings:
         if c == READY:
             ready_since = True
         elif c == ACTIVE:
-            if runs and not ready_since and t - runs[-1][-1] <= _ACTIVE_GAP:
-                runs[-1].append(t)
+            if runs and not ready_since and t - runs[-1][1][-1] <= _ACTIVE_GAP:
+                runs[-1][1].append(t)
             else:
-                runs.append([t])
+                runs.append((ready_since, [t]))
             ready_since = False
-    return [run[0] for run in runs if len(run) >= _ACTIVE_MIN]
+    onsets, seen = [], False
+    for ready, times in runs:
+        if len(times) < _ACTIVE_MIN:
+            continue
+        if ready or not seen and len(times) >= _ACTIVE_LONG:
+            onsets.append(times[0])
+        seen = True
+    return onsets
 
 
 def _manual(
@@ -335,25 +346,24 @@ def skill_events(
                 # 标记消失、没看到点开或生效的画面：单位还在场上时按放了算，看不出在不在时不算；都要核对
                 add(span, span.end if stays else None, ReleaseBasis.VANISHED, unsure=True, items=items)
         # 不在任何一段就绪里的点选（没读到就绪标记，例如标记被挡住、或者整段落在扫描帧之间）：给费技能点开后费用
-        # 跳升，或者点开以后接连读到深色标记（点开以前没有，不是技能正在生效时点开看看），算一次释放
-        last = -math.inf
+        # 跳升，或者点开以后开始一段看得出是放了技能的深色标记（见 active_onsets），算一次释放。离已经算上的释放
+        # 不到 _ACTIVE_WITHIN 秒的是同一次（同一次点开被读成前后两次点选）
+        onsets = active_onsets(rs) if manual else []
+        done = [e.released for e in events if e.deploy == d and e.released is not None]
         for k, s in mine:
-            if any(corroborates(s, span) for span in spans) or s.end - last <= _ACTIVE_WITHIN:
+            if any(corroborates(s, span) for span in spans) or any(abs(s.end - t) <= _ACTIVE_WITHIN for t in done):
                 continue
             if (k, s) in by_cost:
                 basis = ReleaseBasis.COST
-            elif _active(rs, s.end, s.end + _ACTIVE_WITHIN, _ACTIVE_MIN) and not _active(
-                rs, s.start - _ACTIVE_WITHIN, s.start
-            ):
+            elif any(s.start < o <= s.end + _ACTIVE_WITHIN for o in onsets):
                 basis = ReleaseBasis.ACTIVE
             else:
                 continue
             add(None, s.end, basis, k, items=s.evidence)
-            last = s.end
-        # 头顶接连读到深色标记（技能生效）、前后又没有已经算上的释放：就绪标记和点开都落在扫描帧之间（例如刚放下技能
-        # 就好了、马上放掉），也是一次释放，释放时刻取第一次读到深色标记
-        done = [e.released for e in events if e.deploy == d and e.released is not None]
-        for onset in active_onsets(rs) if manual else ():
+            done.append(s.end)
+        # 其余看得出是放了技能的深色标记段、前后又没有已经算上的释放：就绪标记和点开都落在扫描帧之间（例如刚放下
+        # 技能就好了、马上放掉），也是一次释放，释放时刻取第一次读到深色标记
+        for onset in onsets:
             if not any(t - _RELEASE_LAG <= onset <= t + _ACTIVE_WITHIN for t in done):
                 add(None, onset, ReleaseBasis.ACTIVE)
                 done.append(onset)
