@@ -68,7 +68,7 @@ def test_first_use_pins_latest_commits_and_records_them(fake, capsys):
     out = capsys.readouterr().out
     assert f"MAA（MaaAssistantArknights/MaaAssistantArknights）：{maa_v1}" in out
     assert f"游戏数据（Kengxxiao/ArknightsGameData）：{gd_v1}" in out
-    assert "更新时下载的文件：6/6 已缓存" in out
+    assert "更新时下载的文件：7/7 已缓存" in out
     assert "更新时下载的文件：3/3 已缓存" in out
     assert "用到时下载的文件：已缓存 5 个" in out  # 一张关卡地图、协议文档和三张精英化图标
 
@@ -80,7 +80,7 @@ def test_missing_file_is_downloaded_again_at_pinned_version(fake, capsys):
 
     (cache_files(maa_v1) / up.BATTLE_DATA).unlink()
     assert main(["resources", "status"]) == 0
-    assert f"更新时下载的文件：5/6 已缓存，缺少 {up.BATTLE_DATA}" in capsys.readouterr().out
+    assert f"更新时下载的文件：6/7 已缓存，缺少 {up.BATTLE_DATA}" in capsys.readouterr().out
 
     fake.requests.clear()
     res = open_resources()
@@ -106,7 +106,7 @@ def test_cached_resources_work_when_upstream_unreachable(fake, capsys):
 
     assert read_everything(open_resources()) == online
     assert main(["resources", "status"]) == 0
-    assert "更新时下载的文件：6/6 已缓存" in capsys.readouterr().out
+    assert "更新时下载的文件：7/7 已缓存" in capsys.readouterr().out
 
 
 def test_unreachable_upstream_reports_error_when_file_missing(fake, capsys):

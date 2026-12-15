@@ -25,7 +25,7 @@ from maavideo2copilot.analyze.screen import PanelText
 from maavideo2copilot.draft import DEFAULT_THRESHOLDS
 from maavideo2copilot.draft.compiler import uncertainty
 from maavideo2copilot.draft.protocol import ROLES
-from maavideo2copilot.observation import Candidate, DeploySignals, Flag, Unit, UnitKind
+from maavideo2copilot.observation import Candidate, DeploySignals, Flag, SkillInfo, Unit, UnitKind
 from maavideo2copilot.resources import Operator, Skill, UnknownOperator, range_turns
 
 _MIN_SIMILARITY = 0.5  # 文字与名字的相似度低于它就不算这个名字
@@ -291,6 +291,19 @@ class Identifier:
     def same_name_operators(self, name: str) -> list[tuple[Operator, tuple[int, ...]]]:
         """叫这个名字的干员（各形态）和各自的部署费用，用来在待部署区里找同名干员的卡。"""
         return [(form, self._costs(form)) for form in self._catalog.operators(name)]
+
+    def skill_infos(self, identity: Identity) -> tuple[SkillInfo, ...]:
+        """识别出的干员（技能名能区分形态时只算对得上的形态）可能带的技能：几技能、触发方式、会不会直接给费用、
+        充能次数，不重复。召唤物、关卡装置和没读出名字时为空。"""
+        if not identity.operator:
+            return ()
+        return tuple(
+            dict.fromkeys(
+                SkillInfo(n, s.trigger, s.gives_cost, s.charges, s.passive_effect)
+                for form in identity.forms
+                for n, s in enumerate(self._skills(form), 1)
+            )
+        )
 
     def _two_cards(self, panels: Sequence[PanelText], match: Callable[[str], dict[str, float]]) -> bool:
         """读数里有没有两个互不相像（相似度低于 _MIN_SIMILARITY）、又都读得有把握的名字。
