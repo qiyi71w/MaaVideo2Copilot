@@ -48,6 +48,9 @@ SPEED_ICON_REGION = (1070, 62, 1135, 78)  # 倍速按钮上的箭头：1 倍速�
 SPEED_BUTTON_REGION = (1060, 18, 1140, 82)  # 整个倍速按钮，用于证据图
 TITLE_REGION = (300, 330, 980, 440)  # 开场转场画面中央的关卡代号
 STAGE_NAME_REGION = (440, 440, 840, 510)  # 关卡代号下方的关卡名
+OPERATION_REGION = (480, 278, 800, 322)  # 关卡代号上方的“OPERATION”一行
+# 结算画面左上角“OPERATION”后面的关卡代号（DS-EX-4 这样较长的代号也在里面）
+SETTLEMENT_CODE_REGION = (140, 68, 360, 112)
 SETTLEMENT_REGION = (50, 170, 360, 260)  # 结算画面左侧的“行动结束”
 FORMATION_REGION = (1050, 450, 1170, 505)  # 编队界面右下角的“开始行动”
 START_BUTTON_REGION = (1090, 632, 1270, 676)  # 开战前画面右下角按钮上的字，如“开始行动”“开始突袭”
@@ -106,8 +109,10 @@ _KILLS = re.compile(r"(\d{1,3})/\d{1,3}")
 # “0/7”这类读数里的斜杠读成 1（“017”）；补边后这类读数大多能读对，但补边也会让少数原本读对的帧读不出，所以只用来补读。
 _KILLS_PAD = 8
 _STAGE_CODE = re.compile(r"[0-9A-Z]+(?:-[0-9A-Z]+)+")
-# 悖论模拟的开场标题：关卡代号的位置上写的是“悖论模拟”，下面一行是关卡名。读到它时 Reading.title 记为这个值。
+# 悖论模拟的开场标题：“OPERATION”一行下面、关卡代号的位置上写的是“悖论模拟”，再下面一行是关卡名。读到它时
+# Reading.title 记为这个值。只认开场标题的版式（上面有“OPERATION”一行），后期加的“悖论模拟攻略”这类字幕不算。
 PARADOX_TITLE = "悖论模拟"
+_OPERATION = "PERATIO"  # “OPERATION”一行读出这几个字母就算（首尾的字母叠在战斗画面上时可能读丢或多读）
 _DASHES = str.maketrans({"—": "-", "–": "-", "－": "-", "_": "-", "一": "-"})
 _DARK_LEVEL = 40  # 整帧平均灰度低于它算暗场
 _ACTIVE_LEVEL = 200  # 倍速箭头最亮处达到它，按钮才是可点的状态
@@ -344,11 +349,15 @@ class EliteIcons:
 
 
 # 结算画面左上角“OPERATION”后面的关卡标志，做法和阈值同 MAA 掉落识别判断磨难关卡（StageDrops-Difficulty-Tough）：
-# 在左上角找标志模板，找到后数标志里饱和的红色像素，超过 _TOUGH_RED 个是磨难关卡。
+# 在左上角找标志模板，找到后数标志里饱和的红色像素，超过 _TOUGH_RED 个是磨难关卡。结算画面淡入时标志的红色还不够亮
+# （亮度低于 MAA 的下限 100），这时饱和的红色像素在 _DIM_RED_LEVEL 以上就有很多，不能算“不是红色”。
 TOUGH_EMBLEM_REGION = (0, 0, 220, 220)
 _EMBLEM_MIN_SCORE = 0.6
 _TOUGH_RED = 100
-_RED_HSV = (((0, 150, 100), (2, 255, 255)), ((177, 150, 100), (179, 255, 255)))
+_RED_HUES = ((0, 2), (177, 179))
+_RED_SATURATION = 150
+_RED_LEVEL = 100
+_DIM_RED_LEVEL = 30
 
 
 class ToughEmblem:
@@ -358,7 +367,7 @@ class ToughEmblem:
         self._template = cv2.imdecode(np.fromfile(template, np.uint8), cv2.IMREAD_COLOR)
 
     def __call__(self, frame: np.ndarray) -> bool | None:
-        """标志是红色的（磨难关卡）时为 True，是别的颜色时为 False，找不到标志时为 None。"""
+        """标志是红色的（磨难关卡）时为 True，是别的颜色时为 False；找不到标志、或者标志的红色还没亮起来时为 None。"""
         region = _crop(frame, TOUGH_EMBLEM_REGION)
         scores = np.nan_to_num(cv2.matchTemplate(region, self._template, cv2.TM_CCOEFF_NORMED))
         _, best, _, (x, y) = cv2.minMaxLoc(scores)
@@ -366,8 +375,16 @@ class ToughEmblem:
             return None
         h, w = self._template.shape[:2]
         hsv = cv2.cvtColor(region[y : y + h, x : x + w], cv2.COLOR_BGR2HSV)
-        red = sum(cv2.countNonZero(cv2.inRange(hsv, np.array(lo), np.array(hi))) for lo, hi in _RED_HSV)
-        return red > _TOUGH_RED
+
+        def red(level: int) -> int:
+            return sum(
+                cv2.countNonZero(cv2.inRange(hsv, np.array((lo, _RED_SATURATION, level)), np.array((hi, 255, 255))))
+                for lo, hi in _RED_HUES
+            )
+
+        if red(_RED_LEVEL) > _TOUGH_RED:
+            return True
+        return None if red(_DIM_RED_LEVEL) > _TOUGH_RED else False
 
 
 DRONE = "drone"  # 召唤物和关卡装置的职业图标（召唤物图标）
@@ -540,11 +557,19 @@ class ScreenReader:
         return None
 
     def title(self, frame: np.ndarray) -> str | None:
-        """开场标题里的关卡代号；悖论模拟的开场标题读成 PARADOX_TITLE（叠在战斗画面上时可能带着背景里读出的杂字）。"""
+        """开场标题里的关卡代号；悖论模拟的开场标题读成 PARADOX_TITLE（叠在战斗画面上时可能带着背景里读出的杂字），
+        要求上面有“OPERATION”一行。"""
         text = self._text(frame, TITLE_REGION)
         if not text:
             return None
-        return PARADOX_TITLE if PARADOX_TITLE in text else normalize_stage_code(text)
+        if PARADOX_TITLE in text:
+            return PARADOX_TITLE if _OPERATION in (self._text(frame, OPERATION_REGION) or "").upper() else None
+        return normalize_stage_code(text)
+
+    def settlement_code(self, frame: np.ndarray) -> str | None:
+        """结算画面左上角读到的关卡代号一行（大写、统一连字符、去掉空格，可能带着杂字）；读不出时为 None。"""
+        text = self._text(frame, SETTLEMENT_CODE_REGION)
+        return text.upper().translate(_DASHES).replace(" ", "") if text else None
 
     def stage_name(self, frame: np.ndarray) -> str | None:
         text = self._ocr(_crop(frame, STAGE_NAME_REGION)).text.strip()

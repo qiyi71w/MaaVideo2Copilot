@@ -12,6 +12,7 @@ from maavideo2copilot.analyze.deploy import Sample, find_cost_drops
 from maavideo2copilot.analyze.ocr import Text, decode
 from maavideo2copilot.analyze.pipeline import admission_frames, scan
 from maavideo2copilot.analyze.screen import BATTLE_SCREENS, DRONE, Card, RoleIcons, Screen, ScreenReader
+from maavideo2copilot.analyze.video import UnsupportedVideo
 
 
 class NoIcons:
@@ -124,8 +125,8 @@ def test_the_usual_cost_position_wins_on_videos_that_show_it_there():
 
 
 class ScriptOcr:
-    """按 now（这一帧的剧本）作答：标题区读成 now["title"]，击杀数读成 now["kills"]，只认数字时两个费用位置读成
-    now[UPPER]、now[LOWER]（文字, 把握）；剧本里没有的读不出。"""
+    """按 now（这一帧的剧本）作答：标题区读成 now["title"]，标题上方的“OPERATION”一行读成 now["operation"]，击杀数读成
+    now["kills"]，只认数字时两个费用位置读成 now[UPPER]、now[LOWER]（文字, 把握）；剧本里没有的读不出。"""
 
     def __init__(self):
         self.now = {}
@@ -134,6 +135,8 @@ class ScriptOcr:
         shape = image.shape[:2]
         if shape == size(screen.TITLE_REGION):
             return Text(self.now.get("title", ""), 0.95)
+        if shape == size(screen.OPERATION_REGION):
+            return Text(self.now.get("operation", ""), 0.95)
         if shape == size(screen.KILLS_REGION):
             return Text(self.now.get("kills", ""), 0.95)
         if digits and shape == size(screen.COST_REGION):
@@ -218,13 +221,38 @@ def test_a_title_read_in_mid_battle_keeps_the_cost_position(kills):
     assert [s.reading.cost for s in samples[-2:]] == [11, 11]
 
 
-@pytest.mark.parametrize("title", ["悖论模拟", "悖论模拟丶"], ids=["clean", "with-clutter"])
+PARADOX = {"title": "悖论模拟", "operation": "OPERATION"}  # 悖论模拟的开场标题
+BATTLE = {UPPER: ("10", 0.97), LOWER: ("10", 0.95)}
+
+
+@pytest.mark.parametrize(
+    "title", [PARADOX, {"title": "悖论模拟丶", "operation": "0PERATIONT"}], ids=["clean", "with-clutter"]
+)
 def test_paradox_simulation_title_is_an_opening_title(title):
     # 悖论模拟的开场标题“悖论模拟”还叠在战场上时就部署了：击杀数是 0，第一个战斗帧上检测到 1 名干员，照样受支持
-    battle = {UPPER: ("10", 0.97), LOWER: ("10", 0.95), "kills": "0/31"}
-    samples, (battle_span,) = scanned([{"title": title}] * 5 + [{**battle, "title": title}] * 5 + [battle] * 20)
+    battle = {**BATTLE, "kills": "0/31"}
+    samples, (battle_span,) = scanned([title] * 5 + [{**battle, **title}] * 5 + [battle] * 20)
     assert {s.title for s in samples[:10]} == {screen.PARADOX_TITLE}
     assert admit(admission_frames(samples), lambda k: 1) == battle_span
+
+
+SUBTITLE = {"title": "悖论模拟攻略"}  # 后期加在画面中央的字幕，上面没有“OPERATION”一行
+
+
+def test_paradox_subtitle_without_the_opening_layout_does_not_prove_the_opening():
+    # 从战斗中途剪起：第一个战斗帧击杀数读成 0、检测到 1 个框，画面中央只有字幕
+    samples, _ = scanned([{**BATTLE, **SUBTITLE, "kills": "0/31"}] * 3 + [{**BATTLE, "kills": "5/31"}] * 20)
+    assert {s.title for s in samples} == {None}
+    with pytest.raises(UnsupportedVideo, match="场上检测到 1 名干员"):
+        admit(admission_frames(samples), lambda k: 1)
+
+
+def test_paradox_subtitle_in_mid_battle_does_not_split_the_battle():
+    # 击杀数依次读成 10、0、10，只有读成 0 的那一帧出现字幕
+    battle = [{**BATTLE, "kills": "0/31"}] + [{**BATTLE, "kills": "10/31"}] * 20
+    stray = {**BATTLE, **SUBTITLE, "kills": "0/31"}
+    _, battles = scanned(OPENING + battle + [stray] + [{**BATTLE, "kills": "10/31"}] * 3)
+    assert len(battles) == 1
 
 
 def test_digit_only_decoding_reads_a_lone_zero_but_not_noise():
@@ -550,6 +578,11 @@ def settlement_with(image):
 @pytest.mark.parametrize(("colour", "tough"), [(RED, True), (GREY, False)], ids=["red", "grey"])
 def test_settlement_emblem_tells_whether_the_stage_is_adverse(tough_emblem, colour, tough):
     assert tough_emblem(settlement_with(emblem(colour))) is tough
+
+
+def test_fading_red_emblem_is_not_read_as_another_colour(tough_emblem):
+    # 结算画面淡入时标志的红色还不够亮（亮度不到 100）：既不是磨难也不能算“不是红色”
+    assert tough_emblem(settlement_with((emblem(RED) * 0.4).astype(np.uint8))) is None
 
 
 def test_settlement_without_the_emblem_gives_no_reading(tough_emblem):

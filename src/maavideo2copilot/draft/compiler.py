@@ -268,7 +268,9 @@ def compile_draft(
     minimum_required 取自该 MAA 提交的作业协议（见 protocol.load_protocol）。"""
     b = _Builder()
     stage = obs.stage
-    stage_name = b.field("/stage_name", stage.candidates, stage.evidence, thresholds.other, notes=stage.notes)
+    stage_name = b.field(
+        "/stage_name", stage.candidates, stage.evidence, thresholds.other, stage.doubts, notes=stage.notes
+    )
 
     # 动作序列：(视频时间, 先后次序, 动作, 证据, 部署事件)。同一时刻部署在倍速切换之前。
     timeline: list[tuple[float, int, dict[str, Any], tuple[Evidence, ...], DeployEvent | None]] = []

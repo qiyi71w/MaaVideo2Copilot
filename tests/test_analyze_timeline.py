@@ -387,13 +387,21 @@ def test_full_stage_name_beats_a_name_contained_in_it():
 
 @pytest.mark.parametrize(
     ("name", "stage"),
-    [("玩家", "mem_whitw2_1"), ("一玩家：", "mem_whitw2_1"), ("玩家之间", "mem_texas_1")],
-    ids=["exact", "with-clutter", "longer-name"],
+    [("玩家", "mem_whitw2_1"), (" 玩家之间", "mem_texas_1"), ("一玩家之间：", "mem_texas_1")],
+    ids=["exact", "exact-with-space", "longest-with-clutter"],
 )
 def test_paradox_simulation_stage_is_found_by_its_name(name, stage):
     samples = titled(PARADOX_TITLE, name)
     guess = guess_stage(samples, samples[5], FakeStages())
     assert [(c.value, c.confidence) for c in guess.stage] == [(stage, 1.0)]
+
+
+@pytest.mark.parametrize("name", ["玩家之", "一玩家："], ids=["truncated", "clutter"])
+def test_paradox_name_that_may_be_cut_short_is_not_guessed(name):
+    # 读到的名字里只有“玩家”，可能是“玩家之间”读残了：两关都是候选，把握各半，列为待确认项
+    samples = titled(PARADOX_TITLE, name)
+    guess = guess_stage(samples, samples[5], FakeStages())
+    assert [(c.value, c.confidence) for c in guess.stage] == [("mem_whitw2_1", 0.5), ("mem_texas_1", 0.5)]
 
 
 @pytest.mark.parametrize("name", [None, "荒芜"], ids=["unread", "unknown"])
