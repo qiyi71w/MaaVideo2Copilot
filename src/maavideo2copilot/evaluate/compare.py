@@ -823,17 +823,18 @@ def _same_target(tool: _Act, ref: _Act) -> bool:
 
 
 def _match_targets(tool: list[_Act], ref: list[_Act]) -> tuple[list[tuple[int, int]], list[tuple[int, int]]]:
-    """技能或撤退动作的对应：先按先后对应目标相同的动作；目标列为待确认项、候选里又没有人写作业的目标、但对象对得上
-    （_same_target）的草稿动作，在剩下的位置上也可以和人写作业的动作对应（计“待确认但候选中没有正确值”）。对应得一样
-    多时优先前面最近一次部署也相同的，再优先把带删除候选的草稿动作当作多出。剩下的动作里目标相同的再依次配对，这些
-    动作和其他动作的先后与人写作业不同。返回（按先后对应的，先后不同的）。"""
+    """技能或撤退动作的对应：先按先后对应目标相同的动作；目标列为待确认项、候选里又没有人写作业的目标的草稿动作，在剩下
+    的位置上也可以和人写作业的动作占位对应。对应得一样多时优先前面最近一次部署也相同的，再优先把带删除候选的草稿动作
+    当作多出。剩下的动作里目标相同的再依次配对，这些动作和其他动作的先后与人写作业不同。最后去掉对象对不上
+    （_same_target）的占位对应：两边各按漏掉、多出计分，其余对应（包括目标相同的）不因此改变。
+    返回（按先后对应的，先后不同的）。"""
 
     def pair(i: int, j: int) -> tuple[int, ...] | None:
         t, r = tool[i], ref[j]
         anchor = int(t.anchor == r.anchor)
         if r.top in t.keys:
             return 1, 0, anchor, 0
-        return (0, 1, anchor, 0) if t.pending and _same_target(t, r) else None
+        return (0, 1, anchor, 0) if t.pending else None
 
     ordered = _align(len(tool), len(ref), pair, 4, lambda i: (0, 0, 0, int(tool[i].deletable)))
     used_tool, used_ref = {i for i, _ in ordered}, {j for _, j in ordered}
@@ -846,7 +847,16 @@ def _match_targets(tool: list[_Act], ref: list[_Act]) -> tuple[list[tuple[int, i
             i = min(candidates, key=lambda i: tool[i].deletable)
             used_tool.add(i)
             moved.append((i, j))
-    return ordered, moved
+    kept = [(i, j) for i, j in ordered if ref[j].top in tool[i].keys or _same_target(tool[i], ref[j])]
+    return kept, moved
+
+
+def _paired_result(tool: _Act, ref: _Act) -> str:
+    """对应上的一对动作的结果：目标列为待确认项时，候选里有人写作业的目标计“待确认且候选中有正确值”，没有计“待确认但
+    候选中没有正确值”；没有列为待确认项时，写下的目标就是人写作业的目标才算正确，否则是静默错误。"""
+    if tool.pending:
+        return PENDING_HIT if ref.top in tool.hits else PENDING_MISS
+    return CORRECT if tool.top == ref.top else SILENT_ERROR
 
 
 def _plus(a: Any, b: Any) -> Any:
@@ -1152,7 +1162,7 @@ def _compare_actions(
         tool_kind, ref_kind = tool_acts[kind], ref_acts[kind]
         for i, j in ordered[kind] + moved[kind]:
             t, r = tool_kind[i], ref_kind[j]
-            result = (PENDING_HIT if r.top in t.hits else PENDING_MISS) if t.pending else CORRECT
+            result = _paired_result(t, r)
             shifted = (i, j) in moved[kind] or t.anchor != r.anchor
             reordered += shifted
             record(kind, field, t.index, r.index, result, REORDERED_NOTE if shifted else "")
@@ -1173,7 +1183,8 @@ def _compare_actions(
             else:
                 missing(kind, field, r.index)
     for i, j in bullet_pairs:
-        record(BULLET_TIME, "bullet_time", tool_acts[BULLET_TIME][i].index, ref_acts[BULLET_TIME][j].index, CORRECT, "")
+        t, r = tool_acts[BULLET_TIME][i], ref_acts[BULLET_TIME][j]
+        record(BULLET_TIME, "bullet_time", t.index, r.index, _paired_result(t, r), "")
     paired_bullets = {i for i, _ in bullet_pairs}, {j for _, j in bullet_pairs}
     for i, act in enumerate(tool_acts[BULLET_TIME]):
         if i not in paired_bullets[0]:

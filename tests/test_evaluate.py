@@ -1022,6 +1022,28 @@ def test_bullet_time_on_another_unit_is_not_paired():
     assert counts(compare(other.data, truth, PROTOCOL), "bullet_time") == {"silent_error": 2}
     same = raw_draft([*units, act("BulletTime", location=[5, 3]), deploy("冻河", [4, 4])], usages)
     assert counts(compare(same.data, truth, PROTOCOL), "bullet_time") == {"correct": 1}
+    # 草稿写的是 Y，名字列为待确认项、候选里有 X：只在候选里命中，计待确认·有正确值
+    asked = raw_draft([*units, act("BulletTime", name=Y), deploy("冻河", [4, 4])], usages).field(
+        "/actions/2/name", Y, X
+    )
+    assert counts(compare(asked.data, truth, PROTOCOL), "bullet_time") == {"pending_hit": 1}
+
+
+def test_dropping_a_mismatched_placeholder_keeps_the_exact_matches():
+    # 参照：技能 Y → 子弹时间 X → 技能 X → 部署冻河；草稿：技能 X（待确认，候选只有 X）→ 部署冻河 → 子弹时间 X → 技能 X。
+    # 第一次技能 X 和参照的技能 Y 对象对不上，不占位；最后那次技能 X 仍和参照的技能 X 对应，子弹时间跟着对上
+    units = [deploy(X, [5, 3]), deploy(Y, [5, 5])]
+    usages = {X: 0, Y: 0, "冻河": 0}
+    truth = raw_reference(
+        [*units, act("Skill", name=Y), act("BulletTime", name=X), act("Skill", name=X), deploy("冻河", [4, 4])], usages
+    )
+    draft = raw_draft(
+        [*units, act("Skill", name=X), deploy("冻河", [4, 4]), act("BulletTime", name=X), act("Skill", name=X)], usages
+    ).field("/actions/2/name", X)
+    result = compare(draft.data, truth, PROTOCOL)
+    paired = [(p["tool_action"], p["reference_action"], p["result"]) for p in result["action_positions"]]
+    assert (5, 4, "correct") in paired and (2, None, "silent_error") in paired and (None, 2, "silent_error") in paired
+    assert counts(result, "bullet_time") == {"correct": 1}
 
 
 def test_deletable_one_of_two_same_target_skills_is_the_extra_one():
