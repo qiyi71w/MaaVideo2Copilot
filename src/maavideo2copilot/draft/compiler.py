@@ -360,10 +360,21 @@ def compile_draft(
         ]
         manual = [e for e in obs.skill_events if e.deploy in mine and e.trigger == SkillTrigger.MANUAL]
         released = sum(e.released is not None for e in manual)
-        doubts = [
-            *([SKILL_UNREAD_REASON] if any(d in obs.skill_unread for d in mine) else []),
-            *([SKILL_UNSURE_REASON] if any(e.unsure for e in manual) else []),
-        ]
+        # 几技能已定、这个技能是自动触发或被动的：MAA 不用去点它，技能用法写 0，看不看得到就绪标记都不影响
+        triggers = {s.number: s.trigger for s in event.skills}
+        settled = event.skill and not uncertainty(event.skill, thresholds.skill)
+        not_pressed = settled and triggers.get(_ranked(event.skill)[0].value) in (
+            SkillTrigger.AUTO,
+            SkillTrigger.PASSIVE,
+        )
+        doubts = (
+            []
+            if not_pressed
+            else [
+                *([SKILL_UNREAD_REASON] if any(d in obs.skill_unread for d in mine) else []),
+                *([SKILL_UNSURE_REASON] if any(e.unsure for e in manual) else []),
+            ]
+        )
         quiet = not released and not doubts and _skill_free(event, unsure_at, position, thresholds)
         if quiet and uncertainty(event.skill, thresholds.skill):
             # 整局没放过技能，各技能都是手动触发、没有被动：带哪个技能都不影响执行，取最可能的，不问
@@ -430,7 +441,7 @@ def _skill_free(event: DeployEvent, unsure_at: set[int], position: dict[int, int
     暂定的那个）都是手动触发、也没有被动。调用方另外要求整局没放过技能。"""
     return (
         bool(event.skills)
-        and all(s.trigger == SkillTrigger.MANUAL for s in event.skills)
+        and all(s.trigger == SkillTrigger.MANUAL and not s.passive_effect for s in event.skills)
         and not uncertainty(event.name, thresholds.name)
         and Flag.NOT_IN_ROSTER not in event.flags
         and position.get(id(event)) not in unsure_at

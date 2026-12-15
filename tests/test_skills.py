@@ -1,13 +1,19 @@
 """点选场上单位、技能就绪和释放、后续证据：合成的读数序列经过 DeployFinder 和 analyze.skills。
 资源来自本地假上游（tests/fake_upstream.py）。"""
 
-from dataclasses import replace
+import json
+from dataclasses import dataclass, replace
 
 import pytest
-from test_deploy_confirm import F, drag, finder_of, side, timeline
-from test_draft_compiler import cands, deploy, evidence
+from fake_upstream import _phases, gamedata_files, maa_files
+from test_deploy_confirm import BARRICADE, PREPLACED, SCREEN, TERMINAL, F, Timeline, drag, finder_of, side, timeline
+from test_draft_compiler import cands, compile_, deploy, evidence, observe
 
-from maavideo2copilot.analyze.identity import Identity
+from maavideo2copilot.analyze.deploy import DeployFinder, Sample, StageGeometry
+from maavideo2copilot.analyze.identity import Identifier, Identity
+from maavideo2copilot.analyze.ocr import Text
+from maavideo2copilot.analyze.pipeline import follow_up, stage_devices, summons_of
+from maavideo2copilot.analyze.screen import PanelText, Screen
 from maavideo2copilot.analyze.skills import (
     ACTIVE,
     IDLE,
@@ -27,7 +33,8 @@ from maavideo2copilot.observation import (
     SkillTrigger,
     UnitSelect,
 )
-from maavideo2copilot.resources import open_resources
+from maavideo2copilot.resources import GAMEDATA, MAA, open_resources
+from maavideo2copilot.resources import upstream as up
 
 
 @pytest.fixture
@@ -72,12 +79,27 @@ def test_two_units_opened_back_to_back_are_two_selects(res, tmp_path):
     assert [(r.select.deploy, r.select.start, r.select.end) for r in reads] == [(0, 1.0, 1.2), (1, 1.4, 1.6)]
 
 
-def test_select_goes_to_the_latest_deploy_of_that_name_before_it():
-    events = [deploy(10.0, "冻河"), deploy(20.0, "凯尔希"), deploy(30.0, "冻河")]
-    assert associate(events, 25.0, "冻河") == 0
-    assert associate(events, 35.0, "冻河") == 2
-    assert associate(events, 15.0, "凯尔希") is None  # 还没部署
-    assert associate(events, 35.0, None) is None  # 名字读不准
+def test_select_goes_to_the_unit_of_that_name_still_on_the_field():
+    events = [deploy(10.0, "冻河", location=(0, 0)), deploy(20.0, "凯尔希", location=(1, 0))]
+    assert associate(events, 25.0, "冻河") == [0]
+    assert associate(events, 15.0, "凯尔希") == []  # 还没部署
+    # 同一名干员又部署了一次（之前的撤退没认出来）：干员同时只在场一个，取后一次
+    again = [*events, deploy(30.0, "冻河", location=(2, 1))]
+    assert associate(again, 35.0, "冻河") == [2]
+    # 冻河那一格后来部署了凯尔希：冻河已经离场，面板上的冻河（例如拖出卡又放回）不是场上的它
+    replaced = [deploy(10.0, "冻河", location=(0, 0)), deploy(20.0, "凯尔希", location=(0, 0))]
+    assert associate(replaced, 25.0, "冻河") == []
+
+
+def test_select_goes_to_a_unit_whose_unsure_name_had_the_panel_name_as_a_candidate():
+    unsure = deploy(10.0, "塔露拉", operator=cands(("塔露拉", 0.5), ("冻河", 0.4)), location=(0, 0))
+    assert associate([unsure], 25.0, "冻河") == [0]
+    # 读得准的名字不会因为候选里有它就对上
+    sure = deploy(10.0, "塔露拉", operator=cands(("塔露拉", 0.95), ("冻河", 0.01)), location=(0, 0))
+    assert associate([sure], 25.0, "冻河") == []
+    # 两个都可能：都返回，调用方不猜
+    other = deploy(12.0, "凯尔希", operator=cands(("凯尔希", 0.5), ("冻河", 0.4)), location=(1, 0))
+    assert associate([unsure, other], 25.0, "冻河") == [0, 1]
 
 
 # ---- 技能就绪标记和释放 ----
@@ -223,3 +245,223 @@ def test_unsure_direction_is_settled_by_the_range_highlight_of_a_later_select():
     # 高亮指向别的方向：分不出谁对，不改
     for other in (Direction.RIGHT, Direction.DOWN):
         assert revise(event, [read_of(direction=other)], {}, infos, ()).direction == event.direction
+
+
+def test_select_after_which_the_marker_stayed_is_not_a_release_even_if_a_later_select_was_a_retreat():
+    # 就绪期间先点开看了一眼（标记还在），快到 34 秒时点开撤退（标记随单位消失）：没有释放
+    rs = readings(blinking(24.0, 34.0), idle(34.0, 40.0))
+    selects = [select_at(25.0, 25.4), select_at(33.5, 33.9)]
+    events = skill_events([operator()], selects, {0: rs}, left=lambda k: k == 1)
+    assert [e.released for e in events] == [None]
+    oper = compiled([operator()], selects, events)["copilot"]["opers"][0]
+    assert oper["skill_usage"] == 0 and not items_at(compiled([operator()], selects, events), "/opers/0/skill_usage")
+    # 同样的点选，单位还在、标记随即消失：那次是释放
+    (event,) = skill_events([operator()], selects[1:], {0: rs})
+    assert event.released == 33.9
+
+
+def test_highlight_fills_an_empty_direction_as_a_guess_that_is_still_asked():
+    event = deploy(18.0, "塔露拉", direction=())
+    revised = revise(event, [read_of(direction=Direction.UP)], {}, infos, ())
+    assert [c.value for c in revised.direction] == [Direction.UP]
+    assert items_at(compiled([revised], [], []), "/actions/0/direction")
+    # 已有可靠的箭头读数、和高亮冲突：不改，仍然提问
+    arrow = deploy(18.0, "塔露拉", direction=cands((Direction.RIGHT, 0.6), (Direction.UP, 0.4)))
+    assert revise(arrow, [read_of(direction=Direction.UP)], {}, infos, ()).direction == arrow.direction
+
+
+@pytest.mark.parametrize("trigger", [SkillTrigger.AUTO, SkillTrigger.PASSIVE])
+def test_settled_auto_or_passive_skill_is_not_asked_even_when_the_marker_is_unreadable(trigger):
+    event = replace(deploy(18.0, "塔露拉"), skill=cands((1, 0.99)), skills=(SkillInfo(1, trigger), MANUAL[1]))
+    draft = compiled([event], [], [], unread=(0,))
+    assert draft["copilot"]["opers"][0]["skill_usage"] == 0 and not items_at(draft, "/opers/0/skill_usage")
+    # 手动技能、或者几技能还没定（可能是手动的）时，看不出放没放仍然要问
+    manual = replace(event, skill=cands((2, 0.99)))
+    assert items_at(compiled([manual], [], [], unread=(0,)), "/opers/0/skill_usage")
+    mixed = replace(event, skill=cands((1, 0.5), (2, 0.4)))
+    assert items_at(compiled([mixed], [], [], unread=(0,)), "/opers/0/skill_usage")
+
+
+def compiled(events, selects, skill_events_, unread=()):
+    obs = replace(
+        observe(events), selects=tuple(selects), skill_events=tuple(skill_events_), skill_unread=tuple(unread)
+    )
+    return compile_(obs)
+
+
+def items_at(draft, pointer):
+    return [p for p in draft["pending"] if p["pointer"] == pointer]
+
+
+# ---- 合成时间线走 follow_up：头顶就绪标记和面板技能名 ----
+
+FPS = 10.0
+TEXAS = (SkillInfo(1, SkillTrigger.AUTO, gives_cost=True), SkillInfo(2, SkillTrigger.MANUAL, gives_cost=True))
+
+
+@dataclass(frozen=True)
+class G(F):
+    marker: str = IDLE  # 常规机位上在场单位头顶的就绪标记
+    skill: str | None = None  # 侧视机位面板上的技能名
+
+
+def normal(**kw):
+    return G(cost=10, **kw)
+
+
+def g_side(cost, name, skill=None, **kw):
+    return G(Screen.BATTLE_SIDE, cost, name=name, icon=False, skill=skill, **kw)
+
+
+def g_frames(*parts):
+    return [f for n, f in parts for _ in range(n)]
+
+
+class SkillTimeline(Timeline):
+    def panel(self, img):
+        f = self.at(img)
+        return PanelText(Text(f.name, 0.99) if f.name else None, Text(f.skill, 0.99) if f.skill else None, 60, ())
+
+    def classify(self, img, boxes):
+        f = self.at(img)
+        return [f.marker if f.screen == Screen.BATTLE else None] * len(boxes)
+
+
+def skill_finder(res, frames, tmp_path, devices=(), preplaced=None):
+    tl = SkillTimeline(frames, FPS)
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    stage_map = res.stage_map(res.find_stages("act56side_ex04#f#")[0])
+    finder = DeployFinder(
+        tl,
+        tl,
+        tl.detector,
+        StageGeometry(stage_map.tiles, SCREEN, SCREEN),
+        tmp_path,
+        Identifier(res),
+        (),
+        [*stage_devices(res, stage_map.info), BARRICADE, *devices],
+        summons_of(res),
+        preplaced or {},
+    )
+    samples = [
+        Sample(i, i / FPS, f.screen, f.cost, f.remaining, f.cards if f.screen == Screen.BATTLE else None)
+        for i, f in enumerate(frames)
+        if i % 2 == 0
+    ]
+    return finder, samples, tl
+
+
+def follow(res, frames, tmp_path, events):
+    finder, samples, tl = skill_finder(res, frames, tmp_path)
+    finder.units = list(finder.devices)  # 没跑 find：面板也要认得出本关的关卡装置
+    return follow_up(finder, samples, events, tl.classify)
+
+
+def test_later_clear_panel_fixes_a_wrong_top_name(res, tmp_path):
+    frames = g_frames((300, normal(boxes=((0, 0),))), (7, g_side(10, "冻河")), (100, normal(boxes=((0, 0),))))
+    wrong = deploy(10.0, "塔露拉", operator=cands(("塔露拉", 0.5), ("冻河", 0.4)), location=(0, 0))
+    events, selects, skills, unread = follow(res, frames, tmp_path, [wrong])
+    assert [s.deploy for s in selects] == [0]
+    assert events[0].name[0].value == "冻河" and events[0].evidence[-1] == selects[0].evidence[0]
+    assert not items_at(compiled(events, selects, skills, unread), "/actions/0/name")
+    # 两个单位都可能是面板上的这一个：谁都不改
+    other = deploy(20.0, "凯尔希", operator=cands(("凯尔希", 0.5), ("冻河", 0.4)), location=(1, 0))
+    events, selects, *_ = follow(res, frames, tmp_path / "b", [wrong, other])
+    assert [e.name[0].value for e in events] == ["塔露拉", "凯尔希"] and [s.deploy for s in selects] == [None]
+
+
+def test_panel_of_a_unit_that_already_left_does_not_touch_it(res, tmp_path):
+    # 冻河那一格后来部署了凯尔希；30 秒面板上又是冻河（拖出卡又放回）
+    frames = g_frames((300, normal()), (7, g_side(10, "冻河", "sk_char_9102_tocka_1")), (100, normal()))
+    tocka = replace(deploy(10.0, "冻河", location=(0, 0)), skill=cands((2, 0.5), (1, 0.4)))
+    events, selects, *_ = follow(res, frames, tmp_path, [tocka, deploy(20.0, "凯尔希", location=(0, 0))])
+    assert selects == [] and events[0].skill == tocka.skill
+
+
+def test_hidden_select_settles_the_skill_and_rules_out_the_auto_candidate(res, tmp_path):
+    # 德克萨斯：一技能自动、二技能手动。20.0 秒只扫到一次就绪；20.1 秒（没扫描）点开，面板上是二技能
+    frames = g_frames(
+        (200, normal(boxes=((0, 0),))),
+        (1, normal(boxes=((0, 0),), marker=READY)),
+        (1, g_side(10, "德克萨斯", "剑雨 v1")),
+        (100, normal(boxes=((0, 0),))),
+    )
+    texas = replace(deploy(10.0, "德克萨斯", location=(0, 0)), skill=cands((1, 0.5), (2, 0.4)), skills=TEXAS)
+    events, selects, skills, unread = follow(res, frames, tmp_path, [texas])
+    assert [(e.trigger, e.released) for e in skills] == [(SkillTrigger.MANUAL, 20.1)]
+    assert events[0].skill[0].value == 2
+    draft = compiled(events, selects, skills, unread)
+    assert not items_at(draft, "/opers/0/skill")
+    assert draft["copilot"]["opers"][0]["skill"] == 2
+
+
+def test_skill_ready_on_deploy_and_released_right_away_is_counted(res, tmp_path):
+    # 10.0 秒放下时技能已经好了，10.4–10.6 秒点开放掉
+    frames = g_frames(
+        (100, normal()),
+        (4, normal(boxes=((0, 0),), marker=READY)),
+        (3, g_side(10, "冻河")),
+        (200, normal(boxes=((0, 0),))),
+    )
+    event = replace(deploy(10.0, "冻河", location=(0, 0)), skills=MANUAL)
+    events, selects, skills, unread = follow(res, frames, tmp_path, [event])
+    assert [e.released for e in skills] == [10.6]
+    oper = compiled(events, selects, skills, unread)["copilot"]["opers"][0]
+    assert (oper["skill_usage"], oper.get("skill_times")) == (2, 1)
+
+
+@pytest.mark.parametrize("location", [(), cands(((1, 0), 0.85))], ids=["no-candidate", "single-candidate"])
+def test_detector_boxes_after_the_deploy_settle_a_tile_with_fewer_than_two_candidates(res, tmp_path, location):
+    frames = g_frames((100, normal()), (200, normal(boxes=((1, 0),))))
+    events, *_ = follow(res, frames, tmp_path, [replace(deploy(10.0, "冻河"), location=location)])
+    assert events[0].location == (Candidate((1, 0), 0.95),)
+
+
+def test_opening_a_preplaced_terminal_is_a_select_without_a_deploy(res, tmp_path):
+    frames = g_frames(
+        (20, G(cost=40)),
+        (15, G(Screen.BATTLE_SIDE, 40, name="指挥终端", icon=True, diamond=(1, 1))),
+        (40, G(cost=20, boxes=((1, 1),))),
+    )
+    finder, samples, _ = skill_finder(res, frames, tmp_path, devices=[TERMINAL], preplaced=PREPLACED)
+    assert finder.find(samples) == []
+    (read,) = finder.selects(samples, [])
+    assert (read.select.deploy, read.select.name[0].value) == (None, "指挥终端")
+    assert read.select.evidence
+
+
+# ---- 手动技能带不开也生效的效果（如令） ----
+
+LING = "char_9900_lingx"
+LING_SKILLS = {
+    "sk_lingx_1": ("重进酒", "被动：召唤物可部署在近战位\\n开启：攻击力提升", "token_lingx_1"),
+    "sk_lingx_2": ("笑鸣瑟", "被动：召唤物可部署在远程位\\n开启：束缚敌人", "token_lingx_2"),
+    "sk_lingx_3": ("宁作吾", "被动：召唤物合并为高级形态\\n开启：攻击力提升", "token_lingx_3"),
+}
+
+
+@pytest.fixture
+def ling_res(fake):
+    """令那样的干员：三个技能都是手动，说明以“被动：”开头，带不同技能时召唤物不同（overrideTokenKey）。"""
+    maa, gamedata = maa_files("v1"), gamedata_files("v1")
+    battle = json.loads(maa[up.BATTLE_DATA])
+    chars, skills = json.loads(gamedata[up.CHARACTER_TABLE]), json.loads(gamedata[up.SKILL_TABLE])
+    battle["chars"][LING] = {"name": "令", "position": "RANGED", "profession": "SUPPORT", "rangeId": ["x"]}
+    chars[LING] = {
+        "name": "令",
+        "skills": [{"skillId": k, "overrideTokenKey": token} for k, (_, _, token) in LING_SKILLS.items()],
+        "phases": _phases(),
+    }
+    for k, (name, description, _) in LING_SKILLS.items():
+        skills[k] = {"levels": [{"name": name, "skillType": "MANUAL", "description": description}]}
+    maa[up.BATTLE_DATA] = json.dumps(battle).encode()
+    gamedata[up.CHARACTER_TABLE] = json.dumps(chars).encode()
+    gamedata[up.SKILL_TABLE] = json.dumps(skills).encode()
+    return open_resources(fake.publish(MAA, maa), fake.publish(GAMEDATA, gamedata))
+
+
+def test_manual_skills_with_passive_effects_still_ask_the_skill_number(ling_res):
+    identifier = Identifier(ling_res)
+    identity = identifier.identify([PanelText(Text("令", 0.99), None, 90, ())] * 3)
+    event = replace(deploy(18.0, "令"), skill=cands((1, 0.5), (3, 0.4)), skills=identifier.skill_infos(identity))
+    assert items_at(compiled([event], [], []), "/opers/0/skill")

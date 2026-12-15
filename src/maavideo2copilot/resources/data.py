@@ -69,6 +69,9 @@ class Skill:
     trigger: SkillTrigger = SkillTrigger.MANUAL  # 技能表的 skillType：手动、自动或被动
     gives_cost: bool = False  # 技能会直接给部署费用（说明里写着获得、回复费用），见 gives_cost
     charges: int = 1  # 最多充能几次（spData.maxChargeTime）
+    # 不开技能也一直生效、随所带技能不同的效果：说明里有“被动：”一段，或者带这个技能时召唤物换成别的（干员表技能条目的
+    # overrideTokenKey），例如令的三个技能决定召唤物能放近战位还是远程位。见 passive_effect
+    passive_effect: bool = False
 
 
 @dataclass(frozen=True)
@@ -168,6 +171,16 @@ _TRIGGERS = {"MANUAL": SkillTrigger.MANUAL, "AUTO": SkillTrigger.AUTO, "PASSIVE"
 # 技能说明里“获得、回复、返还部署费用”的写法：“立即获得{cost}点部署费用”“逐渐回复总共{value}点部署费用”
 # “击败敌人后部署费用回复+{cost}”。只消耗费用（“消耗10点部署费用”）、只改待部署区费用的技能不算。
 _GIVES_COST = re.compile(r"(获得|回复|返还|恢复)[^。；，\n]*?费用|费用回复")
+
+
+_PASSIVE = re.compile(r"(^|\\n|\n)被动[：:]")
+
+
+def passive_effect(entry: dict[str, Any], levels: Iterable[dict[str, Any]]) -> bool:
+    """技能带不开也生效的效果：干员表的技能条目换了召唤物（overrideTokenKey），或者说明里有“被动：”一段。"""
+    return bool(entry.get("overrideTokenKey")) or any(
+        _PASSIVE.search(_TAG.sub("", level.get("description") or "")) for level in levels
+    )
 
 
 def gives_cost(levels: Iterable[dict[str, Any]]) -> bool:
@@ -293,7 +306,9 @@ class Resources:
             charges = max(
                 (sp.get("maxChargeTime") or 1 for lv in levels if isinstance(sp := lv.get("spData"), dict)), default=1
             )
-            result.append(Skill(skill_id, levels[0]["name"], trigger, gives_cost(levels), charges))
+            result.append(
+                Skill(skill_id, levels[0]["name"], trigger, gives_cost(levels), charges, passive_effect(entry, levels))
+            )
         return result
 
     def max_levels(self, char_id: str) -> tuple[int, ...]:

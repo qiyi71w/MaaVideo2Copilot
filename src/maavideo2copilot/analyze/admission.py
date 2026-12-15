@@ -11,8 +11,8 @@
   突变，而且不能用画面状态变化解释：
   前后 _MARGIN 秒内没有侧视机位（机位切换、拖卡界面、点开场上单位）或暂停，不在对局开头的淡入里，也不在对局结束
   以后（倍速按钮变暗，“任务完成”横幅滑入，转入结算）。扫描帧之间没扫描的帧也算：点开场上单位放技能、很快的拖卡
-  可能整段落在两张扫描帧之间，扫描只拍到面板淡出的残影。所以扫描帧解释不了、又有依据的突变，再逐帧看一遍前后
-  _MARGIN 秒内没扫描的帧里有没有侧视机位（见 _sudden_changes 的 hidden_side）。这样的突变按 HUD 读数分两种：
+  可能整段落在两张扫描帧之间，扫描只拍到面板淡出的残影。所以扫描帧解释不了、又有依据的突变，再逐帧看一遍突变
+  之前 _MARGIN 秒到突变后下一张扫描帧之间没扫描的帧里有没有侧视机位（见 _window）。这样的突变按 HUD 读数分两种：
   - 强依据，拒收：费用对不上，即一次涨至少 _HUD_JUMP 点（自然回费在相邻扫描帧之间通常不超过 1 点），或者变少了、
     读数里却没有部署的迹象（见 _deployed）；另外，击杀数回退也是强依据。
   - 弱依据，不拒收：费用接得上，击杀数一次涨至少 _HUD_JUMP 个。技能、召唤物爆炸也会这样，认不出来，所以只在那个
@@ -388,13 +388,14 @@ HiddenSide = Callable[[int, int], bool]  # hidden_side(a, b)：视频第 a 到�
 
 
 def _window(frames: Sequence[AdmissionFrame], battle: Battle, p: int, k: int) -> tuple[int, int]:
-    """第 p、k 帧之间的突变要逐帧补看的范围（视频帧号，含两端）：p 之前、k 之后各 _MARGIN 秒以内最远的扫描帧之间。"""
-    lo, hi = p, k
+    """第 p、k 帧之间的突变要逐帧补看的范围（视频帧号，含两端）：从 p 之前 _MARGIN 秒以内最远的扫描帧，到 k 之后的
+    下一张扫描帧。补看找的是能解释这次突变的面板：面板在突变之前或之间（110121 的点选面板在 p 之前、淡出造成突变），
+    或者紧接着 k 出现（k 是镜头移向单位、面板还没出来的过渡帧）。更晚的面板和这次突变无关，不算。
+    已扫描到的侧视机位仍按 _explained 的前后各 _MARGIN 秒（里程碑 1 的口径，在评估视频上校准过）。"""
+    lo = p
     while lo > battle.first and seconds(frames[p].time - frames[lo - 1].time) <= _MARGIN:
         lo -= 1
-    while hi < battle.end and seconds(frames[hi + 1].time - frames[k].time) <= _MARGIN:
-        hi += 1
-    return frames[lo].index, frames[hi].index
+    return frames[lo].index, frames[min(k + 1, battle.end)].index
 
 
 def _sudden_changes(
@@ -402,9 +403,9 @@ def _sudden_changes(
 ) -> tuple[str | None, tuple[SuspectedCut, ...]]:
     """对局里画面整体突变、又不能用画面状态解释的地方：有强依据时返回拒收的原因，否则返回可能剪掉了一段的位置。
     击杀数回退也是强依据。frames 里的暂停应已标出（mark_pauses）。
-    扫描帧解释不了、又有依据（强或弱）的突变，用 hidden_side 逐帧补看前后 _MARGIN 秒内没扫描的帧：其中有侧视机位
-    （点开场上单位、很快的拖卡）时，突变由画面状态变化解释，不算依据。部署识别之后照样逐帧找拖卡界面，补看只决定
-    准入，不决定部署。没有给 hidden_side 时只看扫描帧。"""
+    扫描帧解释不了、又有依据（强或弱）的突变，用 hidden_side 逐帧补看突变前后没扫描的帧（范围见 _window）：其中有
+    侧视机位（点开场上单位、很快的拖卡）时，突变由画面状态变化解释，不算依据。部署识别之后照样逐帧找拖卡界面，补看
+    只决定准入，不决定部署。没有给 hidden_side 时只看扫描帧。"""
     frames = _without_kills_misreads(frames, battle)
     ended = _ended(frames, battle)
     cuts = []

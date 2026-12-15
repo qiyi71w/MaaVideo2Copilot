@@ -44,9 +44,9 @@ from maavideo2copilot.analyze.screen import (
 from maavideo2copilot.analyze.skills import (
     SkillReadyClassifier,
     Span,
+    corroborates,
     readable,
     ready_groups,
-    ready_spans,
     revise,
     skill_events,
 )
@@ -426,10 +426,7 @@ def follow_up(
     fps = finder.video.fps
     for d, rs in readings.items():
         for span in ready_groups(rs):
-            if span.end is None or any(
-                r.select.deploy == d and r.select.end >= span.start - 0.3 and r.select.start <= span.last + 0.6
-                for r in reads
-            ):
+            if span.end is None or any(r.select.deploy == d and corroborates(r.select, span) for r in reads):
                 continue
             a, b = round((span.last - _HIDDEN_BACK) * fps), round((span.end + _HIDDEN_AFTER) * fps)
             read = finder.hidden_select(a, b, events, len(reads) + 1, d)
@@ -438,8 +435,11 @@ def follow_up(
     reads.sort(key=lambda r: r.select.start)
     selects = [r.select for r in reads]
     for d, rs in readings.items():
-        if ready_spans(rs):
-            events[d] = revise(events[d], (), {}, finder.identifier.skill_infos, finder.roster, manual_seen=True)
+        # 再修正一次：逐帧补找到的点选也算后续证据；出现过就绪标记（读到两次以上，或者只读到一次、但有这名单位的
+        # 点选佐证）的干员带的是手动技能，去掉自动触发和被动的候选
+        mine = [r for r in reads if r.select.deploy == d]
+        manual = any(g.certain or any(corroborates(r.select, g) for r in mine) for g in ready_groups(rs))
+        events[d] = revise(events[d], mine, {}, finder.identifier.skill_infos, finder.roster, manual_seen=manual)
 
     tiles = {d: e.location[0].value for d, e in enumerate(events) if e.location}
 

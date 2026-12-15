@@ -72,6 +72,9 @@ class SkillInfo:
     trigger: SkillTrigger
     gives_cost: bool = False
     charges: int = 1
+    passive_effect: bool = (
+        False  # 手动技能也带着不开技能就生效的效果（说明里的“被动：”、换召唤物），带哪个技能会影响执行
+    )
 
 
 class UnitKind(StrEnum):

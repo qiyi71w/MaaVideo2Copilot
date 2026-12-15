@@ -2,7 +2,7 @@
 
 - 点选场上单位（DeployFinder.selects 读画面）：作者点开场上的单位时，画面切到侧视机位，左侧出现这名单位的信息面板，
   单位周围出现菱形和技能、撤退按钮。它和拖卡部署的区别是没有费用骤降、面板来自场上的单位：不属于任何一次部署的
-  那段侧视机位画面，面板上的名字对得上这时场上的一次部署（见 associate），才算点选了这名单位。点选时镜头会移到
+  那段侧视机位画面，面板上的名字对得上这时还在场上的部署（见 associate），才算点选了这名单位。点选时镜头会移到
   被点开的单位上（评估视频上不同格子的单位，菱形都在画面同一处），菱形的位置因此定不了格子。
 - 技能就绪标记：手动触发的技能点满以后，场上单位头顶出现黄色菱形的就绪标记。用 MAA 判断技能好了没有的同一个模型
   （skill_ready_cls.onnx）在常规机位的扫描帧上逐个单位判断，裁图的位置也和 MAA 相同：格心向左 28、向上 140 像素起
@@ -10,8 +10,9 @@
   手动释放以后技能生效期间是这样）。就绪标记会闪，一两秒里有一秒左右读成没有，相隔不超过 _READY_GAP 秒的就绪
   读数连成一段（见 ready_spans）。自动触发的技能没有就绪标记。
 - 释放（见 skill_events）：手动技能要点开单位、点技能按钮才放。就绪的一段里有这名单位的点选，点选以后标记消失
-  （或者换成深色），这次点选就是释放，释放时刻取面板消失的时刻。标记一直在、这名单位的技能又可能还有充能时，
-  看不出点没点技能，记为拿不准的点选；不可能还有充能时，这次点选没有放技能。点选以后单位不在了（撤退）不算释放。
+  （或者换成深色），这次点选就是释放，释放时刻取面板消失的时刻。点开以后标记还在（最后一次就绪读数比面板消失
+  晚 _RELEASE_LAG 秒以上）的点选没有放技能，可能还有充能时除外：那时看不出点没点技能，记为拿不准的点选。点选以后
+  单位不在了（撤退）不算释放。
 - 后续证据（见 revise）：之后点开同一名单位时面板上再读到的名字和几技能、攻击范围高亮给出的朝向，
   部署后常规机位检测框持续框到的格子，以及就绪标记（手动技能才有）都用来修正部署时拿不准的读数，修正以后草稿再
   按阈值决定要不要列待确认项。
@@ -191,12 +192,11 @@ def skill_events(
         gives = _agreed(s.gives_cost for s in manual)
         mine = [(k, s) for k, s in enumerate(selects) if s.deploy == d]
         for span in ready_groups(readings.get(d, ())):
-            near = [
-                (k, s) for k, s in mine if s.end >= span.start - _SELECT_LEAD and s.start <= span.last + _RELEASE_LAG
-            ]
-            near = [(k, s) for k, s in near if not left(k)]
-            if span.end is not None and near:
-                released = near[-1]
+            near = [(k, s) for k, s in mine if corroborates(s, span) and not left(k)]
+            # 标记在点开以后才消失的点选才可能是释放；点开时看了一眼、标记还在的不是（之后撤退的那次点选已经剔除）
+            vanished = [(k, s) for k, s in near if span.last <= s.end + _RELEASE_LAG]
+            if span.end is not None and vanished:
+                released = vanished[-1]
             else:
                 released = next(
                     (
@@ -224,18 +224,33 @@ def skill_events(
     return sorted(events, key=lambda e: (e.released or e.ready_start or 0.0, e.deploy))
 
 
-def associate(deploys: Sequence[DeployEvent], when: float, name: str | None) -> int | None:
-    """点选（when 时刻，面板名字 name，读不准时为 None）对应的部署：when 以前名字是 name 的最后一次部署。"""
-    if name is None:
-        return None
-    return next(
-        (
-            d
-            for d in reversed(range(len(deploys)))
-            if deploys[d].video_time < when and deploys[d].name[:1] and deploys[d].name[0].value == name
-        ),
-        None,
+def corroborates(select: UnitSelect, span: Span) -> bool:
+    """点选落在一段就绪的时间里：最早比第一次就绪读数早 _SELECT_LEAD 秒，最晚比最后一次就绪读数晚 _RELEASE_LAG 秒。"""
+    return select.end >= span.start - _SELECT_LEAD and select.start <= span.last + _RELEASE_LAG
+
+
+def _left_before(deploys: Sequence[DeployEvent], d: int, when: float) -> bool:
+    """第 d 次部署的单位在 when 以前已经离场：同一格在它之后、when 以前又部署了别的单位（同 ready_readings 的口径）。"""
+    tile = deploys[d].location[0].value if deploys[d].location else None
+    return tile is not None and any(
+        e.video_time < when and e.location and e.location[0].value == tile for e in deploys[d + 1 :]
     )
+
+
+def associate(
+    deploys: Sequence[DeployEvent], when: float, name: str, thresholds: Thresholds = DEFAULT_THRESHOLDS
+) -> list[int]:
+    """点选（when 时刻，面板上最可能的名字 name）可能对应的部署：when 以前部署、这时还在场上（见 _left_before）的单位里，
+    最可能的名字就是 name 的；没有时，名字拿不准、候选里有 name 的。干员同一时刻在场上只有一个，名字对得上的几次
+    部署里取最后一次（之前的撤退没认出来）；召唤物和关卡装置可以有几个同名的同时在场，几个都对得上时全部返回，
+    调用方不猜是哪一个。"""
+    on = [d for d, e in enumerate(deploys) if e.video_time < when and not _left_before(deploys, d, when)]
+    top = [d for d in on if deploys[d].name and deploys[d].name[0].value == name]
+    if top:
+        return top[-1:] if all(operator_deploy(deploys[d]) for d in top) else top
+    return [
+        d for d in on if uncertainty(deploys[d].name, thresholds.name) and any(c.value == name for c in deploys[d].name)
+    ]
 
 
 @dataclass(frozen=True)
@@ -249,6 +264,8 @@ class SelectRead:
 _SEEN_SHARE = 0.6  # 部署后检测框框到某个候选格的常规机位画面至少占这么多
 _SEEN_OTHER = 0.1  # 其他候选格最多被框到这么多
 _FOLLOW_UP = 0.95  # 后续证据定下来的取值的把握
+# 只有攻击范围高亮、没有朝向箭头时预填的朝向把握：低于朝向的待确认阈值，仍然提问（评估视频上高亮单独错过一次）
+_HIGHLIGHT_ONLY = 0.6
 
 
 def _certain(candidates: tuple[Candidate, ...], threshold) -> bool:
@@ -270,7 +287,8 @@ def revise(
       和被动的候选；
     - 格子：部署后常规机位的检测框持续框到一个候选格（seen：各候选格被框到的画面比例）、别的候选格几乎没有；
     - 朝向：点选时攻击范围高亮给出的朝向和部署时最可能的朝向一致，就定下这个朝向。不一致时不改：评估视频上高亮
-      偶尔会和箭头给出不同的方向，两边各错过一次，分不出谁对，仍由用户确认。
+      偶尔会和箭头给出不同的方向，两边各错过一次，分不出谁对，仍由用户确认。部署时一个朝向候选都没有时，高亮给出的
+      朝向作为预填候选（把握 _HIGHLIGHT_ONLY，仍然提问）。
     读得准的字段不改。用到的点选面板写进证据。"""
     notes: list[Evidence] = []
     if uncertainty(event.name, thresholds.name) or Flag.NOT_IN_ROSTER in event.flags:
@@ -304,7 +322,12 @@ def revise(
         others = [v for t, v in seen.items() if t != best]
         if seen[best] >= _SEEN_SHARE and all(v <= _SEEN_OTHER for v in others):
             event = replace(event, location=(Candidate(best, _FOLLOW_UP),))
-    if not event.direction_free and event.direction and uncertainty(event.direction, thresholds.direction):
+    if not event.direction_free and not event.direction and operator_deploy(event):
+        faced = next((r for r in reads if r.select.direction is not None), None)
+        if faced is not None:
+            event = replace(event, direction=(Candidate(faced.select.direction, _HIGHLIGHT_ONLY),))
+            notes += faced.select.evidence
+    elif not event.direction_free and event.direction and uncertainty(event.direction, thresholds.direction):
         top = max(event.direction, key=lambda c: c.confidence).value
         faced = next((r for r in reads if r.select.direction == top), None)
         if faced is not None:

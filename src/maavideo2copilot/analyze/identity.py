@@ -299,7 +299,7 @@ class Identifier:
             return ()
         return tuple(
             dict.fromkeys(
-                SkillInfo(n, s.trigger, s.gives_cost, s.charges)
+                SkillInfo(n, s.trigger, s.gives_cost, s.charges, s.passive_effect)
                 for form in identity.forms
                 for n, s in enumerate(self._skills(form), 1)
             )

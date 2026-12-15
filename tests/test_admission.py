@@ -114,24 +114,20 @@ def test_sudden_change_in_battle_is_a_jump_cut():
     assert "费用从 10 变成 16" in str(e.value)
 
 
-def test_select_panel_between_scan_frames_explains_the_sudden_change():
-    # 点开场上单位放技能，整段落在两张扫描帧之间，扫描只拍到面板淡出：逐帧补看到侧视机位，不算跳剪
+@pytest.mark.parametrize("panel", [231, 237, 243], ids=["before-the-cut", "between-scans", "right-after"])
+def test_select_panel_between_scan_frames_explains_the_sudden_change(panel):
+    # 点开场上单位放技能，整段落在两张扫描帧之间，扫描只拍到突变（第 39、40 张扫描帧是视频第 234、240 帧）。面板
+    # 在突变之前不久（淡出造成突变）、两帧之间、或者紧接着突变（突变那帧是镜头移向单位的过渡帧）：不算跳剪
     seq = cut(frames((T, 10), (B, 60), (S, 5)), 40)
-    asked = []
-
-    def hidden_side(a, b):
-        asked.append((a, b))
-        return a <= 237 <= b
-
-    assert admit(seq, no_operators, hidden_side=hidden_side) == Battle(10, 70)
-    # 补看的是突变前后半秒内的帧（第 39、40 张扫描帧是视频第 234、240 帧）
-    assert asked == [(222, 252)]
+    assert admit(seq, no_operators, hidden_side=lambda a, b: a <= panel <= b) == Battle(10, 70)
 
 
-def test_jump_cut_without_a_side_panel_between_scan_frames_is_still_rejected():
+@pytest.mark.parametrize("panel", [None, 249], ids=["no-panel", "unrelated-later-panel"])
+def test_jump_cut_without_a_side_panel_that_explains_it_is_still_rejected(panel):
+    # 没有面板，或者面板在突变后下一张扫描帧（246）之后才出现，和这次突变无关：仍按跳剪拒收
     seq = cut(frames((T, 10), (B, 60), (S, 5)), 40)
     with pytest.raises(UnsupportedVideo, match="有跳剪"):
-        admit(seq, no_operators, hidden_side=lambda a, b: False)
+        admit(seq, no_operators, hidden_side=lambda a, b: panel is not None and a <= panel <= b)
 
 
 def test_sudden_change_with_several_kills_at_once_is_a_possible_cut_not_a_jump_cut():

@@ -106,7 +106,9 @@ _SELECT_NAME = 0.5  # 点选面板上最可能的名字至少有这么大的把�
 _SELECT_SPLIT = 0.1  # 两张侧视机位画面之间隔着至少这么久的常规机位画面，算两次点选（秒）
 _SEEN_SPAN = 20.0  # 部署的格子拿不准时，往后最多看多长时间的检测框（秒）
 _SEEN_FRAMES = 8  # 往后看的检测框最多取几张画面
-_READY_SETTLE = 1.0  # 放下以后过这么久才开始看头顶的就绪标记（秒）
+# 放下以后过这么久开始看头顶的就绪标记（秒），跳过费用骤降那一帧：放下时就已就绪的技能（初始技力不低于技力消耗）
+# 可能随即放掉，标记只在放下后的一两张扫描帧上。落地动画里的误读只读到一次时要有点选佐证，不会单独算一段就绪
+_READY_SETTLE = 0.1
 _LEAVE_AFTER = 2.0  # 点选以后这么多秒内看单位还在不在（秒）
 # 常规机位上挡住就绪标记的界面：顶部击杀数一栏、右上角的倍速和暂停按钮、右下角的费用和剩余可放置角色
 _HUD = ((440, 0, 840, 75), (1040, 0, 1280, 100), (1150, 480, 1280, 600))
@@ -924,18 +926,21 @@ class DeployFinder:
             return None
         step = max(1, len(frames) // _SELECT_PANELS)
         panels = [(i, self.reader.panel(f)) for i, f in frames[::step]]
-        identity = self.identifier.identify([p for _, p in panels], True, self.units, roster=self.roster)
+        preplaced = [u for u in dict.fromkeys(self.preplaced.values()) if u not in self.units]
+        identity = self.identifier.identify([p for _, p in panels], True, [*self.units, *preplaced], roster=self.roster)
         when = self.video.time(frames[0][0])
         # 对场上的部署只看最可能的名字：点开时面板淡入淡出，几帧读不全会拉低把握，名字又只在这时场上的部署里找，
         # 不会对到不在场上的单位。修正部署的名字时（skills.revise）才要求读得准。
         named = identity.name[0].value if identity.name and identity.name[0].confidence >= _SELECT_NAME else None
-        deploy = associate(events, when, named)
+        matches = associate(events, when, named) if named is not None else []
+        deploy = matches[0] if len(matches) == 1 else None
         if want is not None and deploy != want:
             return None
-        if deploy is None:
-            print(f"  {when:.1f} 秒：侧视机位的面板对不上场上的部署，不算点选", file=sys.stderr)
+        # 对不上一次部署也算点选的：几个同名的单位同时在场（分不清点的是哪一个，不猜），或者点开的是本关预置的装置
+        if deploy is None and len(matches) < 2 and named not in {u.name for u in self.preplaced.values()}:
+            print(f"  {when:.1f} 秒：侧视机位的面板对不上场上的单位，不算点选", file=sys.stderr)
             return None
-        where = events[deploy].location[0].value if events[deploy].location else None
+        where = events[deploy].location[0].value if deploy is not None and events[deploy].location else None
         uis = [(i, ui, f) for i, f in frames[::2] if (ui := find_direction_ui(f)) is not None]
         facing, moved = None, None
         if where is not None and where in self.geo.side and uis:
@@ -970,15 +975,18 @@ class DeployFinder:
             direction=facing,
             evidence=(Evidence(path, note, self.video.time(index)),),
         )
-        print(f"  {when:.1f} 秒：点开场上单位，对应第 {deploy + 1} 次部署（{note}）", file=sys.stderr)
+        where_note = f"第 {deploy + 1} 次部署" if deploy is not None else "场上没有对得上的唯一一次部署"
+        print(f"  {when:.1f} 秒：点开场上单位，对应{where_note}（{note}）", file=sys.stderr)
         return SelectRead(select, identity)
 
     def seen_tiles(self, samples: Sequence[Sample], events: Sequence[DeployEvent], d: int) -> dict[Tile, float]:
-        """第 d 次部署的格子拿不准时，部署后常规机位的检测框框到各候选格的画面比例：从放下 _AFTER 秒以后（部署识别
+        """第 d 次部署的格子拿不准时，部署后常规机位的检测框框到各格的画面比例：从放下 _AFTER 秒以后（部署识别
         已经看过这之前的画面）到下一次部署之前、最多 _SEEN_SPAN 秒，均匀取至少 3 张、最多 _SEEN_FRAMES 张。换算格子
-        用和部署识别同一份 StageGeometry。只看干员：检测器常常框不出召唤物和关卡装置。"""
+        用和部署识别同一份 StageGeometry。只看干员：检测器常常框不出召唤物和关卡装置。
+        看哪些格：有两个以上候选时只看候选；候选不到两个时，还看地图内拖卡前没有单位的格子（部署时的读数可能都没
+        框到这名干员，之后新框出单位的格子就是它的）。"""
         event = events[d]
-        if len(event.location) < 2 or [c.value for c in event.kind] != [UnitKind.OPERATOR]:
+        if [c.value for c in event.kind] != [UnitKind.OPERATOR]:
             return {}
         until = min([e.video_time for e in events[d + 1 :]] + [event.video_time + _SEEN_SPAN])
         picks = [s for s in samples if s.screen == Screen.BATTLE and event.video_time + _AFTER <= s.time < until]
@@ -986,6 +994,13 @@ class DeployFinder:
         if len(picks) < 3:
             return {}
         options = {c.value for c in event.location}
+        if len(options) < 2:
+            start = self.drags[d][0] if d < len(self.drags) else round(event.video_time * self.video.fps)
+            before = [s for s in samples if s.screen == Screen.BATTLE and s.index < start][-1:]
+            taken = (
+                occupied_tiles(self.detector(self.video.frame(before[0].index)), self.geo.normal) if before else set()
+            )
+            options |= {t for t in self.geo.in_map() if t in self.geo.normal} - taken
         seen = Counter()
         for _, frame in self.video.pick(s.index for s in picks):
             seen.update(occupied_tiles(self.detector(frame), self.geo.normal) & options)
