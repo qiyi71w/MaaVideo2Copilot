@@ -43,13 +43,43 @@ class Flag(StrEnum):
 
     REDEPLOY = "redeploy"  # 同一名干员离场后再次部署
     NOT_IN_ROSTER = "not_in_roster"  # 识别出的干员不在编队名单内
-    # 有拖卡界面和费用骤降，但检测器、待部署区卡片和“剩余可放置角色”都没有确认这次部署
+    # 有拖卡界面和费用骤降，但没有确认这次部署（见 DeployEvent.doubts：没有确认信号，或者有否定线索）
     UNCONFIRMED = "unconfirmed"
     # 部署在镜头移动以后，移动后的视角从画面上估不出来：格子是在推测的几种视角下换算的，要列为待确认项
     VIEW_UNKNOWN = "view_unknown"
     # 部署在镜头移动的过程中（移镜前最后一张画面之后、新视角稳定之前）：格子是在移镜前后的各种视角下换算的，要列为
     # 待确认项
     VIEW_MOVING = "view_moving"
+
+
+class Doubt(StrEnum):
+    """部署没有确认的原因（否定线索），草稿按它写操作型待确认项的原因。"""
+
+    NO_SIGNAL = "no_signal"  # 检测器、待部署区卡片和“剩余可放置角色”都没有看出变化
+    REMAINING_UP = "remaining_up"  # “剩余可放置角色”加 1：部署不会让它增加
+    PREPLACED_NAME = "preplaced_name"  # 名字既是可部署的单位、又是本关预置在地图上的装置，分不清是部署还是点开了装置
+    PREPLACED_TILE = "preplaced_tile"  # 名字没读出，菱形中心落在预置装置的格子上，又没有别的线索
+
+
+class SkillTrigger(StrEnum):
+    """技能的触发方式（技能表的 skillType）。"""
+
+    MANUAL = "manual"  # 手动：技能点满后场上单位头顶出现就绪标记，点开单位、点技能按钮才释放
+    AUTO = "auto"  # 自动：技能点满后自己释放，没有就绪标记
+    PASSIVE = "passive"  # 被动：一直生效，不释放
+
+
+@dataclass(frozen=True)
+class SkillInfo:
+    """干员的一个技能：几技能、触发方式、会不会直接给部署费用、最多充能几次。"""
+
+    number: int
+    trigger: SkillTrigger
+    gives_cost: bool = False
+    charges: int = 1
+    passive_effect: bool = (
+        False  # 手动技能也带着不开技能就生效的效果（说明里的“被动：”、换召唤物），带哪个技能会影响执行
+    )
 
 
 class UnitKind(StrEnum):
@@ -139,6 +169,9 @@ class DeployEvent:
     # 认得准的干员，攻击范围在四个方向旋转下完全相同，技能和天赋也和朝向无关（见 Identifier.direction_free）：朝向不影响执行，草稿写最可能的朝向、
     # 不列待确认项
     direction_free: bool = False
+    # 部署识别出的干员（各形态）可能带的技能，按几技能排列；召唤物、关卡装置和没读出名字的部署为空
+    skills: tuple[SkillInfo, ...] = ()
+    doubts: frozenset[Doubt] = field(default_factory=frozenset)  # 有 UNCONFIRMED 标记时：没有确认的原因
 
     def __post_init__(self):
         if not self.evidence:
@@ -217,6 +250,55 @@ class Source:
 
 
 @dataclass(frozen=True)
+class UnitSelect:
+    """点选场上单位：作者点开场上的单位，画面切到侧视机位，左侧出现这名单位的信息面板（以及技能、撤退按钮）。
+    点选没有费用骤降，面板来自场上的单位，这是它和拖卡部署的区别。"""
+
+    start: float  # 面板第一次出现的视频时间
+    end: float  # 面板最后一次出现的视频时间；作者点了技能按钮时，面板随即消失
+    deploy: int | None  # 被点开的单位对应的部署（deployments 的下标）；对不上时为 None
+    name: tuple[Candidate[str], ...]  # 面板上读到的名字
+    skill: tuple[Candidate[int], ...]  # 面板上读到的几技能（只对干员有意义）
+    direction: Direction | None  # 攻击范围高亮给出的朝向；分不出或没有可比的范围时为 None
+    evidence: tuple[Evidence, ...]
+
+
+class ReleaseBasis(StrEnum):
+    """手动技能一次释放（或可能的释放）的依据。"""
+
+    SELECT = "select"  # 点开这名单位以后就绪标记消失：点了技能按钮
+    ACTIVE = "active"  # 就绪标记消失以后换成技能生效的深色标记
+    COST = "cost"  # 会直接给费用的技能，点开这名单位以后费用随即跳升
+    VANISHED = "vanished"  # 就绪标记消失，没有看到点开或生效的画面：只是可能放了，要核对
+
+
+@dataclass(frozen=True)
+class SkillEvent:
+    """场上单位的一次技能就绪或释放。
+
+    - 手动技能（trigger 为 MANUAL）：头顶的技能就绪标记出现（ready_start）到消失（ready_end）是一段；released 是
+      释放时刻，basis 是依据（见 ReleaseBasis）。点开后释放的，released 是那次点选面板消失的时刻、select 指向那次
+      点选；没有点选、按标记判断的，released 是标记消失以后第一次读到别的读数的时刻。会直接给费用的技能点开后费用
+      跳升、却没读到就绪标记的，ready_start、ready_end 为 None。就绪了却一直没放时 released、basis 为 None。
+    - unsure 为真：看不出放没放，要核对。点开时标记还在、还有充能（basis SELECT，released None）；标记消失、没看到
+      点开或生效的画面（basis VANISHED）：单位还在场上时按放了算、released 有值，看不出单位还在不在时 released None。
+    - 自动触发的技能（trigger 为 AUTO）：没有就绪标记，释放时刻画面上读不出；每次部署一条，ready_start 是部署时刻，
+      表示从这时起技能可能自己释放，其余时刻为 None。
+    gives_cost：这个技能会不会直接给部署费用；几技能没定、各候选不一致时为 None。"""
+
+    deploy: int  # 这名单位的部署（deployments 的下标）
+    trigger: SkillTrigger
+    ready_start: float | None
+    ready_end: float | None  # 到这名单位的观察时段结束仍在时为 None
+    released: float | None
+    gives_cost: bool | None
+    select: int | None = None  # selects 的下标
+    unsure: bool = False
+    evidence: tuple[Evidence, ...] = ()
+    basis: ReleaseBasis | None = None
+
+
+@dataclass(frozen=True)
 class DeploymentObservation:
     source: Source
     battle: TimeSpan  # 对局的视频时间段
@@ -230,3 +312,7 @@ class DeploymentObservation:
     units: tuple[Unit, ...] = ()  # 本局识别身份时用到的召唤物和关卡装置候选；名字和干员相同时是同名冲突
     possible_cuts: tuple[PossibleCut, ...] = ()  # 可能剪掉了一段的位置
     camera_moves: tuple[CameraMove, ...] = ()  # 对局中途的镜头移动
+    selects: tuple[UnitSelect, ...] = ()  # 点选场上单位，按时间排列
+    skill_events: tuple[SkillEvent, ...] = ()  # 技能就绪和释放，按时间排列
+    # 头顶的技能就绪标记大半时间读不到（在画面外或被界面挡住）的部署（deployments 的下标）：看不出放没放过技能
+    skill_unread: tuple[int, ...] = ()

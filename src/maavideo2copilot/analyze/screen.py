@@ -11,7 +11,7 @@
 
 import re
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import StrEnum
 from pathlib import Path
 
@@ -38,8 +38,9 @@ BATTLE_SCREENS = (Screen.BATTLE, Screen.BATTLE_SIDE, Screen.PAUSE)
 
 # (x0, y0, x1, y1)
 COST_REGION = (1195, 490, 1275, 545)  # 右下角费用数字
-# 有的视频右下角的费用和“剩余可放置角色”整体比常见的位置低 16 像素左右（同一视频里位置不变），费用数字的下半截落在
-# COST_REGION 外面，“11”会读成“1”，单个“0”读不出。费用在两个位置各读一次，用这个视频里一直读得更有把握的那个位置。
+# 有的视频右下角的费用和“剩余可放置角色”整体比常见的位置低 16 像素左右（同一对局里位置不变），费用数字的下半截落在
+# COST_REGION 外面，“11”会读成“1”，单个“0”读不出。费用在两个位置各读一次，用这个对局里一直读得更有把握的那个位置。
+# 一个文件里可能拼着录屏布局不同的几个对局，所以按准入切出的对局分别计票（见 pipeline.scan）。
 COST_REGIONS = (COST_REGION, (1195, 506, 1275, 561))
 KILLS_REGION = (530, 12, 630, 48)  # 顶部击杀数“0/36”
 PANEL_TABS_REGION = (0, 378, 430, 406)  # 侧视机位左侧信息面板的“技能 特性 天赋”
@@ -80,7 +81,11 @@ _SKILL_SPAN = (22, 8)
 _LINE_GAP = 2  # 一行文字里最多隔着这么多行没有文字像素（例如“二”“三”的笔画之间）
 _LINE_HEIGHT = (10, 26)  # 一行文字的高度范围；名字约 17–20 行，技能名约 13–15 行
 PANEL_ICON_REGION = (0, 90, 110, 220)  # 信息面板左上角的图标：干员是职业图标，召唤物和关卡装置是召唤物图标
-REMAINING_REGION = (1060, 560, 1280, 594)  # 费用下方的“剩余可放置角色：N”
+# 费用下方的“剩余可放置角色：N”。这一行在不同视频里上下差十几个像素：评估视频里，字的下沿多数在 y≈570，也有在 581
+# 和 585 的（后者就是费用低 16 像素的那种布局）。只裁一个位置时，下沿在 570 的行只裁到字的下半截，数字常读不出，
+# 也会把“6”读成“8”。所以三个位置各裁一行（字的下沿往上 25、往下 9 行）读一次，取读出数字、把握最高的那个。
+REMAINING_REGIONS = tuple((1060, bottom - 25, 1280, bottom + 9) for bottom in (570, 581, 585))
+REMAINING_REGION = (1060, 545, 1280, 594)  # 上面几个位置合起来，证据图上框出它
 # 编队界面每张干员卡底部的干员名：上排 7 张（最后一张是助战），下排 6 张（右边是“开始行动”）。
 _CARD_LEFTS = (108, 262, 417, 572, 727, 881, 1031)
 ROSTER_REGIONS = tuple((x + 5, 325, x + 125, 352) for x in _CARD_LEFTS) + tuple(
@@ -156,6 +161,38 @@ class Reading:
     pre_battle_name: str | None = None
     remaining: int | None = None  # “剩余可放置角色”，只在战斗画面读
     cards: tuple[Card, ...] | None = None  # 待部署区的卡片，从左到右；只在常规机位读，没找到卡片时是空的
+    # 费用在 COST_REGIONS 各位置的读数（读不出为 None）和把握（读不出为 0），每一帧都读
+    cost_reads: tuple[tuple[int | None, float], ...] = ()
+    hud: "Hud | None" = None  # 击杀数和至少一个位置的费用读得出时，按费用位置选这一帧读数的依据（见 at）
+
+    def at(self, position: int) -> "Reading":
+        """按 COST_REGIONS 的第 position 个位置读费用时，这一帧的画面状态和读数。那个位置读不出费用时不是战斗画面，
+        按画面上别的内容判断。"""
+        if self.hud is None:
+            return self
+        value = self.cost_reads[position][0]
+        reading = replace(self.hud.battle, cost=value) if value is not None else self.hud.other
+        return replace(reading, cost_reads=self.cost_reads, hud=self.hud)
+
+
+@dataclass(frozen=True)
+class Hud:
+    """一帧画面在不同的费用读取位置下的两种结果。"""
+
+    battle: Reading  # 选定的位置读得出费用：战斗画面的读数，费用另填
+    other: Reading | None  # 选定的位置读不出费用时这一帧的读数；各位置都读得出时为 None
+
+
+def vote(votes: list[int], reads: Sequence[tuple[int | None, float]]) -> None:
+    """这一帧读出费用、把握最高的位置记一票。"""
+    scores = [score for _, score in reads]
+    if any(scores):
+        votes[scores.index(max(scores))] += 1
+
+
+def leading(votes: Sequence[int]) -> int:
+    """票数最多的位置；同样多时取前一个。"""
+    return votes.index(max(votes))
 
 
 Region = tuple[int, int, int, int]  # (x0, y0, x1, y1)
@@ -438,8 +475,9 @@ class ScreenReader:
         self._roles = role_icons
         # 卡片上的费用和角标很少变：裁图和上一次识别时差不多就沿用读数。键是 (哪一项, 职业, 位置)
         self._card_texts: dict[tuple[str, str, int], tuple[np.ndarray, int | None]] = {}
-        # COST_REGIONS 各位置到目前为止“这一帧读出费用、把握最高”的次数
-        self._cost_wins = [0] * len(COST_REGIONS)
+        # COST_REGIONS 各位置到目前为止“这一帧读出费用、把握最高”的次数。扫描时按整个文件累计，pipeline.scan 再按对局
+        # 重新计票；选定对局以后，analyze 换成这个对局结束时的票数，再逐帧读部署前后的画面。
+        self.cost_votes = [0] * len(COST_REGIONS)
 
     def _text(self, frame: np.ndarray, region: tuple[int, int, int, int], pad: int = 0) -> str | None:
         image = _crop(frame, region)
@@ -448,19 +486,21 @@ class ScreenReader:
         text = self._ocr(image)
         return text.text if text.score >= _MIN_SCORE else None
 
-    def cost(self, frame: np.ndarray) -> int | None:
-        """右下角的费用。COST_REGIONS 的每个位置都只认数字地读一次，读出费用而且把握最高的位置记一次胜出；返回到目前
-        为止胜出次数最多的位置（同样多时取前一个）上的读数。那个位置这一帧读不出时为 None，不改用别的位置，免得
-        读到别处的数字。"""
-        values, scores = [], []
+    def _cost_reads(self, frame: np.ndarray) -> tuple[tuple[int | None, float], ...]:
+        """COST_REGIONS 的每个位置都只认数字地读一次：(读数, 把握)，读不出时是 (None, 0)。"""
+        reads = []
         for region in COST_REGIONS:
             text = self._ocr(_crop(frame, region), digits=True)
             readable = text.score >= _MIN_SCORE and text.text.isdigit() and len(text.text) <= 2
-            values.append(int(text.text) if readable else None)
-            scores.append(text.score if readable else 0.0)
-        if any(scores):
-            self._cost_wins[scores.index(max(scores))] += 1
-        return values[self._cost_wins.index(max(self._cost_wins))]
+            reads.append((int(text.text), text.score) if readable else (None, 0.0))
+        return tuple(reads)
+
+    def cost(self, frame: np.ndarray) -> int | None:
+        """右下角的费用。每个位置各读一次，读出费用而且把握最高的位置记一票；返回到目前为止票数最多的位置上的读数。
+        那个位置这一帧读不出时为 None，不改用别的位置，免得读到别处的数字。"""
+        reads = self._cost_reads(frame)
+        vote(self.cost_votes, reads)
+        return reads[leading(self.cost_votes)][0]
 
     def kills(self, frame: np.ndarray) -> int | None:
         """顶部的击杀数。先按原样识别，读不成“数字/数字”时补边再识别一次。"""
@@ -488,10 +528,14 @@ class ScreenReader:
         return self._roles.panel(frame)
 
     def remaining(self, frame: np.ndarray) -> int | None:
-        """费用下方的“剩余可放置角色：N”。"""
-        text = self._ocr(_crop(frame, REMAINING_REGION))
-        found = _REMAINING.search(text.text)
-        return int(found[1]) if found and text.score >= _REMAINING_SCORE else None
+        """费用下方的“剩余可放置角色：N”。REMAINING_REGIONS 的每个位置都读一次，取读出数字、把握最高的那个。"""
+        best: tuple[float, int] | None = None
+        for region in REMAINING_REGIONS:
+            text = self._ocr(_crop(frame, region))
+            found = _REMAINING.search(text.text)
+            if found and text.score >= _REMAINING_SCORE and (best is None or text.score > best[0]):
+                best = (text.score, int(found[1]))
+        return best[1] if best else None
 
     def cards(self, frame: np.ndarray) -> tuple[Card, ...]:
         """待部署区的卡片，从左到右。各项相对卡片左上角职业图标的位置按图标的缩放换算。费用的裁图被画面边缘截掉
@@ -577,28 +621,38 @@ class ScreenReader:
         return code or None, name or None
 
     def read(self, frame: np.ndarray, want_title: bool = False) -> Reading:
+        """一帧的画面状态和读数，费用按到目前为止票数最多的位置读（见 cost）。want_title 为真时也读开场标题。
+        至少一个位置读得出费用时也读击杀数；两样都读得出时，读数里带着按别的位置读费用时的结果（见 Reading.at）。"""
         title = self.title(frame) if want_title else None
         stage_name = self.stage_name(frame) if title else None
-        cost = self.cost(frame)
-        kills = self.kills(frame) if cost is not None else None
-        if cost is not None and kills is not None:
-            remaining = self.remaining(frame)
-            if self.side_panel(frame):
-                return Reading(
-                    Screen.BATTLE_SIDE, cost=cost, kills=kills, title=title, stage_name=stage_name, remaining=remaining
-                )
-            gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-            return Reading(
-                Screen.BATTLE,
-                cost=cost,
-                kills=kills,
-                level=round(float(_crop(gray, FIELD_REGION).mean()), 1),
-                speed=speed_from_icon(_crop(gray, SPEED_ICON_REGION)),
-                title=title,
-                stage_name=stage_name,
-                remaining=remaining,
-                cards=self.cards(frame),
-            )
+        reads = self._cost_reads(frame)
+        vote(self.cost_votes, reads)
+        kills = self.kills(frame) if any(value is not None for value, _ in reads) else None
+        if kills is None:
+            return replace(self._other(frame, title, stage_name), cost_reads=reads)
+        battle = self._battle(frame, kills, title, stage_name)
+        other = self._other(frame, title, stage_name) if any(value is None for value, _ in reads) else None
+        return replace(battle, cost_reads=reads, hud=Hud(battle, other)).at(leading(self.cost_votes))
+
+    def _battle(self, frame: np.ndarray, kills: int, title: str | None, stage_name: str | None) -> Reading:
+        """战斗画面的读数，费用另填。"""
+        remaining = self.remaining(frame)
+        if self.side_panel(frame):
+            return Reading(Screen.BATTLE_SIDE, kills=kills, title=title, stage_name=stage_name, remaining=remaining)
+        gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+        return Reading(
+            Screen.BATTLE,
+            kills=kills,
+            level=round(float(_crop(gray, FIELD_REGION).mean()), 1),
+            speed=speed_from_icon(_crop(gray, SPEED_ICON_REGION)),
+            title=title,
+            stage_name=stage_name,
+            remaining=remaining,
+            cards=self.cards(frame),
+        )
+
+    def _other(self, frame: np.ndarray, title: str | None, stage_name: str | None) -> Reading:
+        """不是战斗画面时的画面状态和读数。"""
         if "结束" in (self._text(frame, SETTLEMENT_REGION) or ""):
             return Reading(Screen.SETTLEMENT)
         if "开始" in (self._text(frame, FORMATION_REGION) or ""):

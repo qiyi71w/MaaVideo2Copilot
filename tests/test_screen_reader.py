@@ -1,14 +1,17 @@
-"""画面状态与 HUD 读数：用按裁图尺寸作答的假文字识别，测试击杀数读不成“数字/数字”时的补读、费用的读取位置、开战前画面的
-按钮、拖卡界面的页签、剩余可放置角色；用合成的职业图标模板测试待部署区卡片和信息面板上的召唤物图标；用合成的识别概率
-测试只认数字的解码。"""
+"""画面状态与 HUD 读数：用按裁图尺寸作答的假文字识别，测试击杀数读不成“数字/数字”时的补读、费用的读取位置（扫描
+合成的画面序列，按对局选位置）、开战前画面的按钮、拖卡界面的页签、剩余可放置角色；用合成的职业图标模板测试待部署区
+卡片和信息面板上的召唤物图标；用合成的识别概率测试只认数字的解码。"""
 
 import cv2
 import numpy as np
 import pytest
 
 from maavideo2copilot.analyze import screen
+from maavideo2copilot.analyze.admission import split_battles
+from maavideo2copilot.analyze.deploy import Sample, find_cost_drops
 from maavideo2copilot.analyze.ocr import Text, decode
-from maavideo2copilot.analyze.screen import DRONE, Card, RoleIcons, Screen, ScreenReader
+from maavideo2copilot.analyze.pipeline import admission_frames, scan
+from maavideo2copilot.analyze.screen import BATTLE_SCREENS, DRONE, Card, RoleIcons, Screen, ScreenReader
 
 
 class NoIcons:
@@ -118,6 +121,101 @@ def test_the_usual_cost_position_wins_on_videos_that_show_it_there():
     )
     reader = ScreenReader(ocr, elite_icons=None, role_icons=NO_ICONS)
     assert [reader.cost(rows_frame()) for _ in range(3)] == [11, 8, None]
+
+
+class ScriptOcr:
+    """按 now（这一帧的剧本）作答：标题区读成 now["title"]，击杀数读成 now["kills"]，只认数字时两个费用位置读成
+    now[UPPER]、now[LOWER]（文字, 把握）；剧本里没有的读不出。"""
+
+    def __init__(self):
+        self.now = {}
+
+    def __call__(self, image, digits=False):
+        shape = image.shape[:2]
+        if shape == size(screen.TITLE_REGION):
+            return Text(self.now.get("title", ""), 0.95)
+        if shape == size(screen.KILLS_REGION):
+            return Text(self.now.get("kills", ""), 0.95)
+        if digits and shape == size(screen.COST_REGION):
+            return Text(*self.now.get(int(image[0, 0, 0]), ("", 0.0)))
+        return Text("", 0.0)
+
+
+class ScriptVideo:
+    """5 帧/秒的扫描帧，每一帧先把剧本交给假识别，再交出画面。"""
+
+    fps = 5.0
+
+    def __init__(self, ocr, script):
+        self.ocr, self.script = ocr, script
+        self.frame_count = len(script)
+
+    def time(self, index):
+        return round(index / self.fps, 3)
+
+    def scan(self, step):
+        for i, now in enumerate(self.script):
+            self.ocr.now = now
+            yield i, rows_frame(), 1.0
+
+
+def scanned(script):
+    """扫描剧本：(扫描结果, 切出的对局)。"""
+    ocr = ScriptOcr()
+    samples = scan(ScriptVideo(ocr, script), ScreenReader(ocr, elite_icons=None, role_icons=NO_ICONS))
+    return samples, split_battles(admission_frames(samples))
+
+
+def battle_costs(samples, battle):
+    return [s.reading.cost for s in samples[battle.first : battle.end + 1]]
+
+
+def cost_drops(samples, battle):
+    part = [
+        Sample(s.index, s.time, s.reading.screen, s.reading.cost)
+        for s in samples[battle.first : battle.end + 1]
+        if s.reading.screen in BATTLE_SCREENS
+    ]
+    return [(d.before.cost, d.after.cost) for d in find_cost_drops(part)]
+
+
+OPENING = [{"title": "1-7"}] * 2  # 开场转场上的关卡标题
+# 前一局：费用在低一些的位置，常见位置把“11”读成“1”；20 帧（4 秒），超过开场标题叠在战斗画面上的时长
+LOW = {UPPER: ("1", 0.90), LOWER: ("11", 0.99)}
+FIRST = [{**LOW, "kills": "0/7"}] + [{**LOW, "kills": "3/7"}] * 19
+# 后一局：费用在常见位置，开头真实的费用是 11 → 8（一次部署）；低一些的位置裁掉数字上半截，读成 8、87
+SECOND = [
+    {UPPER: ("11", 0.97), LOWER: ("8", 0.95), "kills": "0/7"},
+    {UPPER: ("8", 0.99), LOWER: ("8", 0.96), "kills": "0/7"},
+    {UPPER: ("8", 0.99), LOWER: ("8", 0.96), "kills": "0/7"},
+    {"title": "1-7", UPPER: ("8", 0.99), LOWER: ("87", 0.94), "kills": "0/7"},
+] + [{UPPER: ("8", 0.98), LOWER: ("87", 0.93), "kills": "0/7"}] * 6
+
+
+@pytest.mark.parametrize("between", [OPENING, []], ids=["after-a-transition", "title-after-the-first-battle-frames"])
+def test_each_battle_reads_cost_where_it_shows_it(between):
+    # 一个文件里拼着两种录屏布局的对局，后一局的读数和单独分析后一局一样。两局之间可能隔着开场转场，也可能直接剪在
+    # 一起、后一局的战斗画面比标题早几帧（准入把后一局的起点回溯到这些帧），开头的费用骤降不能读丢
+    alone, (only,) = scanned(SECOND)
+    assert battle_costs(alone, only)[:3] == [11, 8, 8]
+    assert cost_drops(alone, only) == [(11, 8)]
+    samples, (_, second) = scanned(OPENING + FIRST + between + SECOND)
+    assert samples[second.first].index == len(OPENING + FIRST + between)
+    assert battle_costs(samples, second) == battle_costs(alone, only)
+    assert cost_drops(samples, second) == [(11, 8)]
+
+
+@pytest.mark.parametrize("kills", ["0/7", ""], ids=["kills-zero", "kills-unread"])
+def test_a_title_read_in_mid_battle_keeps_the_cost_position(kills):
+    # 对局中途在画面中央误读出一个关卡代号，那一帧击杀数是 0（还没打倒敌人）或读不出；之后两帧常见位置的把握略高。
+    # 仍是同一个对局，费用仍按这一局一直更有把握的位置读
+    battle_kills = "0/7" if kills else "3/7"
+    battle = [{**LOW, "kills": "0/7"}] + [{**LOW, "kills": battle_kills}] * 19
+    stray = {"title": "1-7", UPPER: ("1", 0.90), LOWER: ("11", 0.94), "kills": kills}
+    after = [{UPPER: ("1", 0.95), LOWER: ("11", 0.94), "kills": battle_kills}] * 2
+    samples, battles = scanned(OPENING + battle + [stray] + after)
+    assert len(battles) == 1
+    assert [s.reading.cost for s in samples[-2:]] == [11, 11]
 
 
 def test_digit_only_decoding_reads_a_lone_zero_but_not_noise():
@@ -262,7 +360,7 @@ class BattleOcr:
             size(screen.COST_REGION): "10",
             size(screen.KILLS_REGION): "0/7",
             size(screen.PANEL_TABS_REGION): tabs,
-            size(screen.REMAINING_REGION): remaining,
+            size(screen.REMAINING_REGIONS[0]): remaining,
         }
 
     def __call__(self, image, digits=False):
@@ -282,6 +380,40 @@ def test_remaining_deployable_count_is_read_on_battle_screens(text, remaining):
     for tabs in ("", "特性"):
         reading = ScreenReader(BattleOcr(tabs, text), elite_icons=None, role_icons=NO_ICONS).read(FRAME)
         assert reading.remaining == remaining
+
+
+class RemainingOcr:
+    """“剩余可放置角色”按裁图的上沿作答：画面右下角每一行的灰度是行号减 400，裁图左上角的灰度就是上沿减 400。"""
+
+    def __init__(self, answers):
+        self.answers = {top - 400: answer for top, answer in answers.items()}
+
+    def __call__(self, image, digits=False):
+        return Text(*self.answers.get(int(image[0, 0, 0]), ("", 0.0)))
+
+
+def remaining_frame():
+    frame = FRAME.copy()
+    frame[500:620, 1040:1280] = np.arange(100, 220, dtype=np.uint8)[:, None, None]
+    return frame
+
+
+TOPS = [region[1] for region in screen.REMAINING_REGIONS]
+
+
+@pytest.mark.parametrize(
+    ("answers", "remaining"),
+    [
+        # 字的下沿在 570：最下面的位置只裁到字的下半截，“6”读成“8”，把握低一些（111915 的 4K 版本）
+        ({TOPS[0]: ("剩余可放置角色：6", 0.97), TOPS[2]: ("剩余可放置角色.8", 0.86)}, 6),
+        # 字的下沿在 585（费用低 16 像素的布局）：上面的位置裁到别的东西，读不出数字
+        ({TOPS[0]: ("剩余可放置角", 0.90), TOPS[2]: ("剩余可放置角色：4", 0.95)}, 4),
+        ({TOPS[1]: ("剩余可放置角色：3", 0.55)}, None),
+    ],
+)
+def test_remaining_count_is_read_where_the_line_actually_is(answers, remaining):
+    reader = ScreenReader(RemainingOcr(answers), elite_icons=None, role_icons=NO_ICONS)
+    assert reader.remaining(remaining_frame()) == remaining
 
 
 # ---- 职业图标：待部署区卡片和信息面板 ----

@@ -286,8 +286,12 @@ def test_darkening_away_from_the_left_corner_or_only_for_a_moment_does_not_start
     [
         ((340, 280), True),  # 原型视频上的常见尺寸
         ((434, 432), True),  # 离镜头近的格子、选定方向以后（99560 蓝毒放在 [7,7]）
-        ((290, 438), False),  # 一样高但窄得多：不是菱形
-        ((434, 460), False),  # 超出上限
+        ((500, 460), True),  # 离镜头更近的格子：高过 440、宽过 480，形状仍是菱形
+        ((560, 480), True),
+        ((290, 438), False),  # 一样高但窄得多：竖直线条拟合出来的，不是菱形
+        ((434, 470), False),  # 高过 _TALL、比真菱形窄
+        ((560, 380), False),  # 宽过 _WIDE、扁得多：横向的特效和格子边线
+        ((690, 600), False),  # 形状像菱形，但超出上限
     ],
 )
 def test_direction_ui_size_limits(size, found):
@@ -300,6 +304,18 @@ def test_direction_ui_size_limits(size, found):
     assert (ui is not None) == found
     if found:
         assert abs(ui.center[0] - cx) < 3 and abs(ui.center[1] - cy) < 3
+
+
+@pytest.mark.parametrize(("shear", "found"), [(0.0, True), (0.4, False)])
+def test_large_diamond_must_be_symmetric(shear, found):
+    # 离镜头近的大菱形左右对称。格子边线拼出的四边形宽高比可能也对，但上下两个顶点错开得多（这里横向错开宽度的 0.35）
+    w, h = 520, 450
+    cx, cy = 640, 360
+    img = canvas()
+    corners = [(w / 2, 0), (0, -h / 2), (-w / 2, 0), (0, h / 2)]
+    quad = np.array([(cx + x + shear * y, cy + y) for x, y in corners], np.int32)
+    cv2.polylines(img, [quad], True, WHITE, 2)
+    assert (find_direction_ui(img) is not None) == found
 
 
 def test_default_range_preview_while_dragging_is_not_a_chosen_frame():

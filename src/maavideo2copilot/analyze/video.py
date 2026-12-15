@@ -139,6 +139,24 @@ class Video:
                 return
             yield index, self._normalize(frame)
 
+    def pick(self, indices: Iterable[int]) -> Iterator[tuple[int, np.ndarray]]:
+        """按帧号从小到大读取给定的几帧。从第一帧起顺序解码，中间不要的帧只解码、不裁边缩放。"""
+        wanted = sorted({i for i in indices if 0 <= i < self.frame_count})
+        if not wanted:
+            return
+        self._cap.set(cv2.CAP_PROP_POS_FRAMES, wanted[0])
+        index = wanted[0]
+        for target in wanted:
+            while index < target:
+                if not self._cap.grab():
+                    return
+                index += 1
+            ok, frame = self._cap.read()
+            if not ok:
+                return
+            index += 1
+            yield target, self._normalize(frame)
+
     def frame(self, index: int) -> np.ndarray:
         for _, frame in self.frames(index, index + 1):
             return frame

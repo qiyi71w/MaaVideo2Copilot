@@ -5,6 +5,7 @@ import os
 import statistics
 import subprocess
 import sys
+from collections import Counter
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -20,7 +21,17 @@ SAMPLES_DIR = "samples"
 # 运行 analyze：(样本, 视频, 输出目录) -> (退出码, 标准输出)
 Analyze = Callable[[Sample, Path, Path], tuple[int, str]]
 
-FIELD_LABELS = {"operator": "干员", "skill": "几技能", "location": "格子", "direction": "朝向", "order": "部署顺序"}
+FIELD_LABELS = {
+    "operator": "干员",
+    "skill": "几技能",
+    "location": "格子",
+    "direction": "朝向",
+    "order": "部署顺序",
+    "skill_action": "技能动作",
+    "retreat": "撤退",
+    "bullet_time": "子弹时间",
+    "skill_usage": "技能用法",
+}
 CATEGORY_LABELS = {
     "correct": "正确",
     "pending_hit": "待确认·候选有正确值",
@@ -66,6 +77,8 @@ def evaluate(
     no_direction_ui = 0
     direction_symmetric = 0
     unverifiable = dict.fromkeys(UNVERIFIABLE_FIELDS, 0)
+    others: dict[str, Counter[str]] = {"tool": Counter(), "reference": Counter()}
+    timing: Counter[str] = Counter()
     samples: list[dict[str, Any]] = []
     failed: list[dict[str, Any]] = []
     for n, case in enumerate(cases, 1):
@@ -90,7 +103,14 @@ def evaluate(
         else:
             draft = json.loads((out / rel / DRAFT_FILE).read_text("utf-8"))
             result = compare(
-                draft, case.reference, protocol, case.units, case.skill_less, case.sample.unverifiable, case.symmetric
+                draft,
+                case.reference,
+                protocol,
+                case.units,
+                case.skill_less,
+                case.sample.unverifiable,
+                case.symmetric,
+                case.self_triggered,
             )
             for field, counts in result["fields"].items():
                 for category, count in counts.items():
@@ -99,7 +119,13 @@ def evaluate(
             direction_symmetric += result["direction_symmetric"]
             for field, count in result["reference_unverifiable"].items():
                 unverifiable[field] += count
+            for side, counts in result["other_actions"].items():
+                others[side].update(counts)
+            timing.update(result["timing"])
             entry["pending"] = len(draft["pending"])
+            # 待确认项占动作数的比例：动作数是草稿里的全部动作。
+            entry["action_count"] = len(draft["copilot"]["actions"])
+            entry["pending_ratio"] = entry["pending"] / entry["action_count"] if entry["action_count"] else None
             entry["resources"] = draft["resources"]
             entry.update(result)
         samples.append(entry)
@@ -112,6 +138,8 @@ def evaluate(
         "direction_not_compared": no_direction_ui,
         "direction_symmetric": direction_symmetric,
         "reference_unverifiable": unverifiable,
+        "other_actions": {side: dict(sorted(counts.items())) for side, counts in others.items()},
+        "timing": dict(timing),
         "silent_errors": silent,
         "zero_silent_errors": not failed and silent == 0,
     }
@@ -147,6 +175,25 @@ def summary_lines(result: dict[str, Any]) -> list[str]:
         lines.append(
             f"每个对局的待确认项：最少 {min(pending)}，中位数 {statistics.median(pending):g}，"
             f"最多 {max(pending)}，共 {sum(pending)}"
+        )
+    ratios = [s["pending_ratio"] for s in samples if s.get("pending_ratio") is not None]
+    if ratios:
+        lines.append(
+            f"每个对局待确认项占动作数的比例：最少 {min(ratios):.0%}，中位数 {statistics.median(ratios):.0%}，"
+            f"最多 {max(ratios):.0%}"
+        )
+        for s in samples:
+            if s.get("pending_ratio") is not None:
+                lines.append(f"  {s['id']}：{s['pending']}/{s['action_count']}（{s['pending_ratio']:.0%}）")
+    for side, label in (("tool", "草稿"), ("reference", "人写作业")):
+        if result["other_actions"][side]:
+            listed = "，".join(f"{kind} {n} 个" for kind, n in result["other_actions"][side].items())
+            lines.append(f"不参与对应的其他动作（{label}）：{listed}")
+    if result["timing"].get("matched"):
+        t = result["timing"]
+        lines.append(
+            f"对应上的动作 {t['matched']} 个，其中即时和择时写法不同的 {t['immediate_vs_timed']} 个，"
+            f"技能和撤退与部署之间的先后不同的 {t['reordered']} 个（只记录，不计分）"
         )
     lines.append(f"资源版本：MAA {result['resources']['maa']}，游戏数据 {result['resources']['gamedata']}")
     for f in failed:

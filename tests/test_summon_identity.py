@@ -1,5 +1,9 @@
 """召唤物与关卡装置的身份和草稿写法：合成的面板读数、部署时的画面读数（DeploySignals）和游戏数据。"""
 
+import os
+import subprocess
+import sys
+
 import pytest
 
 from maavideo2copilot.analyze.identity import NO_SIGNALS, Identifier
@@ -337,3 +341,38 @@ def test_screen_readings_outweigh_a_roster_without_the_operator():
     assert Flag.NOT_IN_ROSTER in operator.flags(("凯尔希",))
     summon = identify("Mon3tr", signals=DeploySignals(cost_drop=10, summon_panel=True), roster=("凯尔希",))
     assert kinds(summon) == [SUMMON]
+
+
+TIED_NAMES = """
+from maavideo2copilot.analyze.identity import Identifier
+from maavideo2copilot.analyze.ocr import Text
+from maavideo2copilot.analyze.screen import PanelText
+from maavideo2copilot.observation import Unit, UnitKind
+
+class NoOperators:
+    def operator_names(self):
+        return []
+
+    def operators(self, name):
+        return []
+
+units = [Unit(n, UnitKind.SUMMON, (3,)) for n in ("棋子甲", "棋子乙", "棋子丙", "棋子丁")]
+panel = [PanelText(Text("棋子", 0.99), None, 60, ())]
+print(",".join(c.value for c in Identifier(NoOperators()).identify(panel, True, units).name))
+"""
+
+
+def test_tied_name_candidates_keep_the_unit_order_under_any_hash_seed():
+    # 读到的文字和几个召唤物名字的相似度完全相同：候选的先后跟着候选单位的先后，不随字符串哈希的种子变
+    orders = {
+        subprocess.run(
+            [sys.executable, "-c", TIED_NAMES],
+            env={**os.environ, "PYTHONHASHSEED": str(seed)},
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=True,
+        ).stdout.strip()
+        for seed in range(6)
+    }
+    assert orders == {"棋子甲,棋子乙,棋子丙,棋子丁"}

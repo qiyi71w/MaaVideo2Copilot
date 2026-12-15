@@ -23,6 +23,7 @@ from maavideo2copilot.draft.format import (
     HintJSON,
     PendingJSON,
     ResourcesJSON,
+    UnitEventJSON,
 )
 from maavideo2copilot.observation import (
     CameraMove,
@@ -30,9 +31,13 @@ from maavideo2copilot.observation import (
     DeployEvent,
     DeploymentObservation,
     Direction,
+    Doubt,
     Evidence,
     Flag,
     PossibleCut,
+    ReleaseBasis,
+    SkillEvent,
+    SkillTrigger,
     Source,
     UnitKind,
 )
@@ -71,10 +76,16 @@ FREE_DIRECTION = Direction.RIGHT  # 朝向不影响执行、又没有朝向候�
 
 TOOL_MARK = "由工具生成（MaaVideo2Copilot）"
 REDEPLOY_REASON = "同一名干员离场后再次部署；里程碑 1 不生成撤退动作"
-UNCONFIRMED_REASON = (
-    "拖卡界面和费用骤降都有，但检测器没有在格子上看到单位，待部署区的卡片和“剩余可放置角色”也没有看出变化，"
-    "不能确定这次真的部署了；对照证据图和视频决定保留还是删除"
-)
+# 部署没有确认的原因，按实际的否定线索写（DeployEvent.doubts）；结尾都接 UNCONFIRMED_TAIL
+DOUBT_REASONS = {
+    Doubt.NO_SIGNAL: (
+        "拖卡界面和费用骤降都有，但检测器没有在格子上看到单位，待部署区的卡片和“剩余可放置角色”也没有看出变化"
+    ),
+    Doubt.REMAINING_UP: "拖卡界面和费用骤降都有，但“剩余可放置角色”加了 1，部署不会让它增加，待部署区的卡片也没有看出变化",
+    Doubt.PREPLACED_NAME: "面板上的名字既是可部署的单位、又是本关预先摆在地图上的装置，分不清这次是部署还是点开了预置的装置",
+    Doubt.PREPLACED_TILE: "面板上的名字没读出，菱形中心落在本关预置装置的格子上，又没有别的线索，分不清这次是部署还是点开了装置",
+}
+UNCONFIRMED_TAIL = "不能确定这次真的部署了；对照证据图和视频决定保留还是删除"
 NOT_IN_ROSTER_REASON = "识别出的干员不在编队名单内"
 KIND_NAMES = {UnitKind.OPERATOR: "干员", UnitKind.SUMMON: "召唤物", UnitKind.DEVICE: "关卡装置"}
 NO_DIRECTION = "None"  # 作业协议里“无”朝向的写法；部署动作必须带朝向
@@ -87,7 +98,17 @@ CATEGORY_UNIT_DIRECTION_REASON = (
 )
 CATEGORY_DEVICE_DIRECTION_REASON = '是攻击范围不随朝向变化的召唤物或关卡装置时填 "None"'
 OPENING_SPEED_REASON = "视频开局时已经是 2 倍速，切到 2 倍速的那次操作不在对局内；MAA 开局是 1 倍速，这里补一个倍速动作"
-SKILL_USAGE_REASON = "里程碑 1 不判断技能用法；可选 0 不自动使用、1 好了就用、2 使用 X 次、3 自动判断使用时机"
+USAGE_CHOICES = "可选 0 不自动使用、1 好了就用、2 好了就用、有次数限制（skill_times，默认 1 次）、3 自动判断使用时机"
+SKILL_UNREAD_REASON = "这名干员头顶的技能就绪标记大半时间在画面外或被界面挡住，看不出放过几次技能"
+SKILL_UNSURE_REASON = "点开这名干员时技能是就绪的，但之后就绪标记还在（技能还有充能），看不出那次放没放技能"
+SKILL_VANISHED_REASON = (
+    "这名干员头顶的技能就绪标记消失了，但没有看到点开它、技能生效或费用跳升的画面：单位还在场上的按放了一次技能算，"
+    "看不出单位还在不在的没有算"
+)
+SKILL_AGAIN_REASON = (
+    "这名干员放过技能以后，头顶又换成了技能生效的标记，但没有看到点开它：可能是作者又放了一次（按放了算），"
+    "也可能是技能自己又生效了"
+)
 CUT_REASON = (
     "这里可能剪掉了一段视频，可能少了动作；技能和召唤物爆炸也会这样，工具还分不出来。对照前后画面和视频："
     '没有漏掉动作时选 "none_missing"；漏掉了动作时，把它们按作业里动作的写法依次写进这一项的 actions，再选 "inserted"'
@@ -265,6 +286,7 @@ def compile_draft(
     unsure_at: set[int] = set()  # 类别未定的部署动作的下标
     deployed: set[str] = set()
     unit_names = {u.name for u in obs.units}
+    position: dict[int, int] = {}  # 部署事件（id）-> 它的动作下标
     for index, (_, _, action, items, event) in enumerate(timeline):
         actions.append(action)
         evidence.append(_evidence(items))
@@ -342,10 +364,11 @@ def compile_draft(
             action["direction"] = NO_DIRECTION  # 召唤物和关卡装置部署时没有朝向选择界面
         operations = [
             *([REDEPLOY_REASON] if Flag.REDEPLOY in event.flags else []),
-            *([UNCONFIRMED_REASON] if Flag.UNCONFIRMED in event.flags else []),
+            *([_unconfirmed_reason(event)] if Flag.UNCONFIRMED in event.flags else []),
         ]
         if operations:
             b.operation(where, "；".join(operations), event.evidence)
+        position[id(event)] = index
         maybe_operator = kind == UnitKind.OPERATOR or unsure and any(c.value == UnitKind.OPERATOR for c in event.kind)
         if name is not None and maybe_operator:
             # 类别未定、没有确认信号的部署不占“确定的首次部署”：几技能的证据换成之后确定的那一次
@@ -362,13 +385,55 @@ def compile_draft(
 
     opers = []
     for i, (name, event) in enumerate(first_deploy.items()):
-        skill = b.field(f"/opers/{i}/skill", event.skill, event.evidence, thresholds.skill)
+        mine = [
+            d
+            for d, e in enumerate(obs.deployments)
+            if id(e) in position and actions[position[id(e)]].get("name") == name
+        ]
+        manual = [e for e in obs.skill_events if e.deploy in mine and e.trigger == SkillTrigger.MANUAL]
+        released = sum(e.released is not None for e in manual)
+        # 几技能已定、这个技能是自动触发或被动的：MAA 不用去点它，技能用法写 0，看不看得到就绪标记都不影响
+        triggers = {s.number: s.trigger for s in event.skills}
+        settled = event.skill and not uncertainty(event.skill, thresholds.skill)
+        not_pressed = settled and triggers.get(_ranked(event.skill)[0].value) in (
+            SkillTrigger.AUTO,
+            SkillTrigger.PASSIVE,
+        )
+        doubts = (
+            []
+            if not_pressed
+            else [
+                *([SKILL_UNREAD_REASON] if any(d in obs.skill_unread for d in mine) else []),
+                *(
+                    [SKILL_UNSURE_REASON]
+                    if any(e.unsure and e.basis in (None, ReleaseBasis.SELECT) for e in manual)
+                    else []
+                ),
+                *([SKILL_VANISHED_REASON] if any(e.basis == ReleaseBasis.VANISHED for e in manual) else []),
+                *([SKILL_AGAIN_REASON] if any(e.unsure and e.basis == ReleaseBasis.ACTIVE for e in manual) else []),
+            ]
+        )
+        quiet = not released and not doubts and _skill_free(event, unsure_at, position, thresholds)
+        if quiet and uncertainty(event.skill, thresholds.skill):
+            # 整局没放过技能，各技能都是手动触发、没有被动：带哪个技能都不影响执行，取最可能的，不问
+            skill = _json_value(_ranked(event.skill)[0].value) if event.skill else min(s.number for s in event.skills)
+        else:
+            skill = b.field(f"/opers/{i}/skill", event.skill, event.evidence, thresholds.skill)
         if skill == 0:
             # 没有技能的干员：几技能和技能用法都写 0（协议的默认值），不列待确认项
             opers.append({"name": name, "skill": 0, "skill_usage": 0, GENERATED: True})
             continue
-        b.add(f"/opers/{i}/skill_usage", FIELD, [SKILL_USAGE_REASON], [], event.evidence)
-        opers.append({"name": name, "skill": skill, "skill_usage": None, GENERATED: True})
+        # 每次释放都按即时处理：放过多次写好了就用，只放过一次写好了就用仅一次，没放过写不自动（自动触发的技能没有
+        # 就绪标记，也算没放过：MAA 不用去点它）
+        usage, times = (1, None) if released >= 2 else (2, 1) if released == 1 else (0, None)
+        entry: dict[str, Any] = {"name": name, "skill": skill, "skill_usage": usage}
+        if times is not None:
+            entry["skill_times"] = times
+        if doubts:
+            reason = [*doubts, f"按看到的 {released} 次释放填的是 {usage}", USAGE_CHOICES]
+            choices: list[CandidateJSON] = [{"value": v, "confidence": None} for v in dict.fromkeys((usage, 0, 1, 2))]
+            b.add(f"/opers/{i}/skill_usage", FIELD, reason, choices, event.evidence)
+        opers.append({**entry, GENERATED: True})
 
     actions.append({"type": "SkillDaemon"})
     evidence.append(_evidence((obs.battle_end,)))
@@ -399,6 +464,7 @@ def compile_draft(
         "evidence": evidence,
         "unit_kinds": unit_kinds,
         "hints": _all_hints(timeline, actions, unit_kinds, unsure_at, obs),
+        "unit_events": _unit_events(obs, timeline, position, actions),
     }
 
 
@@ -438,6 +504,102 @@ def _camera_hint(position: int, move: CameraMove, deploys_after: bool) -> HintJS
         "message": f"这里镜头移动了{kills}。{CAMERA_MOVE_HINT}{after}",
         "evidence": _evidence(move.evidence),
     }
+
+
+def _unconfirmed_reason(event: DeployEvent) -> str:
+    """部署未确认的待确认原因：按实际的否定线索写（DeployEvent.doubts）。"""
+    doubts = [DOUBT_REASONS[d] for d in Doubt if d in event.doubts] or [DOUBT_REASONS[Doubt.NO_SIGNAL]]
+    return "；".join([*doubts, UNCONFIRMED_TAIL])
+
+
+def _skill_free(event: DeployEvent, unsure_at: set[int], position: dict[int, int], thresholds: Thresholds) -> bool:
+    """这名干员带哪个技能都不影响执行（判定顺序第 4 步）：名字和类别都定了，可能的各技能（各形态的全部技能，不只是
+    暂定的那个）都是手动触发、也没有被动。调用方另外要求整局没放过技能。"""
+    return (
+        bool(event.skills)
+        and all(s.trigger == SkillTrigger.MANUAL and not s.passive_effect for s in event.skills)
+        and not uncertainty(event.name, thresholds.name)
+        and Flag.NOT_IN_ROSTER not in event.flags
+        and position.get(id(event)) not in unsure_at
+    )
+
+
+def _skill_message(event: SkillEvent) -> str:
+    cost = "；这个技能会直接给部署费用" if event.gives_cost else ""
+    if event.trigger == SkillTrigger.AUTO:
+        return f"技能自动触发：技能点满以后自己释放，画面上没有就绪标记，读不出释放时刻{cost}"
+    if event.basis == ReleaseBasis.VANISHED:
+        if event.released is not None:
+            return f"可能释放了技能：就绪标记消失时单位还在场上，但没有看到点开它或技能生效的画面，要核对{cost}"
+        return f"看不出放没放技能：就绪标记消失了，没有看到点开或技能生效的画面，也看不出单位还在不在场上{cost}"
+    if event.unsure and event.basis == ReleaseBasis.ACTIVE:
+        return f"可能又放了一次技能：头顶又换成技能生效的标记，但没有看到点开这名单位，也可能是技能自己又生效了{cost}"
+    if event.unsure:
+        return f"点开这名单位时技能是就绪的，之后就绪标记还在（技能还有充能），看不出放没放技能{cost}"
+    if event.basis == ReleaseBasis.COST:
+        return "释放技能：作者点开这名单位以后部署费用随即跳升（这个技能会直接给部署费用）"
+    if event.basis == ReleaseBasis.ACTIVE and event.select is None:
+        return f"释放技能：头顶的就绪标记消失以后换成技能生效的标记（没有扫描到点开这名单位的画面）{cost}"
+    if event.released is not None:
+        return f"释放技能：头顶出现就绪标记以后，作者点开这名单位、点了技能按钮{cost}"
+    return f"技能就绪，没有释放{cost}"
+
+
+def _unit_events(
+    obs: DeploymentObservation,
+    timeline: list[tuple[float, int, dict[str, Any], tuple[Evidence, ...], DeployEvent | None]],
+    position: dict[int, int],
+    actions: list[dict[str, Any]],
+) -> list[UnitEventJSON]:
+    """动作时间线上的点选和技能事件（不写进作业）。pointer 指向事件之后的第一个动作之前（同 /actions/N 的核对型
+    待确认项），unit 指向这名单位的部署动作。释放技能的那次点选并进技能事件，不单列。"""
+    deploy_action = {d: position[id(e)] for d, e in enumerate(obs.deployments) if id(e) in position}
+
+    def at(t: float) -> str:
+        return f"/actions/{sum(1 for item in timeline if item[0] <= t)}"
+
+    def unit(d: int | None) -> str | None:
+        return f"/actions/{deploy_action[d]}" if d in deploy_action else None
+
+    used = {e.select for e in obs.skill_events if e.select is not None}
+    rows: list[tuple[float, UnitEventJSON]] = []
+    for k, s in enumerate(obs.selects):
+        if k in used:
+            continue
+        item: UnitEventJSON = {
+            "id": "",
+            "kind": "select",
+            "pointer": at(s.start),
+            "unit": unit(s.deploy),
+            "video_time": s.start,
+            "ready": None,
+            "released": None,
+            "trigger": None,
+            "gives_cost": None,
+            "message": "点开了这名场上单位，没有放技能",
+            "evidence": _evidence(s.evidence),
+        }
+        rows.append((s.start, item))
+    for e in obs.skill_events:
+        t = e.released if e.released is not None else e.ready_start if e.ready_start is not None else 0.0
+        item = {
+            "id": "",
+            "kind": "skill",
+            "pointer": at(t),
+            "unit": unit(e.deploy),
+            "video_time": t,
+            "ready": [e.ready_start, e.ready_end] if e.trigger == SkillTrigger.MANUAL else None,
+            "released": e.released,
+            "trigger": e.trigger.value,
+            "gives_cost": e.gives_cost,
+            "message": _skill_message(e),
+            "evidence": _evidence(e.evidence),
+        }
+        rows.append((t, item))
+    rows.sort(key=lambda row: row[0])
+    for n, (_, item) in enumerate(rows, 1):
+        item["id"] = f"e{n}"
+    return [item for _, item in rows]
 
 
 def _hints(

@@ -22,6 +22,7 @@ from maavideo2copilot.analyze.pipeline import stage_devices, summons_of
 from maavideo2copilot.analyze.screen import Card, PanelText, Reading, Screen
 from maavideo2copilot.analyze.video import UnsupportedVideo
 from maavideo2copilot.draft import DraftRejected, compile_draft, finalize_draft, load_protocol
+from maavideo2copilot.draft.compiler import DOUBT_REASONS
 from maavideo2copilot.draft.finalize import copilot_units, skill_less_operators
 from maavideo2copilot.draft.format import ACTION, CATEGORY, FIELD
 from maavideo2copilot.evaluate.compare import NOT_COMPARED, compare, reference_deploys
@@ -32,6 +33,7 @@ from maavideo2copilot.observation import (
     DifficultyBasis,
     DifficultyDecision,
     Direction,
+    Doubt,
     Estimate,
     Evidence,
     Flag,
@@ -596,6 +598,11 @@ class AnalyzedVideo:
         for i in range(max(0, start), min(stop, self.frame_count)):
             yield i, self.frame(i)
 
+    def pick(self, indices):
+        for i in sorted(set(indices)):
+            if 0 <= i < self.frame_count:
+                yield i, self.frame(i)
+
     def scan(self, step):
         for i in range(0, self.frame_count, step):
             yield i, self.frame(i), 12.0 if i == DROPPED else (1.5, 2.5, 2.0)[i // step % 3]
@@ -645,6 +652,7 @@ def fake_models(res, monkeypatch, reader):
     monkeypatch.setattr(pipeline, "RoleIcons", lambda *args: None)
     monkeypatch.setattr(pipeline, "ScreenReader", lambda *args: reader)
     monkeypatch.setattr(pipeline, "OperatorDetector", lambda *args: lambda img: [])
+    monkeypatch.setattr(pipeline, "SkillReadyClassifier", lambda *args: lambda img, boxes: [None] * len(boxes))
 
 
 def analyze_device_deploy(res, tmp_path, monkeypatch, placed):
@@ -659,9 +667,27 @@ def test_fast_device_drag_is_not_rejected_by_admission_before_deploys_are_found(
     assert [(a["name"], a["direction"]) for a in deploys] == [("障碍物", "None")]
     assert "device" in draft["unit_kinds"]
     assert not [p for p in draft["pending"] if p["kind"] == "review"]
-    # 同样的画面，待部署区看不出变化：读数里没有任何部署的迹象，费用变少加画面突变按跳剪拒收
+    # 同样的画面，待部署区看不出变化：扫描帧之间的第 65 帧是拖卡界面，准入逐帧补看后不按跳剪拒收；部署识别照样找到
+    # 这次拖卡，没有确认信号，保留部署并列为操作型待确认项
+    draft = analyze_device_deploy(res, tmp_path / "unconfirmed", monkeypatch, Card("drone", 5, 3, False))
+    deploys = [a for a in draft["copilot"]["actions"] if a["type"] == "Deploy"]
+    assert [(a["name"], a["direction"]) for a in deploys] == [("障碍物", "None")]
+    (item,) = [p for p in draft["pending"] if p["kind"] == ACTION]
+    assert item["pointer"] == f"/actions/{draft['copilot']['actions'].index(deploys[0])}"
+    assert item["reason"].startswith(DOUBT_REASONS[Doubt.NO_SIGNAL])
+    assert [c["value"] for c in item["candidates"]] == ["keep", "delete"]
+
+
+def test_cut_without_any_panel_between_scanned_frames_is_still_rejected(res, tmp_path, monkeypatch):
+    """同样的突变和费用变少，扫描帧之间也没有拖卡界面（真正的剪辑）：仍按跳剪拒收。"""
+
+    class CutReader(AnalyzedReader):
+        def side_panel(self, img):
+            return False
+
+    fake_models(res, monkeypatch, CutReader(Card("drone", 5, 3, False)))
     with pytest.raises(UnsupportedVideo, match="费用从 20 变成 15，读数里却没有拖卡界面"):
-        analyze_device_deploy(res, tmp_path / "unconfirmed", monkeypatch, Card("drone", 5, 3, False))
+        pipeline.analyze(AnalyzedVideo(), tmp_path, Source("device.mp4"), res)
 
 
 # ---- 最终评审修复轮 ----

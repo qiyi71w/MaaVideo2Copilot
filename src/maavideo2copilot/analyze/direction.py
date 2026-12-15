@@ -224,6 +224,27 @@ def _range_direction(scores: Mapping[Direction, float], thresholds: DirectionThr
     return ranked[0]
 
 
+def highlight_direction(
+    frames: Sequence[np.ndarray],
+    tile: Tile,
+    side: Mapping[Tile, tuple[float, float]],
+    ranges: Sequence[Sequence[Offset]],
+    thresholds: DirectionThresholds = DEFAULT_DIRECTION_THRESHOLDS,
+) -> Direction | None:
+    """点开场上干员时，攻击范围高亮（橙色斜纹）给出的朝向。点选时没有干净的参考帧，每帧直接统计橙色（参考帧取全黑），
+    按 range_scores 的办法给四个方向打分：只有朝别的方向才覆盖的格子上的橙色要减掉，背景里大片的橙色因此大体抵消。
+    至少两帧各自给出了方向、多数帧给的方向和各帧平均分给的方向一致，才给出这个方向；否则为 None。"""
+    if len(frames) < 2 or not ranges:
+        return None
+    black = np.zeros_like(frames[0])
+    scores = [range_scores(frame, black, tile, side, ranges, thresholds) for frame in frames]
+    each = [d for s in scores if (d := _range_direction(s, thresholds)) is not None]
+    overall = _range_direction({d: float(np.mean([s[d] for s in scores])) for d in DIRECTIONS}, thresholds)
+    if overall is None or len(each) < 2 or each.count(overall) * 2 <= len(scores):
+        return None
+    return overall
+
+
 @dataclass(frozen=True)
 class DirectionJudgement:
     candidates: tuple[Candidate[Direction], ...]

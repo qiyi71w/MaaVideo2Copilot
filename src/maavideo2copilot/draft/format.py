@@ -75,6 +75,22 @@ class HintJSON(TypedDict):
     evidence: NotRequired[list[EvidenceJSON]]  # 只有镜头移动的提示有：移动前后的画面
 
 
+class UnitEventJSON(TypedDict):
+    """动作时间线上的点选场上单位和技能事件，供报告显示。不写进作业。"""
+
+    id: str  # 如 e1
+    kind: Literal["select", "skill"]  # 点选场上单位（没有放技能）；技能（就绪、释放或自动触发）
+    pointer: str  # 事件之后的第一个动作之前（/actions/N，同核对型待确认项）
+    unit: str | None  # 这名单位的部署动作（/actions/M）
+    video_time: float  # 释放时刻；没有释放时是就绪标记出现或点选开始的时刻
+    ready: list[float | None] | None  # 手动技能：就绪标记出现和消失的时刻（消失读不到时为 null）
+    released: float | None  # 释放时刻
+    trigger: str | None  # 技能的触发方式："manual" 手动、"auto" 自动；点选为 null
+    gives_cost: bool | None  # 技能会不会直接给部署费用；不知道时为 null
+    message: str
+    evidence: list[EvidenceJSON]
+
+
 class ResourcesJSON(TypedDict):
     maa: str  # 完整提交 SHA
     gamedata: str
@@ -91,3 +107,4 @@ class DraftJSON(TypedDict):
     evidence: list[list[EvidenceJSON]]  # 下标与 copilot.actions 的原始下标一致
     unit_kinds: list[str | None]  # 每个动作部署的单位类别（UnitKind 的取值），不是部署动作时为 None；下标同上
     hints: list[HintJSON]  # 提示列表
+    unit_events: list[UnitEventJSON]  # 点选和技能事件
