@@ -94,8 +94,9 @@ def marker_boxes(center: tuple[float, float]) -> tuple[Region, Region]:
 
 
 def merge_marker_reads(main: str | None, low: str | None) -> str | None:
-    """两处裁图的读数合成一次读数：有一处读到就绪就是就绪，否则取 MAA 位置的读数（深色标记按 MAA 的位置读得准）。"""
-    return READY if READY in (main, low) else main
+    """两处裁图的读数合成一次读数：有一处读到就绪就是就绪，否则取 MAA 位置的读数（深色标记按 MAA 的位置读得准）；
+    MAA 的位置读不到（例如上沿压着顶部击杀数一栏）时取往下一处的读数，不然放过技能以后标记不在也读不出来。"""
+    return READY if READY in (main, low) else main if main is not None else low
 
 
 def overlaps(a: Region, b: Region) -> bool:

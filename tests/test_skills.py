@@ -701,8 +701,9 @@ def test_one_release_is_not_counted_for_two_ready_spans():
 def test_a_marker_sitting_lower_than_maa_crops_still_counts_as_ready():
     # 稀音那样：MAA 的位置只裁到标记上沿（读成没有），往下一点的裁图读到就绪
     assert merge_marker_reads(IDLE, READY) == READY
-    # 深色标记、读不到都按 MAA 的位置
-    assert merge_marker_reads(ACTIVE, IDLE) == ACTIVE and merge_marker_reads(None, IDLE) is None
+    # 深色标记按 MAA 的位置；MAA 的位置读不到（娜仁图亚那样上沿压着顶部一栏）时取往下一处
+    assert merge_marker_reads(ACTIVE, IDLE) == ACTIVE and merge_marker_reads(IDLE, None) == IDLE
+    assert merge_marker_reads(None, IDLE) == IDLE and merge_marker_reads(None, None) is None
 
 
 def test_later_runs_of_the_effect_without_a_ready_marker_are_not_new_releases():
