@@ -49,6 +49,7 @@ from maavideo2copilot.analyze.screen import (
     ToughEmblem,
     leading,
     vote,
+    without_lost_signs,
 )
 from maavideo2copilot.analyze.skills import (
     SkillReadyClassifier,
@@ -122,7 +123,8 @@ def _progress(message: str) -> None:
 
 
 def scan(video: Video, reader: ScreenReader) -> list[Scanned]:
-    """低帧率扫描全片，判定每帧的画面状态并读出 HUD 和关卡标题，费用的读取位置按对局选（见 by_battle_cost_position）。
+    """低帧率扫描全片，判定每帧的画面状态并读出 HUD 和关卡标题，费用的读取位置按对局选（见 by_battle_cost_position），
+    没读出负号的费用读数按读不出处理（见 without_lost_signs，画面状态不变）。
     战斗画面上也读标题：连续几关剪在一起时，下一关的开场标题会直接叠在战斗画面上（见 admission.split_battles）。"""
     step = max(1, round(video.fps / SCAN_FPS))
     result = []
@@ -133,7 +135,12 @@ def scan(video: Video, reader: ScreenReader) -> list[Scanned]:
         result.append(Scanned(index, video.time(index), reading, change, thumb))
         if n % 100 == 0:
             _progress(f"扫描画面 {n}/{total}")
-    return by_battle_cost_position(result)
+    samples = by_battle_cost_position(result)
+    costs = without_lost_signs([s.reading.cost for s in samples])
+    return [
+        s if cost == s.reading.cost else replace(s, reading=replace(s.reading, cost=cost))
+        for s, cost in zip(samples, costs, strict=True)
+    ]
 
 
 def by_battle_cost_position(samples: Sequence[Scanned]) -> list[Scanned]:

@@ -6,12 +6,20 @@ import cv2
 import numpy as np
 import pytest
 
-from maavideo2copilot.analyze import screen
+from maavideo2copilot.analyze import ocr, screen
 from maavideo2copilot.analyze.admission import admit, split_battles
-from maavideo2copilot.analyze.deploy import Sample, find_cost_drops
-from maavideo2copilot.analyze.ocr import Text, decode
+from maavideo2copilot.analyze.deploy import Sample, card_change, find_cost_drops
+from maavideo2copilot.analyze.ocr import Text, decode, decode_number
 from maavideo2copilot.analyze.pipeline import admission_frames, scan
-from maavideo2copilot.analyze.screen import BATTLE_SCREENS, DRONE, Card, RoleIcons, Screen, ScreenReader
+from maavideo2copilot.analyze.screen import (
+    BATTLE_SCREENS,
+    DRONE,
+    Card,
+    RoleIcons,
+    Screen,
+    ScreenReader,
+    without_lost_signs,
+)
 from maavideo2copilot.analyze.video import UnsupportedVideo
 
 
@@ -266,6 +274,152 @@ def test_digit_only_decoding_reads_a_lone_zero_but_not_noise():
     assert decode(noise, chars, [1, 4]).score < 0.5
 
 
+# ---- 负数费用 ----
+
+NUMBER_CHARS = ["", "-", "5", "1"]  # 空白、负号和两个数字
+BLANK = [0.97, 0.01, 0.01, 0.01]
+FIVE = [0.01, 0.0, 0.99, 0.0]
+
+
+def number(minus_step):
+    return decode_number(np.array([BLANK, minus_step, BLANK, FIVE, BLANK]), NUMBER_CHARS, [2, 3], 1)
+
+
+def test_a_minus_sign_right_before_the_digits_is_read():
+    assert number([0.02, 0.97, 0.0, 0.01]).text == "-5"
+    assert number(BLANK).text == "5"
+
+
+def test_a_faint_dash_before_the_digits_is_not_a_minus_sign():
+    # 背景纹理、UI 线条读成负号时把握不高：只认负号很有把握的
+    faint = number([0.4, 0.6, 0.0, 0.0])
+    assert (faint.text, faint.score) == ("5", 0.99)
+
+
+def test_a_minus_sign_that_the_digits_disagree_with_is_unreadable():
+    # 只认数字时这一步读成“1”（“15”），允许负号时读成“-5”：读不出符号，按读不出处理
+    disagree = number([0.02, 0.93, 0.0, 0.05])
+    assert decode(np.array([BLANK, [0.02, 0.93, 0.0, 0.05], BLANK, FIVE, BLANK]), NUMBER_CHARS, [2, 3]).text == "15"
+    assert disagree.score == 0.0
+
+
+def test_a_negative_cost_is_read_as_a_negative_number():
+    # 110189：伊内丝放下后费用栏显示“−5”
+    ocr = CostOcr({UPPER: ("-5", 0.99), LOWER: ("", 0.0)})
+    reading = ScreenReader(ocr, elite_icons=None, role_icons=NO_ICONS).read(rows_frame())
+    assert (reading.screen, reading.cost) == (Screen.BATTLE, -5)
+
+
+def costs_script(*values):
+    """开场转场之后的战斗画面：常见位置的费用依次读成 values，低一些的位置读不出，击杀数一直是 0/7。"""
+    return OPENING + [{UPPER: (v, 0.99), "kills": "0/7"} for v in values]
+
+
+def battle_drops(samples, battle):
+    return find_cost_drops(
+        [
+            Sample(s.index, s.time, s.reading.screen, s.reading.cost)
+            for s in samples[battle.first : battle.end + 1]
+            if s.reading.screen in BATTLE_SCREENS
+        ]
+    )
+
+
+# 110189：费用 4 时放下伊内丝，费用降到 −5；撤下她返还 4 点，回到 −1；之后自然回费到 −1、0、1、2
+INES = ["4"] * 5 + ["-5"] * 5 + ["-1"] * 3 + ["0"] * 3 + ["1"] * 3 + ["2"] * 3
+
+
+def test_negative_to_negative_and_negative_to_positive_changes_are_not_cost_drops():
+    samples, (battle,) = scanned(costs_script(*INES))
+    assert [(d.before.cost, d.after.cost) for d in battle_drops(samples, battle)] == [(4, -5)]
+
+
+def test_the_refund_on_a_negative_cost_matches_half_of_the_signed_drop():
+    samples, (battle,) = scanned(costs_script(*INES))
+    (drop,) = battle_drops(samples, battle)
+    assert drop.amount == 9
+    refund = next(s.reading.cost for s in samples if s.index > drop.after.index and s.reading.cost != -5) - (-5)
+    assert refund == drop.amount // 2
+
+
+def test_a_reading_that_lost_its_minus_sign_is_unreadable():
+    # 伊内丝放下后有一帧没读出负号：“5”夹在 −5 之间，不能让骤降当成没有持续的误读
+    samples, (battle,) = scanned(costs_script(*(["4"] * 5 + ["-5", "5", "-5", "-5", "-5"] + ["-1"] * 5)))
+    lost = samples[len(OPENING) + 6]
+    assert (lost.reading.screen, lost.reading.cost) == (Screen.BATTLE, None)
+    assert [(d.before.cost, d.after.cost) for d in battle_drops(samples, battle)] == [(4, -5)]
+
+
+@pytest.mark.parametrize(
+    ("costs", "kept"),
+    [
+        ([-5, 5, -1], [-5, None, -1]),
+        ([-5, 3, 3, -1], [-5, 3, 3, -1]),  # 连续两次正数：费用真的回到了正数
+        ([-1, 0, 1, -8], [-1, 0, 1, -8]),  # 读到了 0：费用真的回到过正数，之后又部署了一次
+        ([-5, 7, -5], [-5, 7, -5]),  # 添上负号也接不上前后，是别的误读，交给骤降的误读规则
+        ([4, 5, -5], [4, 5, -5]),  # 一边不是负数，不算夹在中间
+        ([-5, None, 5, None, -5], [-5, None, 5, None, -5]),  # 隔着读不出的帧，不算紧挨
+    ],
+)
+def test_only_an_isolated_positive_reading_between_negative_ones_loses_its_value(costs, kept):
+    assert without_lost_signs(costs) == kept
+
+
+def test_a_real_jump_from_negative_to_positive_keeps_the_positive_readings():
+    # 费用从 −5 真的涨到 3（例如关卡机制给费），两帧以后部署降到 −1：保留 3，降幅 4
+    samples, (battle,) = scanned(costs_script(*(["-5"] * 5 + ["3"] * 2 + ["-1"] * 5)))
+    assert [(d.before.cost, d.after.cost, d.amount) for d in battle_drops(samples, battle)] == [(3, -1, 4)]
+
+
+def test_a_battle_after_one_that_ended_with_a_negative_cost_is_read_as_if_alone():
+    second = [{"title": "1-7"}] * 2 + [{UPPER: (v, 0.99), "kills": "0/7"} for v in ["4"] * 5 + ["-5"] * 5]
+    samples, (_, battle) = scanned(costs_script(*(["3"] * 10 + ["-1"] * 10)) + [{}] * 10 + second)
+    assert [(d.before.cost, d.after.cost, d.amount) for d in battle_drops(samples, battle)] == [(4, -5, 9)]
+
+
+class ChangeVideo(ScriptVideo):
+    """剧本里可以写这一帧的整体差异分数（"change"），没写的是正常画面的 2.0。"""
+
+    def scan(self, step):
+        for i, now in enumerate(self.script):
+            self.ocr.now = now
+            yield i, rows_frame(), now.get("change", 2.0)
+
+
+def test_a_jump_cut_from_a_negative_to_a_positive_cost_is_rejected():
+    # 画面整体突变的同时费用从 −5 变成 3，击杀数不变，附近没有暂停和拖卡：费用这条强依据仍然起作用
+    script = costs_script(*(["-5"] * 25 + ["3"] * 16 + ["-1"] * 10))
+    script[len(OPENING) + 25] = {**script[len(OPENING) + 25], "change": 12.0}
+    fake = ScriptOcr()
+    samples = scan(ChangeVideo(fake, script), ScreenReader(fake, elite_icons=None, role_icons=NO_ICONS))
+    with pytest.raises(UnsupportedVideo, match="费用从 -5 变成 3"):
+        admit(admission_frames(samples), lambda k: 0)
+
+
+LINE_CHARS = ["", "-", "5", "1", "一"]  # 空白、负号、两个数字和别的横线
+LINE_BLANK = [0.97, 0.01, 0.01, 0.005, 0.005]
+LINE_FIVE = [0.005, 0.0, 0.99, 0.005, 0.0]
+
+
+def test_a_background_line_far_from_the_digits_is_not_a_minus_sign():
+    # 模型在那一步读成别的横线，离数字又隔着好几个空白步：只在负号和数字之间比较时负号的把握再高也不算
+    line = [0.001, 0.09, 0.0005, 0.0005, 0.908]
+    probs = np.array([LINE_BLANK, line, *[LINE_BLANK] * 4, LINE_FIVE, LINE_BLANK])
+    assert decode_number(probs, LINE_CHARS, [2, 3], 1).text == "5"
+
+
+def test_a_faint_leading_digit_read_as_a_line_keeps_the_positive_reading():
+    # 两位数 15 的首位读得淡，模型在那一步读成“一”：不是负号，仍读成 15，不按读不出处理
+    probs = np.array([LINE_BLANK, [0.001, 0.09, 0.0, 0.004, 0.905], LINE_BLANK, LINE_FIVE, LINE_BLANK])
+    text = decode_number(probs, LINE_CHARS, [2, 3], 1)
+    assert text.text == "15" and text.score >= screen._MIN_SCORE
+
+
+def test_a_minus_sign_too_far_from_the_digits_is_not_read():
+    probs = np.array([BLANK, [0.02, 0.97, 0.0, 0.01], *[BLANK] * (ocr._MINUS_GAP + 1), FIVE, BLANK])
+    assert decode_number(probs, NUMBER_CHARS, [2, 3], 1).text == "5"
+
+
 def name_strip(*blocks, dot=None):
     """合成的干员名裁图（32×240，黑底）：blocks 是白字所占的列范围 (x0, x1)，含两端；dot 是暗淡的小点的起始列。"""
     image = np.zeros((32, 240, 3), np.uint8)
@@ -510,6 +664,66 @@ def test_card_readings_take_cost_count_and_cooldown_from_around_the_icon(icons):
     cards = ScreenReader(CardOcr(), elite_icons=None, role_icons=RoleIcons(icons)).cards(frame)
     assert [(c.role, c.cost, c.count, c.cooldown) for c in cards] == [("medic", 5, 9, False), (DRONE, 5, 9, True)]
     assert all(isinstance(c, Card) and c.box[0] < 1280 for c in cards)
+
+
+ZERO_SHADE = 150  # 费用是“0”、上面压着费用图标的卡（110189 的指挥中心）
+
+
+class ZeroCardOcr:
+    """卡片费用：整块裁图（28 像素高）上，“0”压着费用图标，普通识别读成“ǒ”、只认数字也没有把握；往下挪开图标的裁图
+    只认数字读得出“0”。正常的卡普通识别读成 13，挪开图标的裁图上只剩下半截，读成 3。"""
+
+    def __call__(self, image, digits=False):
+        shade, full = float(image.mean()), image.shape[0] == 28
+        if abs(shade - ZERO_SHADE) < 2:
+            return Text("0", 0.67 if full else 0.96) if digits else Text("ǒ", 0.27)
+        if abs(shade - COST_SHADE) < 2:
+            return Text("13" if full else "3", 0.98)
+        return Text("", 0.0)
+
+
+def test_a_zero_cost_under_the_cost_icon_is_read_with_the_icon_moved_out_of_the_crop(icons):
+    frame = strip(icons, [(DRONE, 1097, 590, False), (DRONE, 1204, 590, False)])
+    frame[588:616, 1126:1166] = ZERO_SHADE
+    cards = ScreenReader(ZeroCardOcr(), elite_icons=None, role_icons=RoleIcons(icons)).cards(frame)
+    assert [c.cost for c in cards] == [0, 13]
+
+
+THIRTEEN_SHADE, COUNT_BEFORE, COUNT_AFTER, OTHER_COUNT = 160, 77, 90, 60
+
+
+class ShortReadOcr:
+    """13 费卡（灰度 THIRTEEN_SHADE）原样读不出，补读的第 step 步（2：只认数字读原裁图；3：挪开图标的裁图）只读出
+    后一位“3”；旁边真的 3 费卡原样读成 3。数量角标按灰度作答：13 费卡拖卡前 ×2、拖卡后 ×1，3 费卡一直 ×2。"""
+
+    def __init__(self, step):
+        self.step = step
+
+    def __call__(self, image, digits=False):
+        shade, full = float(image.mean()), image.shape[0] == 28
+        if abs(shade - THIRTEEN_SHADE) < 2:
+            return Text("3", 0.98) if digits and full == (self.step == 2) else Text("", 0.0)
+        if abs(shade - COST_SHADE) < 2:
+            return Text("3", 0.98)
+        counts = {COUNT_BEFORE: "X2", COUNT_AFTER: "X1", OTHER_COUNT: "X2"}
+        return next((Text(t, 0.95) for s, t in counts.items() if abs(shade - s) < 2), Text("", 0.0))
+
+
+def short_read_frame(icons, count):
+    frame = strip(icons, [("medic", 1097, 590, False), ("caster", 1204, 590, False)])
+    frame[588:616, 1126:1166] = THIRTEEN_SHADE
+    frame[685:712, 1142:1187] = count
+    frame[685:712, 1249:1280] = OTHER_COUNT
+    return frame
+
+
+@pytest.mark.parametrize("step", [2, 3])
+def test_a_two_digit_card_cost_read_as_one_digit_does_not_confirm_a_deploy(icons, step):
+    reader = ScreenReader(ShortReadOcr(step), elite_icons=None, role_icons=RoleIcons(icons))
+    before = reader.cards(short_read_frame(icons, COUNT_BEFORE))
+    after = reader.cards(short_read_frame(icons, COUNT_AFTER))
+    assert [(c.cost, c.count) for c in before] == [(None, 2), (3, 2)]
+    assert card_change(before, after, 3) is None
 
 
 def test_no_cards_without_a_role_icon_in_the_bottom_right(icons):
