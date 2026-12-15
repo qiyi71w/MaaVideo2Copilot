@@ -816,3 +816,13 @@ def test_select_then_effect_after_a_sure_release_is_asked_with_once_and_every_ti
     assert [c["value"] for c in item["candidates"]] == [1, 2]  # 好了就用（放了两次）或 1 次
     second = next(e for e in draft["unit_events"] if e["kind"] == "skill" and e.get("released") == 40.2)
     assert second["message"].startswith("可能放了技能：点开这名单位以后")
+
+
+def test_marker_gone_well_before_the_select_is_not_released_by_it_but_a_tap_just_before_is():
+    rs = readings(idle(18.0, 19.0), steady(19.0, 20.2), idle(20.2, 30.0))
+    # 标记 20.2 秒就不在了，20.7 秒才点开：那次点开不是释放（标记消失没有别的依据，按标记消失核对）
+    events = skill_events([operator()], [select_at(20.7, 20.8)], {0: rs}, present=lambda d, t: True)
+    assert [(e.released, e.basis, e.unsure) for e in events] == [(20.2, ReleaseBasis.VANISHED, True)]
+    # 点中单位的那一下标记先读不到，面板 0.2 秒后才出现：照样是点开放了技能
+    events = skill_events([operator()], [select_at(20.4, 20.6)], {0: rs}, present=lambda d, t: True)
+    assert [(e.released, e.basis, e.unsure) for e in events] == [(20.6, ReleaseBasis.SELECT, False)]

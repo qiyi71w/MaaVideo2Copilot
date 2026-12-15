@@ -71,6 +71,9 @@ _READY_GAP = 1.6  # 两次就绪读数相隔不超过它（秒），算同一段
 _READY_MIN = 2  # 一段就绪至少要有这么多次就绪读数，只读到一次的是误读
 _SELECT_LEAD = 0.3  # 点选最早可以比第一次就绪读数早这么久（秒）：标记出现在两张扫描帧之间
 _RELEASE_LAG = 0.6  # 释放以后标记还会留一会儿（评估视频上约 0.3 秒）：点选开始不晚于最后一次就绪读数加这么久
+# 点中单位的那一下标记就可能先读不到，面板随后才出现（评估视频上早 0.2 秒，例如 110131 遥、109558 凛御银灰）：
+# 标记消失最早可以比点选开始早这么久，仍算点开以后消失
+_TAP_LEAD = 0.4
 _ACTIVE_WITHIN = 3.0  # 点选结束或标记消失以后这么多秒内读到深色标记，算技能生效
 # 没有点选、只凭深色标记判断释放时，至少要读到这么多次（评估视频上技能生效期间是一连串深色读数，单独一次是误读）
 _ACTIVE_MIN = 2
@@ -352,11 +355,11 @@ def skill_events(
         for span in spans:
             near = [(k, s) for k, s in mine if corroborates(s, span) and k not in used]
             # 标记在点开以后才消失的点选才可能是释放；点开时看了一眼、标记还在的不是（撤退的那次点选已经剔除）
-            # 标记消失的时刻（span.end）也要在点开以后，标记在点开以前就不见了的不算
+            # 标记消失的时刻（span.end）也要在点开以后（容许点中那一下早 _TAP_LEAD 秒），点开以前就不见了的不算
             vanished = [
                 (k, s)
                 for k, s in near
-                if span.last <= s.end + _RELEASE_LAG and span.end is not None and span.end > s.start
+                if span.last <= s.end + _RELEASE_LAG and span.end is not None and span.end > s.start - _TAP_LEAD
             ]
             released, basis = None, None
             if span.end is not None and vanished:
