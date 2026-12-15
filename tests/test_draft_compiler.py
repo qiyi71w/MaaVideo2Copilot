@@ -14,6 +14,7 @@ from maavideo2copilot.draft.compiler import (
 from maavideo2copilot.observation import (
     CameraMove,
     Candidate,
+    ClockSegment,
     DeployEvent,
     DeploymentObservation,
     Difficulty,
@@ -35,6 +36,7 @@ from maavideo2copilot.observation import (
     TimeSpan,
     UnitKind,
     UnitSelect,
+    UnsureSpan,
 )
 
 RESOURCES = {"maa": "a" * 40, "gamedata": "b" * 40}
@@ -157,16 +159,37 @@ def test_each_action_has_its_video_time_and_game_clock_outside_the_copilot():
     obs = replace(observe([deploy(18.0, "塔露拉")], toggles=(20.0,)), game_clock=game)
     draft = compile_(obs)
     assert draft["action_times"] == [
-        {"video_time": 18.0, "game_time": 8.0},
-        {"video_time": 20.0, "game_time": 12.0},
-        {"video_time": 104.0, "game_time": 180.0},
+        {"video_time": 18.0, "game_time": 8.0, "game_time_error": None},
+        {"video_time": 20.0, "game_time": 12.0, "game_time_error": None},
+        {"video_time": 104.0, "game_time": 180.0, "game_time_error": None},
     ]
-    assert draft["game_clock"] == {"scale": 1.0, "ratio": 1.01, "increments": 80, "seconds": 75.0}
+    assert draft["game_clock"] == {
+        "scale": 1.0,
+        "ratio": 1.01,
+        "increments": 80,
+        "seconds": 75.0,
+        "segments": [],
+        "unsure": [],
+    }
     # 游戏时钟不写进作业（ADR-0002）
     assert "game_time" not in json.dumps(draft["copilot"])
     without = compile_(observe([deploy(18.0, "塔露拉")]))
     assert [t["game_time"] for t in without["action_times"]] == [None, None]
     assert without["game_clock"] is None
+
+
+def test_actions_near_a_post_edit_speed_switch_carry_the_clock_error():
+    """中途变过速、分段换算的对局：变速分界附近说不准的时间段里的动作带上游戏时钟可能差的秒数，供量延迟时排除。"""
+    segments = (ClockSegment(10.0, 50.0, 1.0, 1.01, 40, 40.0), ClockSegment(50.0, 104.0, 1.6, 1.6, 50, 30.0))
+    game = GameClock(
+        (10.0, 50.0, 104.0), (1.0, 1.6, 1.6), None, 1.3, 90, 70.0, segments, (UnsureSpan(48.0, 52.0, 1.2),)
+    )
+    obs = replace(observe([deploy(18.0, "塔露拉"), deploy(51.0, "冻河")]), game_clock=game)
+    draft = compile_(obs)
+    assert [t["game_time_error"] for t in draft["action_times"]] == [None, 1.2, None]
+    assert draft["game_clock"]["scale"] is None
+    assert [s["scale"] for s in draft["game_clock"]["segments"]] == [1.0, 1.6]
+    assert draft["game_clock"]["unsure"] == [{"start": 48.0, "end": 52.0, "error": 1.2}]
 
 
 def test_deploy_actions_follow_deploy_time_not_input_order():

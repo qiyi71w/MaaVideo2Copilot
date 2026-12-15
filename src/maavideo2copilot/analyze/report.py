@@ -321,14 +321,17 @@ def _number(value: Any) -> bool:
 
 
 def _when(item: Any) -> str:
-    """时间线左栏标题下面的时刻：游戏时钟和视频时间，item 是带 game_time、video_time 的一项；读不到的不写。"""
+    """时间线左栏标题下面的时刻：游戏时钟和视频时间，item 是带 game_time、video_time 的一项；读不到的不写。落在后期
+    变速分界附近说不准的时间段里时，游戏时钟后面写上可能差的秒数。"""
     if not isinstance(item, dict):
         return ""
-    lines = [
-        f'<span class="when">{label} <span class="time">{_e(clock(item[key]))}</span></span>'
-        for key, label in (("game_time", "游戏时钟"), ("video_time", "视频时间"))
-        if _number(item.get(key))
-    ]
+    lines = []
+    for key, label in (("game_time", "游戏时钟"), ("video_time", "视频时间")):
+        if not _number(item.get(key)):
+            continue
+        error = item.get("game_time_error") if key == "game_time" else None
+        unsure = f"，变速分界附近，可能差 {error:.1f} 秒" if _number(error) else ""
+        lines.append(f'<span class="when">{label} <span class="time">{_e(clock(item[key]))}</span>{_e(unsure)}</span>')
     return "".join(lines)
 
 
@@ -483,8 +486,20 @@ def _game_clock(info: GameClockJSON) -> str:
     """游戏时钟怎么来的、用费用回复核对的结果。"""
     lead = "按画面上的倍速、暂停和慢放（拖卡、点开场上单位）重建，只写在草稿和报告里，不写进作业。"
     ratio, scale = info.get("ratio"), info.get("scale")
+    segments, unsure = info.get("segments") or [], info.get("unsure") or []
     if not _number(ratio):
         check = "只有自然回费的区间不够长，没有用费用回复核对。"
+    elif segments:
+        shown = "；".join(
+            f"{clock(s['start'])}–{clock(s['end'])}：{s['increments']} 次回费，{s['ratio']:.2f} 倍"
+            + (f"，按 {s['scale']:.2f} 倍换算" if s["scale"] != 1 else "，看作没有变速")
+            for s in segments
+        )
+        windows = "、".join(f"{clock(u['start'])}–{clock(u['end'])}（可能差 {u['error']:.1f} 秒）" for u in unsure)
+        check = (
+            "在只有自然回费的区间里用费用回复核对，按回费推出的游戏时间和重建的之比在对局中途变了，视频在剪辑时对其中"
+            f"一段变过速，各段分别换算：{shown}。变速时刻说不准的地方，游戏时钟不精确，这里量的延迟不可靠：{windows}。"
+        )
     else:
         check = (
             f"在只有自然回费的区间里用费用回复核对：{info.get('increments')} 次回费，按回费推出的游戏时间是重建的 "

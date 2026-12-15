@@ -32,7 +32,6 @@ from maavideo2copilot.analyze.gameclock import (
     clock_frames,
     cost_steps,
     game_clock,
-    scale_for,
     source_spans,
 )
 from maavideo2copilot.analyze.identity import Identifier
@@ -585,7 +584,8 @@ def analyze(
             f"{clock(unsettled.time)} 以后常规机位的画面和之前的视角对不上，又一直没有稳定成新的视角，判断不了镜头有没有"
             "移动，这以后部署的格子无从换算"
         )
-    # 游戏时钟：按画面状态重建，再在只有自然回费的区间里核对，比例中途变了的不受支持（见 gameclock.py）
+    # 游戏时钟：按画面状态重建，再在只有自然回费的区间里核对；比例中途变了时分段换算，有一段测不出比例的不受支持
+    # （见 gameclock.py）
     marked = mark_pauses(admission_frames(samples), chosen)[chosen.first : stop]
     states = [
         (s.time, f.screen, s.reading.speed.active if s.reading.speed else None)
@@ -597,13 +597,20 @@ def analyze(
         deployments, selects, skill_events, retreats, departures, unread, stage.level.cost_devices, end.time
     )
     costs = [(s.time, s.cost) for s in scanned if s.cost is not None]
-    check = check_clock(cost_steps(costs, base, stage.level.cost, spans), base, stage.level.cost)
-    if check.changed is not None:
-        raise UnsupportedVideo(check.changed)
-    scale = scale_for(check)
+    steps = cost_steps(costs, base, stage.level.cost, spans)
+    check = check_clock(steps, base, stage.level.cost, start.time, end.time)
+    if check.problem is not None:
+        raise UnsupportedVideo(check.problem)
+    clock_result = game_clock(frames, check)
     if check.ratio is None:
         _progress(f"游戏时钟：只有自然回费的区间不够（{check.increments} 次回费），没有核对")
+    elif clock_result.segments:
+        shown = "；".join(
+            f"{clock(s.start)}–{clock(s.end)} {s.increments} 次回费，比例 {s.ratio:.3f}" for s in clock_result.segments
+        )
+        _progress(f"游戏时钟：比例在对局中途变了，分段换算：{shown}")
     else:
+        scale = clock_result.scale
         how = f"按 {scale:.2f} 倍换算" if scale != 1 else "看作没有后期变速"
         _progress(f"游戏时钟：只有自然回费的区间里 {check.increments} 次回费，比例 {check.ratio:.3f}，{how}")
     by_index = {s.index: s for s in samples}
@@ -634,7 +641,7 @@ def analyze(
         skill_unread=tuple(unread),
         retreats=tuple(retreats),
         departures=tuple(departures),
-        game_clock=game_clock(frames, scale, check),
+        game_clock=clock_result,
     )
     draft = compile_draft(observation, resources.versions, load_protocol(resources).minimum_required)
     (out_dir / DRAFT_FILE).write_text(json.dumps(draft, ensure_ascii=False, indent=2) + "\n", "utf-8")

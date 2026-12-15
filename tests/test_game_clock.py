@@ -1,10 +1,12 @@
 """游戏时钟、费用来源和后期变速：用合成的状态序列和费用读数，只看 gameclock 公开函数的返回值。"""
 
+import itertools
 import math
 
 import pytest
 
 from maavideo2copilot.analyze import gameclock as gc
+from maavideo2copilot.analyze.admission import clock
 from maavideo2copilot.analyze.gameclock import ClockFrame, CostSource, Pace
 from maavideo2copilot.analyze.screen import Screen
 from maavideo2copilot.observation import (
@@ -59,7 +61,14 @@ def readings(clock_frames, factor=lambda t: 1.0, extra=lambda t: 0, options=OPTI
 
 def check(clock_frames, costs, spans=NO_SPANS, options=OPTIONS) -> gc.ClockCheck:
     game = gc.game_clock(clock_frames)
-    return gc.check_clock(gc.cost_steps(costs, game, options, spans), game, options)
+    return gc.check_clock(
+        gc.cost_steps(costs, game, options, spans), game, options, clock_frames[0].time, clock_frames[-1].time
+    )
+
+
+def single(result: gc.ClockCheck) -> bool:
+    """只有一个比例：没有分段，也没有测不出的段。"""
+    return not result.segments and not result.windows and result.problem is None
 
 
 # ---- 游戏时钟 ----
@@ -94,17 +103,21 @@ def test_without_any_readable_speed_button_the_clock_runs_from_the_first_frame()
 
 def test_post_edit_scale_multiplies_the_clock():
     run = frames((10.0, Pace.RUN, 1))
-    assert gc.game_clock(run, 1.5).at(run[-1].time) == pytest.approx(1.5 * gc.game_clock(run).at(run[-1].time))
+    sped = gc.game_clock(run, gc.ClockCheck(1.5, 100, 100.0))
+    assert sped.at(run[-1].time) == pytest.approx(1.5 * gc.game_clock(run).at(run[-1].time))
+    assert sped.error(run[-1].time) is None
 
 
 # ---- 核对与后期变速 ----
 
 
 def test_regular_speed_toggles_are_not_a_post_edit_speed_change():
-    run = frames((40.0, Pace.RUN, 1), (30.0, Pace.RUN, 2), (20.0, Pace.RUN, 1), (30.0, Pace.RUN, 2))
+    run = frames(
+        (40.0, Pace.RUN, 1), (30.0, Pace.RUN, 2), (20.0, Pace.RUN, 1), (30.0, Pace.RUN, 2), (15.0, Pace.RUN, 1)
+    )
     result = check(run, readings(run))
     assert result.ratio == pytest.approx(1.0, abs=0.03)
-    assert result.changed is None
+    assert single(result)
     assert gc.scale_for(result) == 1.0
 
 
@@ -120,34 +133,71 @@ def test_slow_motion_and_pause_count_at_their_own_rates():
     )
     result = check(run, readings(run))
     assert result.ratio == pytest.approx(1.0, abs=0.03)
-    assert result.changed is None
+    assert single(result)
 
 
 def test_whole_battle_sped_up_in_editing_is_scaled_by_the_measured_ratio():
     run = frames((40.0, Pace.RUN, 1), (60.0, Pace.RUN, 2))
     result = check(run, readings(run, factor=lambda t: 1.5))
     assert result.ratio == pytest.approx(1.5, abs=0.05)
-    assert result.changed is None
+    assert single(result)
     scale = gc.scale_for(result)
     assert scale == pytest.approx(1.5, abs=0.05)
     end = run[-1].time
-    assert gc.game_clock(run, scale).at(end) == pytest.approx(1.5 * gc.game_clock(run).at(end), rel=0.05)
+    assert gc.game_clock(run, result).at(end) == pytest.approx(1.5 * gc.game_clock(run).at(end), rel=0.05)
 
 
-def test_ratio_changing_mid_battle_is_unsupported_with_a_reason():
-    run = frames((50.0, Pace.RUN, 1), (60.0, Pace.RUN, 1))
+def true_time(run, factor) -> float:
+    """真实的游戏时间：按画面重建的游戏时钟每一小段乘上那里的后期变速倍数。"""
+    game, total = gc.game_clock(run), 0.0
+    for a, b in itertools.pairwise(run):
+        total += (game.at(b.time) - game.at(a.time)) * factor(b.time)
+    return total
+
+
+def test_ratio_changing_mid_battle_is_scaled_segment_by_segment():
+    run = frames((50.0, Pace.RUN, 1), (30.0, Pace.RUN, 2), (40.0, Pace.RUN, 2))
+
+    def factor(t):
+        return 1.0 if t < 60.0 else 1.6
+
+    result = check(run, readings(run, factor=factor))
+    assert result.problem is None
+    first, second = result.segments
+    assert first.start == run[0].time and second.end == run[-1].time
+    assert first.end == second.start == pytest.approx(60.0, abs=1.0)
+    assert (first.ratio, second.ratio) == (pytest.approx(1.0, abs=0.03), pytest.approx(1.6, abs=0.05))
+    game = gc.game_clock(run, result)
+    assert game.scale is None and [s.scale for s in game.segments] == [1.0, second.ratio]
+    for t in (40.0, 100.0, run[-1].time):  # 误差来自本段比例的实测误差，随游戏时间累积
+        assert game.at(t) == pytest.approx(true_time([f for f in run if f.time <= t], factor), rel=0.01, abs=0.5)
+
+
+def test_clock_near_the_switch_is_marked_unsure():
+    run = frames((50.0, Pace.RUN, 1), (60.0, Pace.RUN, 2))
     result = check(run, readings(run, factor=lambda t: 1.0 if t < 60.0 else 1.6))
-    assert result.changed is not None
-    assert "中途变了" in result.changed
-    at, before, after = result.split
-    assert at == pytest.approx(60.0, abs=1.0)
-    assert (before, after) == (pytest.approx(1.0, abs=0.05), pytest.approx(1.6, abs=0.08))
+    game = gc.game_clock(run, result)
+    (window,) = game.unsure
+    assert window.start < 60.0 < window.end and window.end - window.start < 6.0
+    assert game.error(60.0) == window.error > 0
+    assert game.error(40.0) is None and game.error(100.0) is None
+
+
+def test_segment_without_enough_natural_regen_is_unsupported_with_a_reason():
+    """变速以后费用很快封顶：后一段的比例测不出，要说明是哪一段、为什么。"""
+    run = frames((50.0, Pace.RUN, 1), (40.0, Pace.RUN, 1))
+    capped = CostOptions(initial=10, max=76, interval=1.0)
+    result = check(run, readings(run, factor=lambda t: 1.0 if t < 60.0 else 1.6, options=capped), options=capped)
+    assert len(result.segments) == 2
+    assert result.problem is not None
+    assert "中途变了" in result.problem and "费用封顶" in result.problem
+    assert f"{clock(result.segments[1].start)}–{clock(run[-1].time)} 这一段" in result.problem
 
 
 def test_too_few_natural_regen_intervals_are_not_checked():
     run = frames((8.0, Pace.RUN, 1))
     result = check(run, readings(run, factor=lambda t: 2.0))
-    assert result.ratio is None and result.changed is None
+    assert result.ratio is None and single(result)
     assert gc.scale_for(result) == 1.0
 
 
@@ -188,7 +238,7 @@ def test_skill_giving_cost_over_time_is_left_out_of_the_check():
     # 放技能以后 45 秒里每 2 秒多给 1 点，和自然回费错开半秒（同一张扫描帧里涨 2 点的一步本来就不算自然回费）
     costs = readings(run, extra=lambda t: min(22, max(0, math.floor((t - released - 0.5) * 0.5))), options=roomy)
     game = gc.game_clock(run)
-    assert check(run, costs, options=roomy).changed is not None  # 不排除就会误判
+    assert check(run, costs, options=roomy).segments  # 不排除就会误判
     elysium = deploy(15.0, "极境", [SkillInfo(1, SkillTrigger.MANUAL, gives_cost=True)])
     skill = SkillEvent(0, SkillTrigger.MANUAL, 40.0, 48.0, released, True, 0)
     # 技能放完，就绪标记再出现以前都算技能给费
@@ -196,8 +246,8 @@ def test_skill_giving_cost_over_time_is_left_out_of_the_check():
     found = spans([elysium], [select(48.0, released, 0, "极境")], [skill, again])
     steps = gc.cost_steps(costs, game, roomy, found)
     assert CostSource.SKILL in sources_at(steps, 90.0) and sources_at(steps, 105.0) == {CostSource.REGEN}
-    result = gc.check_clock(steps, game, roomy)
-    assert result.changed is None and result.ratio == pytest.approx(1.0, abs=0.03)
+    result = gc.check_clock(steps, game, roomy, run[0].time, run[-1].time)
+    assert single(result) and result.ratio == pytest.approx(1.0, abs=0.03)
 
 
 def test_auto_skill_giving_cost_counts_for_the_whole_time_on_the_field():
@@ -302,4 +352,5 @@ def test_cost_rune_with_an_unknown_mask_makes_that_parameter_unknown():
     run = frames((60.0, Pace.RUN, 1))
     unknown = CostOptions(10, 99, None)
     game = gc.game_clock(run)
-    assert gc.check_clock(gc.cost_steps(readings(run), game, unknown, NO_SPANS), game, unknown).ratio is None
+    steps = gc.cost_steps(readings(run), game, unknown, NO_SPANS)
+    assert gc.check_clock(steps, game, unknown, run[0].time, run[-1].time).ratio is None

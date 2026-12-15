@@ -84,6 +84,7 @@ class UnitEventJSON(TypedDict):
     unit: str | None  # 这名单位的部署动作（/actions/M）
     video_time: float  # 释放时刻；没有释放时是就绪标记出现或点选开始的时刻
     game_time: float | None  # video_time 时的游戏时钟（秒）；没有游戏时钟时为 null
+    game_time_error: float | None  # 落在后期变速分界附近说不准的时间段里时，游戏时钟可能差的秒数；其余为 null
     ready: list[float | None] | None  # 手动技能：就绪标记出现和消失的时刻（消失读不到时为 null）
     released: float | None  # 释放时刻
     trigger: str | None  # 技能的触发方式："manual" 手动、"auto" 自动；点选为 null
@@ -100,6 +101,7 @@ class DepartureJSON(TypedDict):
     pointer: str  # 离场的位置：离场之后的第一个动作之前（/actions/N，同核对型待确认项）
     video_time: float
     game_time: float | None  # video_time 时的游戏时钟（秒）；没有游戏时钟时为 null
+    game_time_error: float | None  # 同 UnitEventJSON
     reason: Literal["defeated", "expired", "consumed"]  # 被击倒、到时消失、被触发后消耗
     message: str
     evidence: list[EvidenceJSON]
@@ -123,15 +125,37 @@ class TimeJSON(TypedDict):
 
     video_time: float
     game_time: float | None  # 没有游戏时钟时为 null
+    game_time_error: float | None  # 同 UnitEventJSON
+
+
+class ClockSegmentJSON(TypedDict):
+    """视频剪辑时中途变过速、分段换算时的一段。"""
+
+    start: float  # 视频时间
+    end: float
+    scale: float  # 本段的换算比例
+    ratio: float  # 本段实测的比例
+    increments: int  # 本段用到的回费次数
+    seconds: float  # 本段用到的游戏秒数（按画面状态重建）
+
+
+class UnsureJSON(TypedDict):
+    """变速分界附近说不准变速确切时刻的一段视频时间，这段里量的延迟不可靠。"""
+
+    start: float
+    end: float
+    error: float  # 游戏时钟可能差的秒数
 
 
 class GameClockJSON(TypedDict):
     """游戏时钟的核对结果，供报告显示。游戏时钟只在草稿和报告里，不写进作业。"""
 
-    scale: float  # 后期变速的换算比例；没有后期变速时为 1
+    scale: float | None  # 整局的后期变速换算比例；没有后期变速时为 1，分段换算时为 null
     ratio: float | None  # 只有自然回费的区间里，按回费推出的游戏时间和按画面状态重建的之比；没能核对时为 null
     increments: int  # 核对用到的回费次数
     seconds: float  # 核对用到的游戏秒数（按画面状态重建）
+    segments: list[ClockSegmentJSON]  # 分段换算时的各段；只有一个比例时为空
+    unsure: list[UnsureJSON]  # 各变速分界附近说不准的时间段；只有一个比例时为空
 
 
 class DraftJSON(TypedDict):

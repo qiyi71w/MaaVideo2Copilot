@@ -227,6 +227,31 @@ def test_timeline_shows_game_clock_and_video_time(tmp_path, draft):
     assert "没有用费用回复核对" in render(tmp_path, draft).text["battle"]
 
 
+def test_segmented_game_clock_shows_segments_and_unsure_times(tmp_path, draft):
+    count = len(draft["copilot"]["actions"])
+    draft["action_times"] = [
+        {"video_time": 20.0 + i, "game_time": 2.0 * i, "game_time_error": 1.2 if i == 1 else None} for i in range(count)
+    ]
+    draft["game_clock"] = {
+        "scale": None,
+        "ratio": 1.3,
+        "increments": 130,
+        "seconds": 100.0,
+        "segments": [
+            {"start": 10.0, "end": 59.5, "scale": 1.0, "ratio": 1.01, "increments": 60, "seconds": 60.0},
+            {"start": 59.5, "end": 100.0, "scale": 1.75, "ratio": 1.75, "increments": 70, "seconds": 40.0},
+        ],
+        "unsure": [{"start": 58.0, "end": 61.0, "error": 1.2}],
+    }
+    page = render(tmp_path, draft)
+    assert page.classes["a2", "when"] == "游戏时钟 0:02.0，变速分界附近，可能差 1.2 秒视频时间 0:21.0"
+    assert page.classes["a1", "when"] == "游戏时钟 0:00.0视频时间 0:20.0"
+    info = page.text["battle"]
+    assert "0:10.0–0:59.5：60 次回费，1.01 倍，看作没有变速" in info
+    assert "0:59.5–1:40.0：70 次回费，1.75 倍，按 1.75 倍换算" in info
+    assert "0:58.0–1:01.0（可能差 1.2 秒）" in info
+
+
 def test_difficulty_without_pre_battle_screen_shows_its_basis_and_no_image(tmp_path, draft):
     draft["copilot"]["difficulty"] = 1
     draft["difficulty_basis"] = {"note": "没有拍到开战前画面，按普通", "evidence": []}

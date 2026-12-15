@@ -215,21 +215,48 @@ class TimeSpan:
 
 
 @dataclass(frozen=True)
+class ClockSegment:
+    """视频剪辑时中途变过速的对局里，按一个比例换算的一段（视频时间 start–end）：scale 是本段的换算比例，ratio 是本段
+    实测的比例（偏离 1 很少时 scale 取 1），increments、seconds 是本段用到的回费次数和按画面状态重建的游戏秒数。"""
+
+    start: float
+    end: float
+    scale: float
+    ratio: float
+    increments: int
+    seconds: float
+
+
+@dataclass(frozen=True)
+class UnsureSpan:
+    """变速分界附近说不准变速确切时刻的一段视频时间：这段里（以及以后）的游戏时钟最多可能差 error 秒，在这段里量的
+    延迟不可靠。"""
+
+    start: float
+    end: float
+    error: float
+
+
+@dataclass(frozen=True)
 class GameClock:
     """游戏时钟：对局开始（第一个战斗帧）以来经过的游戏秒数，按扫描帧的画面状态和视频时间重建（见 analyze/gameclock.py）。
 
-    - times 是各扫描帧的视频时间，rates 是各帧所处状态下游戏时钟相对视频时间的比例（已乘上 scale）。两帧之间以中点为界，
-      前一半按前一帧的比例、后一半按后一帧的比例。
-    - scale 是后期变速的换算比例：视频剪辑时整体加速了（例如 1.5 倍速上传）时大于 1，没有后期变速时是 1。
-    - ratio 是在只有自然回费的区间里，按回费推出的游戏秒数和按画面状态重建的游戏秒数之比；increments、seconds 是用到的
-      回费次数和（按画面状态重建的）游戏秒数。这样的区间不够、没有核对时 ratio 为 None。"""
+    - times 是各扫描帧的视频时间，rates 是各帧所处状态下游戏时钟相对视频时间的比例（已按后期变速换算）。两帧之间以中点
+      为界，前一半按前一帧的比例、后一半按后一帧的比例。
+    - scale 是整局的后期变速换算比例：视频剪辑时整体加速了（例如 1.5 倍速上传）时大于 1，没有后期变速时是 1；中途变过速、
+      分段换算时为 None，各段见 segments。
+    - ratio 是在只有自然回费的区间里，按回费推出的游戏秒数和按画面状态重建的游戏秒数之比（整局）；increments、seconds 是
+      用到的回费次数和（按画面状态重建的）游戏秒数。这样的区间不够、没有核对时 ratio 为 None。
+    - segments 是分段换算时的各段，unsure 是各个变速分界附近说不准的时间段；只有一个比例时都为空。"""
 
     times: tuple[float, ...]
     rates: tuple[float, ...]
-    scale: float = 1.0
+    scale: float | None = 1.0
     ratio: float | None = None
     increments: int = 0
     seconds: float = 0.0
+    segments: tuple[ClockSegment, ...] = ()
+    unsure: tuple[UnsureSpan, ...] = ()
 
     def __post_init__(self):
         if not self.times or len(self.times) != len(self.rates):
@@ -255,6 +282,10 @@ class GameClock:
         middle = (a + b) / 2
         first = min(video_time, middle) - a
         return self._elapsed[k] + first * self.rates[k] + max(0.0, video_time - middle) * self.rates[k + 1]
+
+    def error(self, video_time: float) -> float | None:
+        """视频时间 video_time 落在变速分界附近说不准的时间段里时，那里的游戏时钟可能差的秒数；不在时为 None。"""
+        return next((s.error for s in self.unsure if s.start <= video_time <= s.end), None)
 
 
 @dataclass(frozen=True)

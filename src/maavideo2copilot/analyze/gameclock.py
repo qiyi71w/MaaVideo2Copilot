@@ -10,9 +10,11 @@
   装置（关卡机制）。费用到了上限时自然回费停住。只有自然回费的一步（CostStep.natural）才拿来核对游戏时钟；查不到来源的
   费用变化（例如读到费用跳涨、却没有任何来源）不参加核对，交给跳剪的弱依据判断。
 - 核对与后期变速（见 check_clock）：在只有自然回费、读数也接得上的一段段区间里，找出每次回费（费用加 1）的时刻，量
-  相邻两次回费之间按画面状态重建的游戏秒数。整个对局回费推出的游戏秒数和重建的游戏秒数之比（ratio）离 1 足够远时，
-  认为视频剪辑时整体变速了，游戏时钟按这个比例换算（scale_for）；比例在对局中途变了（某一时刻前后两段各自的比例相差
-  超过 _CHANGE），按不受支持的视频处理。游戏内正常的 1 倍速、2 倍速切换已经按画面状态算进游戏时钟，不算后期变速。
+  相邻两次回费之间按画面状态重建的游戏秒数。回费推出的游戏秒数和重建的游戏秒数之比（ratio）离 1 足够远时，认为视频
+  剪辑时变过速，游戏时钟按这个比例换算。比例在对局中途变了（某一时刻前后两段各自的比例相差超过 _CHANGE）时分段：
+  每段用本段的自然回费实测自己的比例、按它换算；分界附近说不准变速的确切时刻，那一段的游戏时钟标为不确定
+  （GameClock.unsure）。某一段的回费区间不够、测不出比例时，按不受支持的视频处理。游戏内正常的 1 倍速、2 倍速切换已经
+  按画面状态算进游戏时钟，不算后期变速。
 """
 
 import itertools
@@ -24,6 +26,7 @@ from enum import StrEnum
 from maavideo2copilot.analyze.admission import clock
 from maavideo2copilot.analyze.screen import Screen
 from maavideo2copilot.observation import (
+    ClockSegment,
     Departure,
     DeployEvent,
     GameClock,
@@ -32,6 +35,7 @@ from maavideo2copilot.observation import (
     SkillTrigger,
     UnitKind,
     UnitSelect,
+    UnsureSpan,
 )
 from maavideo2copilot.resources import CostOptions
 
@@ -65,12 +69,17 @@ _DEPLOY_BEFORE, _DEPLOY_AFTER = 0.5, 1.0  # 部署时刻（费用骤降的那一
 _REFUND_AFTER = 1.0  # 撤退（点选面板最后出现）以后这么久算返还，同 leave._REFUND_WITHIN
 _SKILL_BEFORE = 1.0  # 给费技能释放以前这么久就算（释放时刻取面板消失，费用可能在面板消失前就跳升）
 _STAGE_AFTER = 1.0  # 点开技能或天赋提到费用的关卡装置，面板消失以后这么久算关卡机制
-_MIN_INCREMENTS = 20  # 核对至少要这么多次相邻回费的间隔
-# 比例中途变了：某一时刻前后两段各有至少 _SIDE_SECONDS 游戏秒、_MIN_INCREMENTS 次回费，比例之比偏离 1 超过 _CHANGE。
-# 校准集上前后两段的比例之比最多偏离 1 约 4%，取约四倍的余量。
-_SIDE_SECONDS = 20.0
+_MIN_INCREMENTS = 20  # 测一段的比例至少要这么多次相邻回费的间隔，不够就测不出
+# 比例中途变了：某一时刻前后两段各有至少 _DETECT_INCREMENTS 次相邻回费的间隔、_DETECT_SECONDS 游戏秒，比例之比偏离 1
+# 超过 _CHANGE。校准集上（两边各至少 10 个间隔、8 秒）前后两段的比例之比最多偏离 1 约 7.4%，取约两倍的余量。
+_DETECT_INCREMENTS = 10
+_DETECT_SECONDS = 8.0
 _CHANGE = 0.15
-# 整个对局的比例偏离 1 不超过它时，看作没有后期变速：校准集上整局的比例最多偏离 1 约 2%
+# 分界附近说不准变速的确切时刻：变速发生在分界两边紧挨着的回费间隔里（分界只能落在回费之间），按比例找分界还可能
+# 偏一两个间隔。分界前后各 _EDGE + 1 个回费间隔覆盖的视频时间里，游戏时钟标为不确定。按间隔数而不是秒数算，
+# 回费速度和倍速不同时也一样
+_EDGE = 2
+# 一段的比例偏离 1 不超过它时，看作这一段没有后期变速：校准集上整局的比例最多偏离 1 约 2%
 _SCALE_TOLERANCE = 0.05
 
 
@@ -104,16 +113,38 @@ def clock_frames(
     return frames
 
 
-def game_clock(frames: Sequence[ClockFrame], scale: float = 1.0, check: "ClockCheck | None" = None) -> GameClock:
-    """按状态序列重建的游戏时钟，比例乘上后期变速的 scale；check 是核对结果（见 check_clock）。"""
-    return GameClock(
-        tuple(f.time for f in frames),
-        tuple(rate(f) * scale for f in frames),
-        scale,
-        check.ratio if check else None,
-        check.increments if check else 0,
-        check.seconds if check else 0.0,
+def game_clock(frames: Sequence[ClockFrame], check: "ClockCheck | None" = None) -> GameClock:
+    """按状态序列重建的游戏时钟；给了核对结果 check（见 check_clock）时按后期变速换算：只有一个比例时整局按 scale_for，
+    分段时每段按自己的比例（偏离 1 不超过 _SCALE_TOLERANCE 的按 1），各分界附近标为不确定，并给出那里游戏时钟可能差的
+    秒数：变速时刻在不确定的一段里任何地方，换算出的游戏时钟最多差这么多。"""
+    times = tuple(f.time for f in frames)
+    base = tuple(rate(f) for f in frames)
+    if check is None:
+        return GameClock(times, base)
+    if not check.segments:
+        scale = scale_for(check)
+        return GameClock(times, tuple(r * scale for r in base), scale, check.ratio, check.increments, check.seconds)
+    scales = [_snapped(s.ratio) for s in check.segments]
+    rates = tuple(r * scales[_segment_of(check.segments, t)] for t, r in zip(times, base, strict=True))
+    raw = GameClock(times, base)
+    unsure = []
+    for k, (start, end) in enumerate(check.windows):
+        switch = check.segments[k + 1].start
+        spread = max(raw.at(switch) - raw.at(start), raw.at(end) - raw.at(switch))
+        unsure.append(UnsureSpan(start, end, round(abs(scales[k + 1] - scales[k]) * spread, 1)))
+    segments = tuple(
+        ClockSegment(s.start, s.end, scale, s.ratio, s.increments, s.seconds)
+        for s, scale in zip(check.segments, scales, strict=True)
     )
+    return GameClock(times, rates, None, check.ratio, check.increments, check.seconds, segments, tuple(unsure))
+
+
+def _snapped(ratio: float) -> float:
+    return 1.0 if abs(ratio - 1) <= _SCALE_TOLERANCE else ratio
+
+
+def _segment_of(segments: Sequence["RatioSegment"], t: float) -> int:
+    return max(0, sum(1 for s in segments[1:] if s.start <= t))
 
 
 class CostSource(StrEnum):
@@ -246,70 +277,154 @@ def cost_steps(
 
 @dataclass(frozen=True)
 class Interval:
-    """相邻两次自然回费之间：后一次回费的视频时间 time、两次之间回了几点 count、按画面状态重建的游戏秒数 seconds。"""
+    """相邻两次自然回费之间：前后两次回费的视频时间 start、time，两次之间回了几点 count，按画面状态重建的游戏秒数
+    seconds。"""
 
+    start: float
     time: float
     count: int
     seconds: float
 
 
 @dataclass(frozen=True)
+class RatioSegment:
+    """比例中途变了时的一段：视频时间 start–end（第一段从对局开始，最后一段到对局结束），本段实测的比例 ratio，用到的
+    回费次数 increments 和重建的游戏秒数 seconds。"""
+
+    start: float
+    end: float
+    ratio: float
+    increments: int
+    seconds: float
+
+
+@dataclass(frozen=True)
 class ClockCheck:
-    """用自然回费核对游戏时钟的结果。ratio 是回费推出的游戏秒数和重建的游戏秒数之比（区间不够时为 None）；increments、
-    seconds 是用到的回费次数和重建的游戏秒数。split 是前后比例相差最大的分界：(视频时间, 以前的比例, 以后的比例)，
-    两边的区间都够长时才有；changed 是比例中途变了时给用户看的原因，没变时为 None。"""
+    """用自然回费核对游戏时钟的结果。ratio 是整局回费推出的游戏秒数和重建的游戏秒数之比（区间不够时为 None）；
+    increments、seconds 是用到的回费次数和重建的游戏秒数。
+
+    比例中途变了时 segments 是按变速点分出的各段（只有一个比例时为空），windows 是各个分界附近说不准变速时刻的视频
+    时间段，第 k 个是第 k 段和第 k+1 段之间的。problem 是某一段测不出比例时给用户看的原因（这时对局不受支持）。"""
 
     ratio: float | None
     increments: int
     seconds: float
-    split: tuple[float, float, float] | None = None
-    changed: str | None = None
+    segments: tuple[RatioSegment, ...] = ()
+    windows: tuple[tuple[float, float], ...] = ()
+    problem: str | None = None
 
 
 def intervals(steps: Sequence[CostStep], game: GameClock) -> list[Interval]:
     """只有自然回费、读数也接得上（CostStep.regen_only）的一段段连续区间里，相邻两次回费之间的间隔。一次回费的时刻
     取费用变多的那一步的中点；同一步里多了几点时都算在中点。区间断开的地方不跨过去连。"""
     result: list[Interval] = []
-    previous: float | None = None  # 区间里上一次回费的时刻（游戏秒）
+    previous: tuple[float, float] | None = None  # 区间里上一次回费的 (视频时间, 游戏秒)
     for step in steps:
         if not step.regen_only:
             previous = None
             continue
         if step.after == step.before:
             continue
-        middle = game.at((step.start + step.end) / 2)
-        if previous is not None and middle > previous:
-            result.append(Interval((step.start + step.end) / 2, step.after - step.before, middle - previous))
-        previous = middle
+        when = (step.start + step.end) / 2
+        middle = game.at(when)
+        if previous is not None and middle > previous[1]:
+            result.append(Interval(previous[0], when, step.after - step.before, middle - previous[1]))
+        previous = (when, middle)
     return result
 
 
-def check_clock(steps: Sequence[CostStep], game: GameClock, options: CostOptions) -> ClockCheck:
-    """在只有自然回费的区间里核对游戏时钟（game 不带后期变速），见模块说明。关卡的回费速度说不准、或者相邻回费的间隔
-    不到 _MIN_INCREMENTS 个时不核对。比例中途变了：按时间先后找一个分界，前后两段各有至少 _MIN_INCREMENTS 个间隔、
-    _SIDE_SECONDS 游戏秒，各自的比例之比偏离 1 超过 _CHANGE。"""
+def _ratio(items: Sequence[Interval], interval: float) -> float:
+    return interval * sum(i.count for i in items) / sum(i.seconds for i in items)
+
+
+def _split(items: Sequence[Interval], interval: float) -> int | None:
+    """比例相差最大、又超过 _CHANGE 的分界：前一段是 items[:k]，后一段是 items[k:]。两段都要够长（见 _DETECT_*）。"""
+    counts = list(itertools.accumulate((i.count for i in items), initial=0))
+    times = list(itertools.accumulate((i.seconds for i in items), initial=0.0))
+    best, strongest = None, 0.0
+    for k in range(_DETECT_INCREMENTS, len(items) - _DETECT_INCREMENTS + 1):
+        if times[k] < _DETECT_SECONDS or times[-1] - times[k] < _DETECT_SECONDS:
+            continue
+        a = interval * counts[k] / times[k]
+        b = interval * (counts[-1] - counts[k]) / (times[-1] - times[k])
+        if abs(math.log(b / a)) > strongest:
+            best, strongest = k, abs(math.log(b / a))
+    return best if best is not None and math.exp(strongest) - 1 > _CHANGE else None
+
+
+def _pieces(items: list[Interval], interval: float) -> list[list[Interval]]:
+    """按变速点把回费间隔分成几段：找到一个分界就把两边各自再分，直到每段里都找不到分界。"""
+    k = _split(items, interval)
+    if k is None:
+        return [items]
+    return _pieces(items[:k], interval) + _pieces(items[k:], interval)
+
+
+def check_clock(
+    steps: Sequence[CostStep], game: GameClock, options: CostOptions, start: float, end: float
+) -> ClockCheck:
+    """在只有自然回费的区间里核对游戏时钟（game 不带后期变速），见模块说明。start、end 是对局的视频时间段。关卡的回费
+    速度说不准、或者相邻回费的间隔不到 _MIN_INCREMENTS 个时不核对。比例中途变了时分段（见 _pieces），分界取前一段最后
+    一次回费和后一段第一个间隔开始之间的中点，各段至少要 _MIN_INCREMENTS 个间隔才测得出比例。"""
     items = intervals(steps, game) if options.interval is not None else []
     count, seconds = sum(i.count for i in items), sum(i.seconds for i in items)
     if options.interval is None or len(items) < _MIN_INCREMENTS or seconds <= 0:
         return ClockCheck(None, count, round(seconds, 1))
-    counts = list(itertools.accumulate((i.count for i in items), initial=0))
-    times = list(itertools.accumulate((i.seconds for i in items), initial=0.0))
-    split = None
-    for k in range(_MIN_INCREMENTS, len(items) - _MIN_INCREMENTS + 1):
-        if times[k] < _SIDE_SECONDS or times[-1] - times[k] < _SIDE_SECONDS:
-            continue
-        a = options.interval * counts[k] / times[k]
-        b = options.interval * (counts[-1] - counts[k]) / (times[-1] - times[k])
-        if split is None or abs(math.log(b / a)) > abs(math.log(split[2] / split[1])):
-            split = (items[k - 1].time, round(a, 3), round(b, 3))
-    changed = None
-    if split is not None and abs(split[2] / split[1] - 1) > _CHANGE:
-        at, a, b = split
-        changed = (
-            f"游戏时钟和费用回复的比例在对局中途变了：{clock(at)} 以前按回费推出的游戏时间是按画面重建的 {a:.2f} 倍，"
-            f"以后是 {b:.2f} 倍，视频可能在剪辑时对其中一段加速或减速过，换算不出游戏时间"
+    ratio = round(_ratio(items, options.interval), 3)
+    pieces = _pieces(items, options.interval)
+    if len(pieces) == 1:
+        return ClockCheck(ratio, count, round(seconds, 1))
+    bounds = [start, *((a[-1].time + b[0].start) / 2 for a, b in itertools.pairwise(pieces)), end]
+    segments = tuple(
+        RatioSegment(
+            bounds[k],
+            bounds[k + 1],
+            round(_ratio(piece, options.interval), 3),
+            sum(i.count for i in piece),
+            round(sum(i.seconds for i in piece), 1),
         )
-    return ClockCheck(round(options.interval * count / seconds, 3), count, round(seconds, 1), split, changed)
+        for k, piece in enumerate(pieces)
+    )
+    windows = tuple((a[-1 - _EDGE].start, b[_EDGE].time) for a, b in itertools.pairwise(pieces))
+    problem = None
+    short = [(s, piece) for s, piece in zip(segments, pieces, strict=True) if len(piece) < _MIN_INCREMENTS]
+    if short:
+        s, piece = short[0]
+        shown = "、".join(f"{clock(x.start)} 起约 {x.ratio:.2f} 倍" for x in segments)
+        problem = (
+            f"游戏时钟和费用回复的比例在对局中途变了（{shown}），视频可能在剪辑时对其中一段加速或减速过；"
+            f"{clock(s.start)}–{clock(s.end)} 这一段{_why(steps, s.start, s.end)}，只有 {len(piece)} 次只有自然回费的"
+            f"回费间隔（至少要 {_MIN_INCREMENTS} 次），测不出这一段的比例，换算不出游戏时间"
+        )
+    return ClockCheck(ratio, count, round(seconds, 1), segments, windows, problem)
+
+
+_HINDRANCES = {
+    CostSource.CAP: "费用封顶",
+    CostSource.DEPLOY: "部署花费",
+    CostSource.SKILL: "技能给费",
+    CostSource.REFUND: "撤退返还",
+    CostSource.STAGE: "关卡机制",
+}
+
+
+def _why(steps: Sequence[CostStep], start: float, end: float) -> str:
+    """视频时间 start–end 里不能拿来核对的时间都花在哪儿了：各种来源（一步有几种来源时各算一遍）、暂停或开局不走、
+    读数接不上，按秒数从多到少列出。"""
+    seconds: dict[str, float] = {}
+    for step in steps:
+        overlap = min(step.end, end) - max(step.start, start)
+        if overlap <= 0 or step.regen_only:
+            continue
+        others = [_HINDRANCES[s] for s in sorted(step.sources) if s in _HINDRANCES]
+        if not others:
+            others = ["读数接不上或费用变化找不到来源" if CostSource.REGEN in step.sources else "暂停或开局不走"]
+        for name in others:
+            seconds[name] = seconds.get(name, 0.0) + overlap
+    if not seconds:
+        return "回费太少"
+    parts = sorted(seconds.items(), key=lambda item: -item[1])
+    return "里" + "、".join(f"{name}约 {value:.0f} 秒" for name, value in parts)
 
 
 def scale_for(check: ClockCheck) -> float:
