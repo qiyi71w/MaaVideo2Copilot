@@ -641,10 +641,12 @@ def test_cost_jump_follow_up_after_opening_the_unit(res, tmp_path):
 
 
 def test_select_without_a_ready_marker_followed_by_the_skill_effect_is_a_release():
-    # 塔露拉那样：没读到就绪标记，点开以后头顶接连是技能生效的深色标记
+    # 塔露拉那样：没读到就绪标记，点开以后头顶接连是技能生效的深色标记。点开以前没读到就绪，没看到按技能的直接后果
+    # （标记消失、费用跳升）：按放了算，要核对
     rs = readings(idle(18.0, 22.4), steady(22.4, 26.0, ACTIVE))
     (event,) = skill_events([operator()], [select_at(20.6, 22.2)], {0: rs})
-    assert (event.ready_start, event.released, event.select, event.unsure) == (None, 22.2, 0, False)
+    assert (event.ready_start, event.released, event.select, event.unsure) == (None, 22.2, 0, True)
+    assert event.basis == ReleaseBasis.ACTIVE
     # 技能正在生效时点开看看：点开以前就是深色标记，那次点开不算，释放是深色标记开始的时候
     rs = readings(idle(18.0, 19.0), steady(19.0, 26.0, ACTIVE))
     assert [(e.released, e.select) for e in skill_events([operator()], [select_at(20.6, 22.2)], {0: rs})] == [
@@ -752,6 +754,10 @@ def test_quick_recharge_after_a_select_is_a_new_ready_span_not_the_same_one():
     first, again = events
     assert (first.ready_start, first.released, first.basis) == (24.8, 25.8, ReleaseBasis.SELECT)
     assert again.ready_start == 26.8
+    # 点开以前标记就已经不在（闪了一下），点开看了一眼、之后又就绪：不切段，也不是释放
+    rs = [(20.0, READY), (20.2, READY), (20.4, IDLE), (20.8, IDLE), *steady(21.0, 30.0)]
+    events = skill_events([operator()], [select_at(20.5, 20.6)], {0: rs}, present=lambda d, t: True)
+    assert [(e.ready_start, e.released) for e in events] == [(20.0, None)]
     # 标记本来就在闪的，点开以后读到一会儿不在说明不了放过技能：照常连成一段
     rs = readings(idle(20.0, 24.0), [(24.0, READY), (24.2, IDLE), (24.4, READY)], steady(24.6, 25.6))
     rs += readings([(25.6, None), (25.8, None)], steady(26.0, 26.8, IDLE), steady(26.8, 30.0), idle(30.0, 34.0))
@@ -793,3 +799,20 @@ def test_unsure_release_is_not_asked_when_every_possible_count_writes_the_same_u
     draft = compiled([operator()], selects, events)
     assert draft["copilot"]["opers"][0]["skill_usage"] == 1
     assert not items_at(draft, "/opers/0/skill_usage")
+
+
+def test_select_then_effect_after_a_sure_release_is_asked_with_once_and_every_time():
+    # 点开放过一次（标记随即消失）；之后点开一次，头顶开始一段深色标记，但之前没读到就绪：第二次要核对
+    rs = readings(idle(18.0, 20.0), steady(20.0, 21.2), [(21.2, None), (21.4, None)], idle(21.6, 40.0))
+    rs += readings([(40.0, None), (40.2, None)], steady(40.4, 45.0, ACTIVE), idle(45.0, 50.0))
+    selects = [select_at(21.2, 21.4), select_at(40.0, 40.2)]
+    events = skill_events([operator()], selects, {0: rs}, present=lambda d, t: True)
+    assert [(e.released, e.unsure, e.basis) for e in events] == [
+        (21.4, False, ReleaseBasis.SELECT),
+        (40.2, True, ReleaseBasis.ACTIVE),
+    ]
+    draft = compiled([operator()], selects, events)
+    (item,) = items_at(draft, "/opers/0/skill_usage")
+    assert [c["value"] for c in item["candidates"]] == [1, 2]  # 好了就用（放了两次）或 1 次
+    second = next(e for e in draft["unit_events"] if e["kind"] == "skill" and e.get("released") == 40.2)
+    assert second["message"].startswith("可能放了技能：点开这名单位以后")

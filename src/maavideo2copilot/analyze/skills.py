@@ -169,7 +169,8 @@ def ready_groups(readings: Sequence[Reading], cuts: Sequence[float] = ()) -> lis
             continue
         if groups:
             last = groups[-1][-1]
-            cut = not blinked and any(last - _RELEASE_LAG <= x < t and any(a > x for a in absent) for x in cuts)
+            # 空档里第一次读到标记不在要在点选之后：点选以前标记就已经不在的，点开说明不了什么
+            cut = not blinked and bool(absent) and any(last - _RELEASE_LAG <= x < t and absent[0] > x for x in cuts)
             if not cut and (t - last <= _READY_GAP or not absent):
                 groups[-1].append(t)
                 blinked = blinked or bool(absent)
@@ -351,12 +352,18 @@ def skill_events(
         for span in spans:
             near = [(k, s) for k, s in mine if corroborates(s, span) and k not in used]
             # 标记在点开以后才消失的点选才可能是释放；点开时看了一眼、标记还在的不是（撤退的那次点选已经剔除）
-            vanished = [(k, s) for k, s in near if span.last <= s.end + _RELEASE_LAG]
+            # 标记消失的时刻（span.end）也要在点开以后，标记在点开以前就不见了的不算
+            vanished = [
+                (k, s)
+                for k, s in near
+                if span.last <= s.end + _RELEASE_LAG and span.end is not None and span.end > s.start
+            ]
             released, basis = None, None
             if span.end is not None and vanished:
                 released, basis = vanished[-1], ReleaseBasis.SELECT
             elif active := [(k, s) for k, s in near if _active(rs, s.end, s.end + _ACTIVE_WITHIN)]:
-                released, basis = active[0], ReleaseBasis.SELECT  # 点开以后标记换成深色：看到了点开
+                # 点开以前读到就绪、点开以后标记换成深色：就绪标记随点开消失，看到了按技能的直接后果
+                released, basis = active[0], ReleaseBasis.SELECT
             elif cost := [(k, s) for k, s in near if (k, s) in by_cost]:
                 released, basis = cost[-1], ReleaseBasis.COST
             if not span.certain and released is None:
@@ -393,12 +400,13 @@ def skill_events(
             if any(corroborates(s, span) for span in spans) or any(abs(s.end - t) <= _ACTIVE_WITHIN for t in done):
                 continue
             if (k, s) in by_cost:
-                basis = ReleaseBasis.COST
+                add(None, s.end, ReleaseBasis.COST, k, items=s.evidence)
             elif any(s.start < o <= s.end + _ACTIVE_WITHIN for o in onsets):
-                basis = ReleaseBasis.SELECT  # 点开以后开始一段深色标记：看到了点开
+                # 点开以后开始一段深色标记，但点开以前没读到就绪：没看到按技能的直接后果（标记消失、费用跳升），
+                # 也可能只是点开看了看、技能自己生效。按放了算，要核对
+                add(None, s.end, ReleaseBasis.ACTIVE, k, True, s.evidence)
             else:
                 continue
-            add(None, s.end, basis, k, items=s.evidence)
             done.append(s.end)
         # 其余看得出是放了技能的深色标记段、前后又没有已经算上的释放：逐帧补看也没找到点开（例如刚放下技能就好了、
         # 马上放掉）。按放了算，释放时刻取第一次读到深色标记；要核对：评估视频上有的技能放过以后会自己再次生效

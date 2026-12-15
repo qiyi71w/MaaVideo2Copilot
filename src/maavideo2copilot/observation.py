@@ -267,7 +267,9 @@ class ReleaseBasis(StrEnum):
     """手动技能一次释放（或可能的释放）的依据。"""
 
     SELECT = "select"  # 点开这名单位以后就绪标记消失：点了技能按钮
-    ACTIVE = "active"  # 就绪标记消失以后换成技能生效的深色标记
+    # 只凭技能生效的深色标记推断的释放（都 unsure）：逐帧补看也没找到点开；或者点开过、但点开以前没读到就绪标记
+    # （select 指向那次点选），没看到按技能的直接后果
+    ACTIVE = "active"
     COST = "cost"  # 会直接给费用的技能，点开这名单位以后费用随即跳升
     VANISHED = "vanished"  # 就绪标记消失，没有看到点开或生效的画面：只是可能放了，要核对
 
@@ -281,7 +283,8 @@ class SkillEvent:
       点选；没有点选、按标记判断的，released 是标记消失以后第一次读到别的读数的时刻。会直接给费用的技能点开后费用
       跳升、却没读到就绪标记的，ready_start、ready_end 为 None。就绪了却一直没放时 released、basis 为 None。
     - unsure 为真：看不出放没放，要核对。点开时标记还在、还有充能（basis SELECT，released None）；标记消失、没看到
-      点开或生效的画面（basis VANISHED）：单位还在场上时按放了算、released 有值，看不出单位还在不在时 released None。
+      点开或生效的画面（basis VANISHED）：单位还在场上时按放了算、released 有值，看不出单位还在不在时 released None；
+      只凭深色标记推断的释放（basis ACTIVE）按放了算、released 有值。
     - 自动触发的技能（trigger 为 AUTO）：没有就绪标记，释放时刻画面上读不出；每次部署一条，ready_start 是部署时刻，
       表示从这时起技能可能自己释放，其余时刻为 None。
     gives_cost：这个技能会不会直接给部署费用；几技能没定、各候选不一致时为 None。"""
