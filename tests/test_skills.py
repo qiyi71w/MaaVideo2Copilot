@@ -673,6 +673,11 @@ def test_later_runs_of_the_effect_without_a_ready_marker_are_not_new_releases():
         rs += readings(idle(rs[-1][0] + 0.2, start), steady(start, start + 1.0, ACTIVE))
     events = skill_events([operator()], [], {0: rs}, present=lambda d, t: True)
     assert [e.released for e in events] == [49.2]
+    # 塔露拉那样：之后的每一段前面只闪一次就绪，也不是又放了一次（第一段前面闪一次是放了，见上面的测试）
+    rs = readings(idle(30.0, 36.8), steady(36.8, 38.4), steady(38.4, 52.0, ACTIVE), idle(52.2, 65.4))
+    rs += readings([(65.4, READY)], steady(65.6, 70.0, ACTIVE))
+    events = skill_events([operator()], [], {0: rs}, present=lambda d, t: True)
+    assert [e.released for e in events] == [38.4]
     # 放下时落地动画误读的一两次深色标记不算
     rs = readings(
         [(18.2, ACTIVE), (18.4, IDLE), (18.6, ACTIVE)], idle(18.8, 20.0), steady(20.0, 20.6), idle(20.8, 24.0)

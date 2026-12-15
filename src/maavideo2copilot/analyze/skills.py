@@ -226,32 +226,32 @@ def _active(readings: Sequence[Reading], start: float, end: float, least: int = 
 
 
 _ACTIVE_GAP = 3.0  # 两次深色读数相隔不超过它（秒）、中间又没有就绪读数，算同一次技能生效（中间可能被界面或机位挡住）
-_ACTIVE_LONG = (
-    10  # 之前没读到就绪标记的深色读数段，至少要有这么多次（约 2 秒）才算放了技能（放下时落地动画会误读一两次）
-)
+# 之前没读到就绪标记的深色读数段，至少要有这么多次（约 2 秒）才算放了技能（放下时落地动画会误读一两次）
+_ACTIVE_LONG = 10
 
 
 def active_onsets(readings: Sequence[Reading]) -> list[float]:
     """看得出是放了技能的技能生效段的开始时刻。深色读数连成段（相隔不超过 _ACTIVE_GAP 秒、中间没有就绪读数），
-    至少读到 _ACTIVE_MIN 次（单独一次是误读）；而且这段之前（上一段以后）读到过就绪标记，或者这是这名单位的第一段、
-    够长（_ACTIVE_LONG）：放下就好了、马上放掉。评估视频上有的技能放过以后每隔十几秒又出现一段深色标记（结城理、
-    塔露拉），前面没有就绪标记，不是又放了一次。"""
-    runs: list[tuple[bool, list[float]]] = []  # (这段之前读到过就绪, 各次深色读数的时刻)
-    ready_since = False  # 上一次深色读数以后读到过就绪
+    至少读到 _ACTIVE_MIN 次（单独一次是误读）。这名单位的第一段，前面读到过就绪标记、或者够长（_ACTIVE_LONG，放下
+    就好了、马上放掉）就算；之后的段，上一段以后要至少读到 _READY_MIN 次就绪才算。评估视频上有的技能放过以后每隔
+    十几到二十几秒又出现一段深色标记（结城理没有就绪读数，塔露拉前面只闪一次就绪），不是又放了一次。"""
+    runs: list[tuple[int, list[float]]] = []  # (这段之前、上一段以后读到就绪的次数, 各次深色读数的时刻)
+    ready = 0  # 上一次深色读数以后读到就绪的次数
     for t, c in readings:
         if c == READY:
-            ready_since = True
+            ready += 1
         elif c == ACTIVE:
-            if runs and not ready_since and t - runs[-1][1][-1] <= _ACTIVE_GAP:
+            if runs and not ready and t - runs[-1][1][-1] <= _ACTIVE_GAP:
                 runs[-1][1].append(t)
             else:
-                runs.append((ready_since, [t]))
-            ready_since = False
+                runs.append((ready, [t]))
+            ready = 0
     onsets, seen = [], False
-    for ready, times in runs:
+    for before, times in runs:
         if len(times) < _ACTIVE_MIN:
             continue
-        if ready or not seen and len(times) >= _ACTIVE_LONG:
+        first = not seen and (before or len(times) >= _ACTIVE_LONG)
+        if first or before >= _READY_MIN:
             onsets.append(times[0])
         seen = True
     return onsets
