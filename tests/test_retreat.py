@@ -2,10 +2,11 @@
 草稿、定稿。资源来自本地假上游（tests/fake_upstream.py）：突袭地图 3 列 2 行，凯尔希带召唤物 Mon3tr，另有同名干员
 Mon3tr；本关有 0 费装置路障，地图上预先摆着指挥终端和翻板。"""
 
+import copy
 from dataclasses import replace
 
 import pytest
-from test_deploy_confirm import PREPLACED
+from test_deploy_confirm import PREPLACED, F, finder_of, side, timeline
 from test_draft_compiler import compile_, deploy, items_at, observe
 from test_skills import G, g_frames, g_side, normal, skill_finder
 from test_summon_flow import choose, deploy_event, draft_of, finalize, rejected
@@ -18,7 +19,7 @@ from maavideo2copilot.draft.compiler import (
     RETREAT_PREPLACED_REASON,
     SAME_UNIT_REASON,
 )
-from maavideo2copilot.draft.format import ACTION, FIELD
+from maavideo2copilot.draft.format import ACTION, CATEGORY, FIELD
 from maavideo2copilot.observation import (
     Candidate,
     Departure,
@@ -27,6 +28,7 @@ from maavideo2copilot.observation import (
     Flag,
     LeaveReason,
     Retreat,
+    Unit,
     UnitKind,
 )
 from maavideo2copilot.resources import open_resources
@@ -40,11 +42,14 @@ def res(fake):
     return open_resources(*fake.publish_both("v1"))
 
 
-def followed(res, frames, tmp_path, events, preplaced=None):
-    """follow_up 的结果：(部署, 点选, 技能事件, 读不到标记的部署, 撤退, 离场列表)。"""
+def followed(res, frames, tmp_path, events, preplaced=None, kills=(), geo=None):
+    """follow_up 的结果：(部署, 点选, 技能事件, 读不到标记的部署, 撤退, 离场列表)。kills 是击杀数读数，geo 包装
+    部署识别用的格子换算（例如模拟镜头移动）。"""
     finder, samples, tl = skill_finder(res, frames, tmp_path, preplaced=preplaced)
     finder.units = list(finder.devices)  # 没跑 find：面板也要认得出本关的关卡装置
-    return follow_up(finder, samples, events, tl.classify)
+    if geo is not None:
+        finder.geo = geo(finder.geo)
+    return follow_up(finder, samples, events, tl.classify, kills=kills)
 
 
 def tocka(t=10.0, paid=18):
@@ -309,3 +314,298 @@ def test_departure_of_a_deleted_deploy_frees_nothing(res):
     # 离场的是后来被删掉的那次部署：它不释放凯尔希的格子，障碍物仍然和凯尔希重叠
     issues = rejected(unconfirmed_first(res, [Departure(0, 40.0, LeaveReason.DEFEATED, GONE)]))
     assert any("格子 [2, 1] 已经被 /actions/1 部署的 凯尔希 占用" in m for m in issues), issues
+
+
+def review(pointer, actions):
+    """手工补上动作的核对型待确认项。"""
+    return {
+        "id": "px",
+        "pointer": pointer,
+        "kind": "review",
+        "reason": "补上动作",
+        "candidates": [{"value": "none_missing", "confidence": None}, {"value": "inserted", "confidence": None}],
+        "evidence": [],
+        "chosen": "inserted",
+        "actions": actions,
+    }
+
+
+def crate(tile):
+    return {"type": "Deploy", "name": "障碍物", "location": list(tile), "direction": "None"}
+
+
+def test_departure_after_a_deleted_action_still_comes_after_actions_inserted_before_it(res):
+    # 能天使 40 秒离场（第 3 个动作之前），第 2 个动作删掉：补在第 2 个动作之前的部署时能天使还在，补在离场位置的在它之后
+    events = [
+        deploy_event("能天使", TILE, t=20.0),
+        replace(deploy_event("凯尔希", (2, 0), t=30.0), flags=frozenset({Flag.UNCONFIRMED})),
+        deploy_event("障碍物", (1, 0), UnitKind.DEVICE, None, t=50.0),
+    ]
+    base = choose(draft_of(res, events, departures=[Departure(0, 40.0, LeaveReason.DEFEATED, GONE)]))
+    for p in base["pending"]:
+        if p["pointer"] == "/actions/1" and p["kind"] == ACTION:
+            p["chosen"] = "delete"
+    early, late = copy.deepcopy(base), copy.deepcopy(base)
+    early["pending"].append(review("/actions/1", [crate(TILE)]))
+    issues = rejected(early)
+    assert any("格子 [2, 1] 已经被 /actions/0" in m for m in issues), issues
+    late["pending"].append(review("/actions/2", [crate(TILE)]))
+    finalize(late)
+
+
+def mon3tr_pair(res, then):
+    """召唤物 Mon3tr 在 (1, 0)，干员 Mon3tr 在 TILE；按名字带 role 撤下干员以后，在 then 放障碍物。"""
+    events = [
+        deploy_event("凯尔希", (2, 0), t=10.0),
+        deploy_event("Mon3tr", (1, 0), UnitKind.SUMMON, t=20.0),
+        deploy_event("Mon3tr", TILE, t=30.0, role=(Candidate("medic", 1.0),)),
+        deploy_event("障碍物", then, UnitKind.DEVICE, None, t=60.0),
+    ]
+    retreat = Retreat(40.0, None, 2, (Candidate(TILE, 1.0),), None, None, GONE)
+    return choose(draft_of(res, events, retreats=[retreat]))
+
+
+def test_retreat_by_name_with_role_frees_the_operator_and_not_the_same_name_summon(res):
+    finalize(mon3tr_pair(res, TILE))
+    issues = rejected(mon3tr_pair(res, (1, 0)))
+    assert any("格子 [1, 0] 已经被 /actions/1 部署的 Mon3tr 占用" in m for m in issues), issues
+
+
+def test_set_unit_location_moves_the_occupied_tile(res):
+    def with_tail(tail):
+        draft = choose(draft_of(res, [deploy_event("障碍物", (1, 0), UnitKind.DEVICE, None, t=20.0)]))
+        moved = {"type": "SetUnitLocation", "name": "障碍物", "location": [1, 1]}
+        draft["pending"].append(review("/actions/1", [moved, *tail]))
+        return draft
+
+    finalize(with_tail([crate((1, 0))]))
+    issues = rejected(with_tail([crate((1, 1))]))
+    assert any("格子 [1, 1] 已经被 /actions/0 部署的 障碍物 占用" in m for m in issues), issues
+    finalize(with_tail([{"type": "Retreat", "location": [1, 1]}, crate((1, 1))]))
+
+
+def test_retreat_role_must_be_a_role_of_that_operator(res):
+    medic = (Candidate("medic", 1.0),)
+    events = [deploy_event("凯尔希", (2, 0), t=10.0), deploy_event("Mon3tr", TILE, t=30.0, role=medic)]
+
+    def with_retreat(role):
+        draft = choose(draft_of(res, events))
+        draft["pending"].append(review("/actions/2", [{"type": "Retreat", "name": "Mon3tr", "role": role}]))
+        return draft
+
+    issues = rejected(with_retreat("sniper"))
+    assert any("撤退写了职业 role sniper，但干员 Mon3tr 没有这个职业的形态" in m for m in issues), issues
+    finalize(with_retreat("medic"))
+
+
+def test_refund_after_the_next_operation_belongs_to_that_operation(res, tmp_path):
+    # 撤下冻河返还 5（10 → 15），紧接着点开塔露拉，之后费用跳到 24：那 9 点不算冻河的返还
+    on = {"white": (TILE,), "boxes": (TILE,), "remaining": 6}
+    frames = g_frames(
+        (100, normal(remaining=7)),
+        (100, normal(**on)),
+        (6, g_side(10, "冻河", remaining=6)),
+        (6, G(cost=15, remaining=7)),
+        (2, g_side(15, "塔露拉", remaining=7)),
+        (100, G(cost=24, remaining=7)),
+    )
+    *_, retreats, _ = followed(res, frames, tmp_path, [tocka()])
+    assert [(r.deploy, r.refund, r.expected) for r in retreats] == [(0, 5, 9)]
+
+
+def test_refund_allowance_comes_from_the_regeneration_before_the_select(res, tmp_path):
+    # 点开前费用一直不涨：返还 10、应返还 9 对不上；点开前每 0.2 秒回 1 费时，返还前后两次读数之间可能多出 1 费
+    on = {"white": (TILE,), "boxes": (TILE,), "remaining": 6}
+    side_ = g_side(10, "冻河", remaining=6)
+    flat = g_frames((100, normal(remaining=7)), (100, normal(**on)), (6, side_), (100, G(cost=20, remaining=7)))
+    events, selects, _, _, retreats, _ = followed(res, flat, tmp_path / "flat", [tocka()])
+    assert [(r.refund, r.expected, r.regen) for r in retreats] == [(10, 9, 0)]
+    draft = compile_(replace(observe(events), selects=tuple(selects), retreats=tuple(retreats)))
+    assert [p["kind"] for p in items_at(draft, "/actions/1")] == [ACTION]
+    rising = g_frames(
+        (100, normal(remaining=7)),
+        (50, normal(**on)),
+        *((2, G(cost=10 + k, **on)) for k in range(25)),
+        (6, g_side(35, "冻河", remaining=6)),
+        (100, G(cost=45, remaining=7)),
+    )
+    events, selects, _, _, retreats, _ = followed(res, rising, tmp_path / "rising", [tocka()])
+    assert [(r.refund, r.expected, r.regen) for r in retreats] == [(10, 9, 1)]
+    draft = compile_(replace(observe(events), selects=tuple(selects), retreats=tuple(retreats)))
+    assert not items_at(draft, "/actions/1")
+
+
+def test_select_after_which_the_unit_stayed_is_not_turned_into_a_retreat_later(res, tmp_path):
+    # 点开冻河放技能，面板关掉以后剩余可放置角色没变、检测框还框着她；一秒多以后她被击倒：是离场，不是撤退
+    on = {"white": (TILE,), "boxes": (TILE,), "remaining": 6}
+    frames = g_frames(
+        (100, normal(remaining=7)),
+        (100, normal(**on)),
+        (6, g_side(10, "冻河", remaining=6)),
+        (8, normal(**on)),
+        (200, normal(remaining=7)),
+    )
+    *_, retreats, departures = followed(res, frames, tmp_path, [tocka()])
+    assert retreats == [] and [x.deploy for x in departures] == [0]
+
+
+class Moved:
+    """frame 帧起镜头移动了一点：之前和之后的视角不同。"""
+
+    def __init__(self, geo, frame=100):
+        self._geo, self._frame = geo, frame
+        self._after = replace(geo, normal={t: (x + 1, y) for t, (x, y) in geo.normal.items()})
+
+    def at(self, index):
+        return (self._geo,) if index < self._frame else (self._after,)
+
+    def __getattr__(self, key):
+        return getattr(self._geo, key)
+
+
+def test_device_retreat_needs_a_comparable_view_of_the_tile_before_the_deploy(res, tmp_path):
+    # 路障在移镜前放下，移镜后点开、格子变了：部署前的画面视角不同，比不出是不是空了，不算撤退
+    frames = g_frames((50, normal()), (150, normal(white=(TILE,))), (6, g_side(10, "路障")), (100, normal()))
+    events = [deploy_event("路障", TILE, UnitKind.DEVICE, None, t=5.0)]
+    *_, retreats, _ = followed(res, frames, tmp_path, events, geo=Moved)
+    assert retreats == []
+
+
+def test_a_later_guess_on_the_same_tile_is_not_a_departure(res, tmp_path):
+    # 障碍物一直在 TILE；后来一次部署的格子只是猜 TILE（把握不够），或者那次部署没有确认：都不说明前一个离场了
+    frames = g_frames((50, normal()), (150, normal(white=(TILE,))), (150, normal(white=(TILE, (1, 0)))))
+    a = deploy_event("障碍物", TILE, UnitKind.DEVICE, None, t=5.0)
+    later = deploy_event("障碍物", TILE, UnitKind.DEVICE, None, t=20.0)
+    guessed = replace(later, location=(Candidate(TILE, 0.5), Candidate((1, 0), 0.4)))
+    unconfirmed = replace(later, flags=frozenset({Flag.UNCONFIRMED}))
+    for n, b in enumerate((guessed, unconfirmed)):
+        events, _, _, _, retreats, departures = followed(res, frames, tmp_path / str(n), [a, b])
+        assert departures == [], n
+        issues = rejected(choose(draft_of(res, events, retreats=retreats, departures=departures)))
+        assert any("格子 [2, 1] 已经被 /actions/0" in m for m in issues), (n, issues)
+
+
+def test_remaining_rise_of_a_retreat_is_not_another_units_departure(res, tmp_path):
+    # 撤下冻河（剩余可放置角色只加 1），同时能天使的格子画面变了两秒多、检测框还框着她：能天使没有离场
+    both = (TILE, (2, 0))
+    frames = g_frames(
+        (100, normal(remaining=7)),
+        (10, normal(white=(TILE,), boxes=(TILE,), remaining=6)),
+        (90, normal(white=both, boxes=both, remaining=5)),
+        (6, g_side(10, "冻河", remaining=5)),
+        (22, normal(boxes=((2, 0),), remaining=6)),
+        (200, normal(white=((2, 0),), boxes=((2, 0),), remaining=6)),
+    )
+    events = [tocka(), deploy(11.0, "能天使", location=(2, 0))]
+    *_, retreats, departures = followed(res, frames, tmp_path, events)
+    assert [r.deploy for r in retreats] == [0] and departures == []
+
+
+def test_trap_consumed_while_the_author_opened_it_is_a_departure(res, tmp_path):
+    # 点开路障的同时敌人触发了它（击杀数加 1）：是被触发后消耗，不是撤退
+    frames = g_frames((50, normal()), (150, normal(white=(TILE,))), (6, g_side(10, "路障")), (200, normal()))
+    kills = [(i / 10, 3 if i < 203 else 4) for i in range(0, len(frames), 2)]
+    events = [deploy_event("路障", TILE, UnitKind.DEVICE, None, t=5.0)]
+    *_, retreats, departures = followed(res, frames, tmp_path, events, kills=kills)
+    assert retreats == [] and [(x.deploy, x.reason) for x in departures] == [(0, LeaveReason.CONSUMED)]
+
+
+def test_retreat_follows_a_deploy_location_asked_for_any_reason(res):
+    # 部署在镜头移动以后、视角估不出来：格子把握是 1.0 也要确认，撤退的格子跟着确认
+    crate_event = deploy_event("障碍物", (1, 0), UnitKind.DEVICE, None, t=20.0)
+    events = [replace(crate_event, flags=frozenset({Flag.VIEW_UNKNOWN}))]
+    retreat = Retreat(30.0, None, 0, (Candidate((1, 0), 1.0),), None, None, GONE)
+    draft = draft_of(res, events, retreats=[retreat])
+    [item] = items_at(draft, "/actions/1/location")
+    assert SAME_UNIT_REASON.format("/actions/0") in item["reason"] and items_at(draft, "/actions/0/location")
+    draft = choose(draft)
+    for p in draft["pending"]:
+        if p["pointer"].endswith("/location"):
+            p["chosen"] = [1, 1]
+    assert finalize(draft)["actions"][1] == {"type": "Retreat", "location": [1, 1]}
+
+
+def test_retreat_of_an_unsure_category_is_rewritten_by_the_chosen_category(res):
+    unsure = replace(
+        deploy_event("Mon3tr", TILE, t=30.0, role=(Candidate("medic", 1.0),)),
+        kind=(Candidate(UnitKind.OPERATOR, 0.5), Candidate(UnitKind.SUMMON, 0.5)),
+    )
+    events = [deploy_event("凯尔希", (2, 0), t=10.0), unsure]
+    retreat = Retreat(40.0, None, 1, (Candidate(TILE, 1.0),), None, None, GONE)
+    draft = draft_of(res, events, retreats=[retreat])
+    assert [p for p in draft["pending"] if p["kind"] == CATEGORY]
+    assert draft["retreat_units"] == [{"retreat": "/actions/2", "unit": "/actions/1"}]
+    operator = finalize(choose(draft, category="operator"))["actions"][2]
+    assert operator == {"type": "Retreat", "name": "Mon3tr", "role": "medic"}
+    assert finalize(choose(draft, category="summon"))["actions"][2] == {"type": "Retreat", "location": [2, 1]}
+
+
+def test_retreat_of_a_preplaced_unit_sharing_a_deployed_units_name_is_asked(res, tmp_path):
+    # 地图上预先摆着障碍物（TILE），另一格又放了一个；点开以后只有预置的那个不见了
+    preplaced = {TILE: Unit("障碍物", UnitKind.DEVICE, (5,))}
+    frames = g_frames(
+        (50, normal(white=(TILE,))),
+        (150, normal(white=(TILE, (1, 0)))),
+        (6, g_side(10, "障碍物")),
+        (100, normal(white=((1, 0),))),
+    )
+    events = [deploy_event("障碍物", (1, 0), UnitKind.DEVICE, None, t=5.0)]
+    events, selects, _, _, retreats, _ = followed(res, frames, tmp_path, events, preplaced=preplaced)
+    assert [(r.deploy, r.preplaced, [c.value for c in r.location]) for r in retreats] == [(None, "障碍物", [TILE])]
+    draft = compile_(replace(observe(events), selects=tuple(selects), retreats=tuple(retreats)))
+    [item] = items_at(draft, "/actions/1")
+    assert item["kind"] == ACTION and item["reason"] == RETREAT_PREPLACED_REASON.format("障碍物")
+
+
+def test_redeploy_soon_after_a_defeat_on_the_same_tile_uses_that_tile(res, tmp_path):
+    # 冻河被击倒（检测框没了，剩余可放置角色 7 → 8），一秒后把能天使拖到同一格：拖卡前 3 秒里的旧检测框不排除这一格
+    frames = timeline(
+        (20, F(cost=20, remaining=8)),
+        (15, side(20, "冻河", icon=False, diamond=TILE, remaining=8)),
+        (40, F(cost=4, remaining=7, boxes=(TILE,))),
+        (10, F(cost=30, remaining=8)),
+        (15, side(30, "能天使", icon=False, diamond=TILE, remaining=8)),
+        (40, F(cost=10, remaining=7, boxes=(TILE,))),
+    )
+    finder, samples = finder_of(res, frames, tmp_path)
+    events = finder.find(samples)
+    assert [(e.name[0].value, e.location[0].value) for e in events] == [("冻河", TILE), ("能天使", TILE)]
+    events, _, _, _, retreats, departures = follow_up(finder, samples, events, lambda img, boxes: [None] * len(boxes))
+    assert [x.deploy for x in departures] == [0]
+    assert not items_at(draft_of(res, events, retreats=retreats, departures=departures), "/actions/1/location")
+
+
+def test_consumed_units_with_similar_lifetimes_stay_consumed(res, tmp_path):
+    # 两个路障都放了 10.8 秒左右后被敌人触发（每次击杀数加 1）：寿命相近，但原因是被触发后消耗，不是到时消失
+    frames = g_frames(
+        (50, normal()),
+        (10, normal(white=(TILE,))),
+        (90, normal(white=(TILE, (1, 0)))),
+        (10, normal(white=((1, 0),))),
+        (100, normal()),
+    )
+    kills = [(i / 10, 0 if i < 150 else 1 if i < 160 else 2) for i in range(0, len(frames), 2)]
+    events = [
+        deploy_event("路障", TILE, UnitKind.DEVICE, None, t=5.0),
+        deploy_event("路障", (1, 0), UnitKind.DEVICE, None, t=6.0),
+    ]
+    *_, departures = followed(res, frames, tmp_path, events, kills=kills)
+    assert [(x.deploy, x.reason) for x in departures] == [(0, LeaveReason.CONSUMED), (1, LeaveReason.CONSUMED)]
+
+
+def test_redeploy_is_explained_only_by_the_same_operator_leaving(res):
+    role = (Candidate("medic", 1.0),)
+    events = [
+        deploy_event("凯尔希", (2, 0), t=10.0),
+        deploy_event("Mon3tr", TILE, t=20.0, role=role),
+        deploy_event("Mon3tr", (1, 0), UnitKind.SUMMON, t=30.0),
+        replace(deploy_event("Mon3tr", (1, 1), t=50.0, role=role), flags=frozenset({Flag.REDEPLOY})),
+    ]
+
+    def asked(d):
+        retreat = Retreat(40.0, None, d, (Candidate(events[d].location[0].value, 1.0),), None, None, GONE)
+        draft = draft_of(res, events, retreats=[retreat])
+        return any(REDEPLOY_REASON in p["reason"] for p in draft["pending"])
+
+    assert asked(2)  # 只撤了召唤物 Mon3tr：干员 Mon3tr 还在，再部署要问
+    assert not asked(1)  # 撤了干员：再部署有解释

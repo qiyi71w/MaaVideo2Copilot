@@ -25,6 +25,7 @@ from maavideo2copilot.draft.format import (
     HintJSON,
     PendingJSON,
     ResourcesJSON,
+    RetreatUnitJSON,
     UnitEventJSON,
 )
 from maavideo2copilot.observation import (
@@ -95,7 +96,6 @@ RETREAT_REFUND_REASON = (
     "撤退时费用跳升了 {refund}，这次部署付出 {paid} 费，应返还一半（向下取整）即 {expected}，两者对不上："
     "可能不是撤退（例如单位被击倒时正好点开了它）；对照证据图和视频决定保留还是删除"
 )
-REFUND_SLACK = 1  # 读到的返还里可能多出的自然回费
 DEPARTURE_MESSAGES = {
     LeaveReason.DEFEATED: "离场（被击倒）：单位不是被撤下而离开了场上",
     LeaveReason.EXPIRED: "离场（到时消失）：同名的单位每次都在部署后差不多同样久消失",
@@ -314,6 +314,7 @@ def compile_draft(
     deployed: set[str] = set()
     unit_names = {u.name for u in obs.units}
     position: dict[int, int] = {}  # 部署事件（id）-> 它的动作下标
+    retreat_units: list[RetreatUnitJSON] = []
     blocked, left_at = _occupancy(obs)
     index_of = {id(e): d for d, e in enumerate(obs.deployments)}
     for index, (_, _, action, items, event) in enumerate(timeline):
@@ -324,7 +325,11 @@ def compile_draft(
             continue
         where = f"/actions/{index}"
         if isinstance(event, Retreat):
-            _retreat_action(b, where, action, event, obs, _Placed(position, actions, unit_kinds, unsure_at), thresholds)
+            at = _retreat_action(
+                b, where, action, event, obs, _Placed(position, actions, unit_kinds, unsure_at), thresholds
+            )
+            if at is not None:
+                retreat_units.append({"retreat": where, "unit": f"/actions/{at}"})
             continue
         d = index_of[id(event)]
         if Flag.NOT_IN_ROSTER in event.flags:
@@ -506,6 +511,7 @@ def compile_draft(
         "hints": _all_hints(timeline, actions, unit_kinds, unsure_at, obs),
         "unit_events": _unit_events(obs, timeline, position, actions),
         "departures": _departures(obs, timeline, position),
+        "retreat_units": retreat_units,
     }
 
 
@@ -571,31 +577,27 @@ def _retreat_action(
     obs: DeploymentObservation,
     placed: _Placed,
     thresholds: Thresholds,
-) -> None:
+) -> int | None:
     """撤退动作：干员按名字写（同名冲突时带上部署动作的职业 role）；召唤物、关卡装置、类别未定的单位和预置单位按格子写。
-    名字、格子跟着撤下的那次部署：部署的这一项要确认时，撤退的同一项也要确认。干员的返还对不上、撤下的是预置单位时，
-    列操作型待确认项。"""
+    名字、格子跟着撤下的那次部署：部署的这一项列了待确认项（不论原因：把握不够、视角拿不准、格子被占用）时，撤退的
+    同一项也要确认。干员的返还对不上、撤下的是预置单位时，列操作型待确认项。返回撤下的那次部署的动作下标（不知道是
+    哪一次部署时为 None）。"""
     deploy = obs.deployments[retreat.deploy] if retreat.deploy is not None else None
     at = placed.position.get(id(deploy)) if deploy is not None else None
     if at is not None:
         same = (SAME_UNIT_REASON.format(f"/actions/{at}"),)
         operator = placed.unit_kinds[at] == UnitKind.OPERATOR and at not in placed.unsure_at
-        if operator and placed.actions[at].get("name") is not None:
-            unsure = uncertainty(deploy.name, thresholds.name) or Flag.NOT_IN_ROSTER in deploy.flags
-            action["name"] = b.field(
-                f"{where}/name", deploy.name, retreat.evidence, thresholds.name, extra_reasons=same if unsure else ()
-            )
-            if "role" in placed.actions[at]:
-                action["role"] = placed.actions[at]["role"]
-        else:
-            unsure = uncertainty(deploy.location, thresholds.location)
-            action["location"] = b.field(
-                f"{where}/location",
-                deploy.location,
-                retreat.evidence,
-                thresholds.location,
-                extra_reasons=same if unsure else (),
-            )
+        field = "name" if operator and placed.actions[at].get("name") is not None else "location"
+        asked = any(p["pointer"] == f"/actions/{at}/{field}" for p in b.pending)
+        action[field] = b.field(
+            f"{where}/{field}",
+            deploy.name if field == "name" else deploy.location,
+            retreat.evidence,
+            thresholds.name if field == "name" else thresholds.location,
+            extra_reasons=same if asked else (),
+        )
+        if field == "name" and "role" in placed.actions[at]:
+            action["role"] = placed.actions[at]["role"]
     else:
         which = (RETREAT_WHICH_REASON,) if len(retreat.location) > 1 else ()
         action["location"] = b.field(
@@ -609,13 +611,15 @@ def _retreat_action(
         operations.append(RETREAT_REFUND_REASON.format(refund=retreat.refund, paid=paid, expected=retreat.expected))
     if operations:
         b.operation(where, "；".join(operations), retreat.evidence)
+    return at
 
 
 def refund_matches(retreat: Retreat) -> bool:
-    """干员撤退返还的费用和应返还的对得上（读到的跳升里可能多了至多 REFUND_SLACK 点自然回费）；读不出时不算对不上。"""
+    """干员撤退返还的费用和应返还的对得上：读到的跳升里可能含有至多 retreat.regen 点自然回费（按点选前的回费速度
+    推算，推不出时为 0）。读不出时不算对不上。"""
     if retreat.refund is None or retreat.expected is None:
         return True
-    return retreat.expected <= retreat.refund <= retreat.expected + REFUND_SLACK
+    return retreat.expected <= retreat.refund <= retreat.expected + retreat.regen
 
 
 def _occupancy(obs: DeploymentObservation) -> tuple[dict[int, int], dict[int, float]]:
@@ -651,13 +655,17 @@ def _occupancy(obs: DeploymentObservation) -> tuple[dict[int, int], dict[int, fl
 
 
 def _redeploy_explained(obs: DeploymentObservation, d: int, left_at: dict[int, float]) -> bool:
-    """第 d 次部署的干员之前部署过，上一次部署的单位在这以前撤退或离场了。"""
+    """第 d 次部署的干员之前部署过，上一次部署的这名干员在这以前撤退或离场了。只看干员的部署：同名的召唤物或关卡装置
+    （例如召唤物 Mon3tr）撤下了，不说明干员离开了场上。"""
     event = obs.deployments[d]
     name = _ranked(event.name)[0].value if event.name else None
     earlier = [
         p
         for p, e in enumerate(obs.deployments[:d])
-        if e.name and _ranked(e.name)[0].value == name and e.video_time <= event.video_time
+        if e.name
+        and _ranked(e.name)[0].value == name
+        and (not e.kind or _ranked(e.kind)[0].value == UnitKind.OPERATOR)
+        and e.video_time <= event.video_time
     ]
     return bool(earlier) and left_at.get(earlier[-1], math.inf) <= event.video_time
 

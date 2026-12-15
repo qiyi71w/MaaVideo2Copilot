@@ -95,6 +95,7 @@ _UNSURE = "unsure"  # _preplaced_verdict：分不清是部署还是点开预置�
 _DRAG_LOOKBACK = 20.0  # 往前找拖卡界面的最长时间（秒）
 _DRAG_GAP = 1.0  # 拖卡界面最晚在骤降前多久结束（秒）
 _BEFORE = 3.0  # 拖卡之前取多长时间的常规机位画面判断格子占用（秒）
+_VACATED_FRAMES = 3  # 拖卡前最后这么多张常规机位画面上都没框到、又看到剩余可放置角色加 1，算格子已经空了
 _AFTER = 4.0  # 骤降之后取多长时间的常规机位画面确认干员出现（秒）
 _UI_MARGIN = 0.5  # 从拖卡开始前多久起找朝向选择 UI（秒）
 _UI_RUN_GAP = 5  # 朝向选择 UI 连续出现时允许缺的帧数
@@ -443,6 +444,21 @@ def tile_boxes(
     return boxes
 
 
+def _vacated(before: Sequence[set[Tile]], remaining: Sequence[int | None]) -> set[Tile]:
+    """拖卡前已经空了的格子：上面的单位被击倒或撤下了。before 是拖卡前各张常规机位画面上框到单位的格子，remaining
+    是同一批画面上的“剩余可放置角色”。一个格子最后一次框到以后，又有至少 _VACATED_FRAMES 张画面都没框到，而且
+    这之后“剩余可放置角色”的稳定读数加了 1，才算空了：检测框一时框不到单位很常见，只看检测框会把占着的格子放出来。"""
+    reads = [(k, r) for k, r in enumerate(remaining) if r is not None]
+    stable = [(k, r) for (k, r), (_, r2) in itertools.pairwise(reads) if r == r2]
+    rises = [k2 for (_, r1), (k2, r2) in itertools.pairwise(stable) if r2 - r1 == 1]
+    vacated = set()
+    for t in set().union(*before):
+        last = max(k for k, tiles in enumerate(before) if t in tiles)
+        if len(before) - 1 - last >= _VACATED_FRAMES and any(k > last for k in rises):
+            vacated.add(t)
+    return vacated
+
+
 def _card_name(card: Card) -> str:
     return f"{card.cost} 费" + (f"，×{card.count}" if card.count is not None else "")
 
@@ -530,6 +546,7 @@ class _Window:
     ui_frames: dict[int, np.ndarray] = field(default_factory=dict)  # 找到朝向选择 UI 的各帧
     # 检测框按画面记下，换算成格子要看部署时的视角（见 StageGeometry.at）
     before: list[list[Box]] = field(default_factory=list)  # 拖卡前的常规机位画面上的检测框
+    before_remaining: list[int | None] = field(default_factory=list)  # 同一批画面上的“剩余可放置角色”
     after: list[tuple[int, list[Box], np.ndarray]] = field(default_factory=list)  # 骤降后：(帧号, 检测框, 画面)
     panels: list[tuple[int, PanelText]] = field(default_factory=list)  # (帧号, 信息面板读数)
     side_frame: tuple[int, np.ndarray] | None = None  # 骤降前最后一张侧视机位画面
@@ -827,12 +844,14 @@ class DeployFinder:
                 continue
             if i < first:
                 w.before.append(self.detector(frame))
+                w.before_remaining.append(sample.remaining)
                 if self.video.time(first) - self.video.time(i) >= _BASE_LEAD:
                     w.base = (i, frame)
             elif w.drop_index is not None and i > w.drop_index:
                 w.after.append((i, self.detector(frame), frame))
         if stale < len(w.before):
             w.before = w.before[stale:]
+            w.before_remaining = w.before_remaining[stale:]
         return w
 
     def _panel_evidence(self, panels: list[tuple[int, PanelText]], identity: Identity, number: int) -> Evidence | None:
@@ -962,11 +981,11 @@ class DeployFinder:
         w, identity = seen.w, seen.identity
         before = [occupied_tiles(boxes, geo.normal) for boxes in w.before]
         # 当时被占用的格子：之前部署过、拖卡前仍检测得到的格子（没有可用画面时按仍被占用处理）。干员按拖卡前
-        # _BEFORE 秒内的检测框，不放在任何占着的格子上；召唤物和关卡装置（例如落地即爆、常在同一格连续部署的棋子）
-        # 只看拖卡前最后一张常规机位画面：那时格子上还有单位才算占着。移动后的视角估不出来时，之前部署的格子也定不下来，
-        # 不按占用排除。
+        # _BEFORE 秒内的检测框，不放在任何占着的格子上（检测框会一时框不到单位），但拖卡前单位被击倒或撤下、格子已经
+        # 空了的不算（见 _vacated）；召唤物和关卡装置（例如落地即爆、常在同一格连续部署的棋子）只看拖卡前最后一张常规
+        # 机位画面：那时格子上还有单位才算占着。移动后的视角估不出来时，之前部署的格子也定不下来，不按占用排除。
         operator = all(c.value == UnitKind.OPERATOR for c in identity.kind)
-        seen_before = set().union(*before) if before else None
+        seen_before = set().union(*before) - _vacated(before, w.before_remaining) if before else None
         still = (before[-1] if before else None) if not operator else seen_before
         occupied = {t for t in deployed if still is None or t in still} if geo.known else set()
         allowed = self._allowed(identity, occupied)

@@ -307,7 +307,8 @@ class Retreat:
       它的名字。
     - location 是撤下的单位所在的格子：召唤物、关卡装置和预置单位的撤退按格子写。
     - 干员撤退返还这次部署实际付出费用的一半（向下取整）：expected 是按部署时的费用降幅算出的应返还量，refund 是
-      点选前后读到的费用变化；读不出、费用封顶或者不是干员时为 None。"""
+      点选前后读到的费用变化；读不出、费用封顶或者不是干员时为 None。regen 是读到的跳升里可能含有的自然回费：按点选
+      之前的回费速度和跳升前后两次读数的间隔推算，推不出时为 0。"""
 
     video_time: float  # 离场的时刻：点选面板最后一次出现的时刻
     select: int | None  # 撤退的那次点选（selects 的下标）
@@ -317,6 +318,7 @@ class Retreat:
     expected: int | None
     evidence: tuple[Evidence, ...]
     preplaced: str | None = None
+    regen: int = 0
 
     def __post_init__(self):
         if not self.evidence:
