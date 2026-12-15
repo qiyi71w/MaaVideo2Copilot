@@ -242,13 +242,25 @@ class UnitSelect:
     evidence: tuple[Evidence, ...]
 
 
+class ReleaseBasis(StrEnum):
+    """手动技能一次释放（或可能的释放）的依据。"""
+
+    SELECT = "select"  # 点开这名单位以后就绪标记消失：点了技能按钮
+    ACTIVE = "active"  # 就绪标记消失以后换成技能生效的深色标记
+    COST = "cost"  # 会直接给费用的技能，点开这名单位以后费用随即跳升
+    VANISHED = "vanished"  # 就绪标记消失，没有看到点开或生效的画面：只是可能放了，要核对
+
+
 @dataclass(frozen=True)
 class SkillEvent:
     """场上单位的一次技能就绪或释放。
 
-    - 手动技能（trigger 为 MANUAL）：头顶的技能就绪标记出现（ready_start）到消失（ready_end）是一段；这段里作者点开
-      这名单位、点了技能按钮，released 是释放时刻（那次点选面板消失的时刻），select 指向那次点选。就绪了却一直没放、
-      或者标记还在而看不出点没点技能（还有充能的技能）时，released 为 None；后一种 select 指向那次点选、unsure 为真。
+    - 手动技能（trigger 为 MANUAL）：头顶的技能就绪标记出现（ready_start）到消失（ready_end）是一段；released 是
+      释放时刻，basis 是依据（见 ReleaseBasis）。点开后释放的，released 是那次点选面板消失的时刻、select 指向那次
+      点选；没有点选、按标记判断的，released 是标记消失以后第一次读到别的读数的时刻。会直接给费用的技能点开后费用
+      跳升、却没读到就绪标记的，ready_start、ready_end 为 None。就绪了却一直没放时 released、basis 为 None。
+    - unsure 为真：看不出放没放，要核对。点开时标记还在、还有充能（basis SELECT，released None）；标记消失、没看到
+      点开或生效的画面（basis VANISHED）：单位还在场上时按放了算、released 有值，看不出单位还在不在时 released None。
     - 自动触发的技能（trigger 为 AUTO）：没有就绪标记，释放时刻画面上读不出；每次部署一条，ready_start 是部署时刻，
       表示从这时起技能可能自己释放，其余时刻为 None。
     gives_cost：这个技能会不会直接给部署费用；几技能没定、各候选不一致时为 None。"""
@@ -262,6 +274,7 @@ class SkillEvent:
     select: int | None = None  # selects 的下标
     unsure: bool = False
     evidence: tuple[Evidence, ...] = ()
+    basis: ReleaseBasis | None = None
 
 
 @dataclass(frozen=True)

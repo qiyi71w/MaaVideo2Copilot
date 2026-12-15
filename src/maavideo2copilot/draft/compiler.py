@@ -33,6 +33,7 @@ from maavideo2copilot.observation import (
     Evidence,
     Flag,
     PossibleCut,
+    ReleaseBasis,
     SkillEvent,
     SkillTrigger,
     Source,
@@ -98,6 +99,10 @@ OPENING_SPEED_REASON = "视频开局时已经是 2 倍速，切到 2 倍速的�
 USAGE_CHOICES = "可选 0 不自动使用、1 好了就用、2 好了就用、有次数限制（skill_times，默认 1 次）、3 自动判断使用时机"
 SKILL_UNREAD_REASON = "这名干员头顶的技能就绪标记大半时间在画面外或被界面挡住，看不出放过几次技能"
 SKILL_UNSURE_REASON = "点开这名干员时技能是就绪的，但之后就绪标记还在（技能还有充能），看不出那次放没放技能"
+SKILL_VANISHED_REASON = (
+    "这名干员头顶的技能就绪标记消失了，但没有看到点开它、技能生效或费用跳升的画面：单位还在场上的按放了一次技能算，"
+    "看不出单位还在不在的没有算"
+)
 CUT_REASON = (
     "这里可能剪掉了一段视频，可能少了动作；技能和召唤物爆炸也会这样，工具还分不出来。对照前后画面和视频："
     '没有漏掉动作时选 "none_missing"；漏掉了动作时，把它们按作业里动作的写法依次写进这一项的 actions，再选 "inserted"'
@@ -372,7 +377,8 @@ def compile_draft(
             if not_pressed
             else [
                 *([SKILL_UNREAD_REASON] if any(d in obs.skill_unread for d in mine) else []),
-                *([SKILL_UNSURE_REASON] if any(e.unsure for e in manual) else []),
+                *([SKILL_UNSURE_REASON] if any(e.unsure and e.basis != ReleaseBasis.VANISHED for e in manual) else []),
+                *([SKILL_VANISHED_REASON] if any(e.basis == ReleaseBasis.VANISHED for e in manual) else []),
             ]
         )
         quiet = not released and not doubts and _skill_free(event, unsure_at, position, thresholds)
@@ -452,10 +458,18 @@ def _skill_message(event: SkillEvent) -> str:
     cost = "；这个技能会直接给部署费用" if event.gives_cost else ""
     if event.trigger == SkillTrigger.AUTO:
         return f"技能自动触发：技能点满以后自己释放，画面上没有就绪标记，读不出释放时刻{cost}"
-    if event.released is not None:
-        return f"释放技能：头顶出现就绪标记以后，作者点开这名单位、点了技能按钮{cost}"
+    if event.basis == ReleaseBasis.VANISHED:
+        if event.released is not None:
+            return f"可能释放了技能：就绪标记消失时单位还在场上，但没有看到点开它或技能生效的画面，要核对{cost}"
+        return f"看不出放没放技能：就绪标记消失了，没有看到点开或技能生效的画面，也看不出单位还在不在场上{cost}"
     if event.unsure:
         return f"点开这名单位时技能是就绪的，之后就绪标记还在（技能还有充能），看不出放没放技能{cost}"
+    if event.basis == ReleaseBasis.COST:
+        return "释放技能：作者点开这名单位以后部署费用随即跳升（这个技能会直接给部署费用）"
+    if event.basis == ReleaseBasis.ACTIVE and event.select is None:
+        return f"释放技能：头顶的就绪标记消失以后换成技能生效的标记（没有扫描到点开这名单位的画面）{cost}"
+    if event.released is not None:
+        return f"释放技能：头顶出现就绪标记以后，作者点开这名单位、点了技能按钮{cost}"
     return f"技能就绪，没有释放{cost}"
 
 

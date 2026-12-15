@@ -1043,23 +1043,27 @@ class DeployFinder:
         return readings
 
     def left_after(self, samples: Sequence[Sample], select: UnitSelect, tile: Tile) -> bool:
-        """点选以前常规机位的检测框框到了 tile 上的单位，点选以后 _LEAVE_AFTER 秒内的两张常规机位画面上都没有：
-        这次点选把单位撤下了（撤退），不是放技能。看不出来时为 False。"""
+        """点选以前常规机位的检测框框到了 tile 上的单位，点选以后不在了（见 present_after）：这次点选把单位撤下了
+        （撤退），不是放技能。看不出来时为 False。"""
         before = [s for s in samples if s.screen == Screen.BATTLE and select.start - _AFTER <= s.time < select.start]
-        after = [
-            s
-            for s in samples
-            if s.screen == Screen.BATTLE and select.end + _SETTLE <= s.time <= select.end + _LEAVE_AFTER
-        ]
-        if not before or len(after) < 2:
+        if not before:
             return False
-        frames = dict(self.video.pick([before[-1].index, after[0].index, after[-1].index]))
-        present = {i: tile in occupied_tiles(self.detector(f), self.geo.normal) for i, f in frames.items()}
-        return (
-            present.get(before[-1].index, False)
-            and not present.get(after[0].index)
-            and not present.get(after[-1].index)
+        ((_, frame),) = self.video.pick([before[-1].index])
+        return tile in occupied_tiles(self.detector(frame), self.geo.normal) and (
+            self.present_after(samples, tile, select.end) is False
         )
+
+    def present_after(self, samples: Sequence[Sample], tile: Tile, when: float) -> bool | None:
+        """when 以后 _SETTLE 到 _LEAVE_AFTER 秒内最早和最晚的两张常规机位画面上，检测框都框到了 tile 上的单位（True）、
+        都没有框到（False）。两张不一致或者画面不够时看不出来，为 None。"""
+        after = [s for s in samples if s.screen == Screen.BATTLE and when + _SETTLE <= s.time <= when + _LEAVE_AFTER]
+        if len(after) < 2:
+            return None
+        seen = {
+            tile in occupied_tiles(self.detector(f), self.geo.normal)
+            for _, f in self.video.pick([after[0].index, after[-1].index])
+        }
+        return seen.pop() if len(seen) == 1 else None
 
     def ready_evidence(self, tile: Tile, when: float, name: str) -> tuple[Evidence, ...]:
         """单位头顶出现技能就绪标记的画面（when 时刻），框出标记的位置。"""

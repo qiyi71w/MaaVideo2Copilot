@@ -465,3 +465,137 @@ def test_manual_skills_with_passive_effects_still_ask_the_skill_number(ling_res)
     identity = identifier.identify([PanelText(Text("令", 0.99), None, 90, ())] * 3)
     event = replace(deploy(18.0, "令"), skill=cands((1, 0.5), (3, 0.4)), skills=identifier.skill_infos(identity))
     assert items_at(compiled([event], [], []), "/opers/0/skill")
+
+
+# ---- 没有扫描到点选时按画面依据判断释放 ----
+
+COSTLY = (SkillInfo(1, SkillTrigger.MANUAL, gives_cost=True),)
+
+
+def steady(start, stop, cls=READY, step=0.2):
+    return idle(start, stop, step, cls)
+
+
+def test_marker_turning_active_after_it_vanishes_is_a_release_without_a_select():
+    # 塔露拉那样：就绪标记换成技能生效的深色标记，没有扫描到点开
+    rs = readings(idle(20.0, 24.0), steady(24.0, 28.0), steady(28.0, 34.0, ACTIVE))
+    (event,) = skill_events([operator()], [], {0: rs})
+    assert (event.ready_start, event.released, event.unsure, event.select) == (24.0, 28.0, False, None)
+    oper = compiled([operator()], [], [event])["copilot"]["opers"][0]
+    assert (oper["skill_usage"], oper["skill_times"]) == (2, 1)
+    assert not items_at(compiled([operator()], [], [event]), "/opers/0/skill_usage")
+    # 单独一次深色读数是误读，不算生效的画面
+    rs = readings(idle(20.0, 24.0), steady(24.0, 28.0), [(28.0, IDLE), (28.2, ACTIVE)], idle(28.4, 34.0))
+    (event,) = skill_events([operator()], [], {0: rs})
+    assert event.unsure
+
+
+def test_marker_vanishing_with_no_evidence_is_asked_with_the_right_value_among_the_choices():
+    rs = readings(idle(20.0, 24.0), steady(24.0, 28.0), idle(28.0, 34.0))
+    # 单位还在场上：按放了一次算，同时要核对
+    (event,) = skill_events([operator()], [], {0: rs}, present=lambda d, t: True)
+    assert (event.released, event.unsure) == (28.0, True)
+    draft = compiled([operator()], [], [event])
+    assert draft["copilot"]["opers"][0]["skill_usage"] == 2
+    (item,) = items_at(draft, "/opers/0/skill_usage")
+    assert {c["value"] for c in item["candidates"]} >= {0, 1, 2}
+    # 看不出单位还在不在：不算释放，同样要核对，不写成确定的 0
+    (event,) = skill_events([operator()], [], {0: rs})
+    assert (event.released, event.unsure) == (None, True)
+    draft = compiled([operator()], [], [event])
+    assert draft["copilot"]["opers"][0]["skill_usage"] == 0 and items_at(draft, "/opers/0/skill_usage")
+
+
+def test_marker_vanishing_because_the_unit_left_is_not_a_release():
+    rs = readings(idle(20.0, 24.0), steady(24.0, 28.0), idle(28.0, 34.0))
+    # 单位不在了（撤退的点选没扫到，或者被打倒）
+    (event,) = skill_events([operator()], [], {0: rs}, present=lambda d, t: False)
+    assert (event.released, event.unsure) == (None, False)
+    assert not items_at(compiled([operator()], [], [event]), "/opers/0/skill_usage")
+    # 扫到了撤退的点选：即使检测框还框到（例如马上又放了别的单位），也不算
+    (event,) = skill_events([operator()], [select_at(27.6, 28.0)], {0: rs}, left=lambda k: True)
+    assert (event.released, event.unsure) == (None, False)
+
+
+def test_each_vanish_counts_so_several_releases_are_every_time():
+    # 娜仁图亚那样：第一次点开放，之后三次标记消失都没扫到点开；中间读不到的一段不把一次就绪拆成两次
+    rs = readings(
+        idle(20.0, 28.8),
+        steady(28.8, 30.2),
+        idle(30.4, 32.4),
+        steady(32.4, 36.0),
+        [(t, None) for t in (36.0, 38.0, 40.0, 42.0)],
+        steady(44.0, 49.2),
+        idle(49.2, 71.4),
+        steady(71.4, 75.4),
+        idle(75.4, 81.8),
+        steady(81.8, 87.4),
+        idle(87.4, 90.0),
+    )
+    events = skill_events([operator()], [select_at(29.8, 30.2)], {0: rs}, present=lambda d, t: True)
+    assert [e.released for e in events] == [30.2, 49.2, 75.4, 87.4]
+    draft = compiled([operator()], [select_at(29.8, 30.2)], events)
+    assert draft["copilot"]["opers"][0]["skill_usage"] == 1  # 放过两次以上：好了就用
+    assert items_at(draft, "/opers/0/skill_usage")
+
+
+COSTS = [(21.6, 8), (21.8, 9), (22.0, 9), (22.2, 9), (22.4, 18), (22.6, 18), (22.8, 19)]
+
+
+def costly(skills=COSTLY):
+    return replace(operator(skills), skill=cands((1, 0.99)))
+
+
+def test_cost_skill_followed_by_a_cost_jump_is_a_release_even_without_a_marker():
+    costly_ = costly()
+    rs = idle(20.0, 26.0)
+    (event,) = skill_events([costly_], [select_at(22.1, 22.3)], {0: rs}, costs=COSTS)
+    assert (event.ready_start, event.released, event.select, event.unsure) == (None, 22.3, 0, False)
+    oper = compiled([costly_], [select_at(22.1, 22.3)], [event])["copilot"]["opers"][0]
+    assert (oper["skill_usage"], oper["skill_times"]) == (2, 1)
+    # 接连点开两次、一次跳升：只算一次
+    twice = [select_at(21.9, 22.0), select_at(22.1, 22.3)]
+    assert [e.released for e in skill_events([costly_], twice, {0: rs}, costs=COSTS)] == [22.3]
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["not-a-cost-skill", "retreat-refund", "misread", "jump-long-after"],
+)
+def test_cost_jump_that_is_not_this_skill_is_not_a_release(case):
+    skills, costs, select = COSTLY, COSTS, select_at(22.1, 22.3)
+    retreat = case == "retreat-refund"  # 撤退返还的费用
+    if case == "not-a-cost-skill":
+        skills = MANUAL
+    elif case == "misread":
+        costs = [(21.8, 9), (22.0, 9), (22.2, 9), (22.4, 18), (22.6, 9), (22.8, 10)]
+    else:
+        select = select_at(19.0, 19.2)
+    events = skill_events([costly(skills)], [select], {0: idle(18.0, 26.0)}, left=lambda k: retreat, costs=costs)
+    assert [e.released for e in events] == []
+
+
+def test_vanish_follow_up_uses_detector_boxes_to_tell_the_unit_stayed(res, tmp_path):
+    # 合成时间线：20–24 秒头顶就绪，之后标记消失、单位一直被框到，没有点开
+    on = {"boxes": ((0, 0),)}
+    frames = g_frames((200, normal(**on)), (40, normal(marker=READY, **on)), (100, normal(**on)))
+    event = replace(deploy(10.0, "冻河", location=(0, 0)), skills=MANUAL)
+    events, selects, skills, unread = follow(res, frames, tmp_path, [event])
+    assert [(e.released, e.unsure) for e in skills] == [(24.0, True)]
+    assert items_at(compiled(events, selects, skills, unread), "/opers/0/skill_usage")
+    # 标记消失时单位也不在了：不算释放
+    gone = g_frames((200, normal(**on)), (40, normal(marker=READY, **on)), (100, normal()))
+    _, _, skills, _ = follow(res, gone, tmp_path / "gone", [event])
+    assert [(e.released, e.unsure) for e in skills] == [(None, False)]
+
+
+def test_cost_jump_follow_up_after_opening_the_unit(res, tmp_path):
+    on = {"boxes": ((0, 0),)}
+    frames = g_frames(
+        (220, G(cost=9, **on)),
+        (3, g_side(9, "冻河")),
+        (100, G(cost=18, **on)),
+    )
+    event = replace(deploy(10.0, "冻河", location=(0, 0)), skills=COSTLY, skill=cands((1, 0.99)))
+    _, _, skills, _ = follow(res, frames, tmp_path, [event])
+    assert [(e.released, e.select) for e in skills] == [(22.2, 0)]

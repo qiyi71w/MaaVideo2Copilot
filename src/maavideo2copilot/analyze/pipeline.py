@@ -453,13 +453,18 @@ def follow_up(
     def ready_evidence(d: int, span: Span) -> tuple[Evidence, ...]:
         return finder.ready_evidence(tiles[d], span.start, f"skill-{next(count):02d}-ready.jpg") if d in tiles else ()
 
-    events_out = skill_events(events, selects, readings, left, ready_evidence)
+    def present(d: int, t: float) -> bool | None:
+        return finder.present_after(samples, tiles[d], t) if d in tiles else None
+
+    costs = [(s.time, s.cost) for s in samples if s.cost is not None]
+    events_out = skill_events(events, selects, readings, left, ready_evidence, present, costs)
     for e in events_out:
         if e.trigger == SkillTrigger.MANUAL:
-            what = (
-                f"{e.released:.1f} 秒释放" if e.released is not None else ("看不出放没放" if e.unsure else "没有释放")
-            )
-            _progress(f"技能：第 {e.deploy + 1} 次部署的单位 {e.ready_start:.1f} 秒就绪，{what}")
+            what = f"{e.released:.1f} 秒释放" if e.released is not None else "没有释放"
+            if e.unsure:
+                what += "（看不出放没放，要核对）"
+            ready = f"{e.ready_start:.1f} 秒就绪" if e.ready_start is not None else "没读到就绪标记"
+            _progress(f"技能：第 {e.deploy + 1} 次部署的单位 {ready}，{what}")
     unread = [d for d, rs in readings.items() if not readable(rs)]
     return events, selects, events_out, unread
 

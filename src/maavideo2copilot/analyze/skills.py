@@ -9,16 +9,22 @@
   64×64 的方块（见 marker_box）。模型分三类：就绪（READY）、没有标记（IDLE）、标记换成深色（ACTIVE，评估视频上
   手动释放以后技能生效期间是这样）。就绪标记会闪，一两秒里有一秒左右读成没有，相隔不超过 _READY_GAP 秒的就绪
   读数连成一段（见 ready_spans）。自动触发的技能没有就绪标记。
-- 释放（见 skill_events）：手动技能要点开单位、点技能按钮才放。就绪的一段里有这名单位的点选，点选以后标记消失
-  （或者换成深色），这次点选就是释放，释放时刻取面板消失的时刻。点开以后标记还在（最后一次就绪读数比面板消失
-  晚 _RELEASE_LAG 秒以上）的点选没有放技能，可能还有充能时除外：那时看不出点没点技能，记为拿不准的点选。点选以后
-  单位不在了（撤退）不算释放。
+- 释放（见 skill_events）：手动技能要点开单位、点技能按钮才放，释放以后就绪标记消失。按画面上的依据判断：
+  - 就绪的一段里有这名单位的点选，点选以后标记消失（或者换成深色），这次点选就是释放，释放时刻取面板消失的时刻。
+    点开以后标记还在（最后一次就绪读数比面板消失晚 _RELEASE_LAG 秒以上）的点选没有放技能，可能还有充能时除外：
+    那时看不出点没点技能，记为拿不准的点选。
+  - 会直接给费用的技能，点开以后费用随即跳升（见 cost_jumped），算一次释放，读没读到就绪标记都一样。
+  - 点开的面板常常整段落在两张扫描帧之间、逐帧也没找到。没有释放的点选时，标记消失以后单位还在场上：接着读到
+    深色标记（技能生效）的算释放；只是消失、没有别的依据的，按可能放了算、要核对（ReleaseBasis.VANISHED）。
+  - 撤退的点选、单位离场时标记消失都不算释放。
+  - 中间只有读不到的帧、没读到标记不在的两段就绪是同一段：标记没有被看到消失过。
 - 后续证据（见 revise）：之后点开同一名单位时面板上再读到的名字和几技能、攻击范围高亮给出的朝向，
   部署后常规机位检测框持续框到的格子，以及就绪标记（手动技能才有）都用来修正部署时拿不准的读数，修正以后草稿再
   按阈值决定要不要列待确认项。
 格子都按部署识别用的同一份 StageGeometry 换算（见 deploy.py）。
 """
 
+import functools
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 
@@ -35,6 +41,7 @@ from maavideo2copilot.observation import (
     DeployEvent,
     Evidence,
     Flag,
+    ReleaseBasis,
     SkillEvent,
     SkillInfo,
     SkillTrigger,
@@ -56,7 +63,12 @@ _READY_GAP = 1.6  # 两次就绪读数相隔不超过它（秒），算同一段
 _READY_MIN = 2  # 一段就绪至少要有这么多次就绪读数，只读到一次的是误读
 _SELECT_LEAD = 0.3  # 点选最早可以比第一次就绪读数早这么久（秒）：标记出现在两张扫描帧之间
 _RELEASE_LAG = 0.6  # 释放以后标记还会留一会儿（评估视频上约 0.3 秒）：点选开始不晚于最后一次就绪读数加这么久
-_ACTIVE_WITHIN = 3.0  # 点选结束以后这么多秒内读到深色标记，算这次点选放了技能
+_ACTIVE_WITHIN = 3.0  # 点选结束或标记消失以后这么多秒内读到深色标记，算技能生效
+# 没有点选、只凭深色标记判断释放时，至少要读到这么多次（评估视频上技能生效期间是一连串深色读数，单独一次是误读）
+_ACTIVE_MIN = 2
+_COST_JUMP = 3  # 相邻两次费用读数一下子多了这么多点，算给费技能放出来了（自然回费在相邻扫描帧之间不超过 1 点）
+_COST_GAP = 1.0  # 这两次费用读数最多相隔多久（秒）
+_COST_WITHIN = 1.0  # 点选面板消失以后这么多秒内的跳升才算这次点选放的（评估视频上 0.2 秒左右）
 _READABLE = 0.5  # 这名单位在场的常规机位扫描帧里，至少有这么多比例读得到标记位置，才算看得出放没放过技能
 
 
@@ -122,15 +134,21 @@ class Span:
 
 
 def ready_groups(readings: Sequence[Reading]) -> list[Span]:
-    """就绪读数连成的各段，按时间排列，含只读到一次的段。相隔不超过 _READY_GAP 秒的就绪读数算同一段（标记会闪）。"""
+    """就绪读数连成的各段，按时间排列，含只读到一次的段。相隔不超过 _READY_GAP 秒的就绪读数算同一段（标记会闪）；
+    隔得再久，中间只有读不到的帧（没有读到标记不在）时也算同一段。"""
     groups: list[list[float]] = []
+    absent = False  # 上一次就绪读数以后读到过标记不在
     for t, c in readings:
-        if c != READY:
+        if c is None:
             continue
-        if groups and t - groups[-1][-1] <= _READY_GAP:
+        if c != READY:
+            absent = True
+            continue
+        if groups and (t - groups[-1][-1] <= _READY_GAP or not absent):
             groups[-1].append(t)
         else:
             groups.append([t])
+        absent = False
     spans = []
     for times in groups:
         later = [t for t, c in readings if t > times[-1] and c is not None]
@@ -171,16 +189,52 @@ def multi_charge(event: DeployEvent) -> bool:
     return any(s.charges > 1 for s in _possible(event, SkillTrigger.MANUAL)) or not event.skills
 
 
+def cost_jumped(costs: Sequence[tuple[float, int]], select: UnitSelect) -> float | None:
+    """点开以后费用随即跳升的时刻：面板出现以后、消失以后 _COST_WITHIN 秒以内，相邻两次费用读数（相隔不超过
+    _COST_GAP 秒）一下子多了至少 _COST_JUMP 点，之后两次读数也没有回落（不是误读）。没有时为 None。
+    costs 是按时间排列的 (视频时间, 费用) 读数。"""
+    for k in range(1, len(costs)):
+        (t0, c0), (t1, c1) = costs[k - 1], costs[k]
+        if not select.start <= t1 <= select.end + _COST_WITHIN or t1 - t0 > _COST_GAP or c1 - c0 < _COST_JUMP:
+            continue
+        if all(c >= c1 - 1 for _, c in costs[k + 1 : k + 3]):
+            return t1
+    return None
+
+
+def _active(readings: Sequence[Reading], after: float, least: int) -> bool:
+    """after 以后 _ACTIVE_WITHIN 秒内至少读到 least 次深色标记（技能生效）。"""
+    return sum(c == ACTIVE and after < t <= after + _ACTIVE_WITHIN for t, c in readings) >= least
+
+
+def _manual(
+    events: list[SkillEvent],
+    d: int,
+    gives: bool | None,
+    span: Span | None,
+    released: float | None,
+    basis: ReleaseBasis | None,
+    select: int | None = None,
+    unsure: bool = False,
+    items: tuple[Evidence, ...] = (),
+) -> None:
+    """记下一条手动技能的事件；span 为 None 时没读到就绪标记。"""
+    start, end = (span.start, span.end) if span is not None else (None, None)
+    events.append(SkillEvent(d, SkillTrigger.MANUAL, start, end, released, gives, select, unsure, items, basis))
+
+
 def skill_events(
     deploys: Sequence[DeployEvent],
     selects: Sequence[UnitSelect],
     readings: Mapping[int, Sequence[Reading]],
     left: Callable[[int], bool] = lambda k: False,
     ready_evidence: Callable[[int, Span], tuple[Evidence, ...]] = lambda d, span: (),
+    present: Callable[[int, float], bool | None] = lambda d, t: None,
+    costs: Sequence[tuple[float, int]] = (),
 ) -> list[SkillEvent]:
     """技能就绪和释放的事件，按时间排列。readings 是各部署（deployments 的下标）在场时常规机位扫描帧上的标记读数；
-    left(k) 说第 k 次点选以后这名单位不在原来的格子上了（撤退），这样的点选不算释放；ready_evidence 给出一段就绪的
-    证据图。规则见模块说明。"""
+    left(k) 说第 k 次点选以后这名单位不在原来的格子上了（撤退）；ready_evidence 给出一段就绪的证据图；present(d, t)
+    说 t 以后第 d 次部署的单位还在不在原来的格子上（看不出为 None）；costs 是 (视频时间, 费用) 读数。规则见模块说明。"""
     events: list[SkillEvent] = []
     for d, event in enumerate(deploys):
         auto = _possible(event, SkillTrigger.AUTO)
@@ -190,37 +244,58 @@ def skill_events(
             )
         manual = _possible(event, SkillTrigger.MANUAL)
         gives = _agreed(s.gives_cost for s in manual)
-        mine = [(k, s) for k, s in enumerate(selects) if s.deploy == d]
-        for span in ready_groups(readings.get(d, ())):
-            near = [(k, s) for k, s in mine if corroborates(s, span) and not left(k)]
-            # 标记在点开以后才消失的点选才可能是释放；点开时看了一眼、标记还在的不是（之后撤退的那次点选已经剔除）
+        rs = readings.get(d, ())
+        ours = [(k, s) for k, s in enumerate(selects) if s.deploy == d]
+        mine = [(k, s) for k, s in ours if not left(k)]
+        retreats = [s for k, s in ours if left(k)]
+        # 给费技能点开以后费用跳升：同一次跳升只算给它之前最后一次点开（接连点开两次时不重复算）
+        jumps: dict[float, tuple[int, UnitSelect]] = {}
+        if manual and gives:
+            for k, s in mine:
+                t = cost_jumped(costs, s)
+                if t is not None and present(d, s.end) is not False:
+                    jumps[t] = (k, s)
+        by_cost = set(jumps.values())
+        spans = ready_groups(rs)
+        add = functools.partial(_manual, events, d, gives)
+
+        for span in spans:
+            near = [(k, s) for k, s in mine if corroborates(s, span)]
+            # 标记在点开以后才消失的点选才可能是释放；点开时看了一眼、标记还在的不是（撤退的那次点选已经剔除）
             vanished = [(k, s) for k, s in near if span.last <= s.end + _RELEASE_LAG]
+            released, basis = None, None
             if span.end is not None and vanished:
-                released = vanished[-1]
-            else:
-                released = next(
-                    (
-                        (k, s)
-                        for k, s in near
-                        if any(c == ACTIVE and s.end < t <= s.end + _ACTIVE_WITHIN for t, c in readings[d])
-                    ),
-                    None,
-                )
+                released, basis = vanished[-1], ReleaseBasis.SELECT
+            elif active := [(k, s) for k, s in near if _active(rs, s.end, 1)]:
+                released, basis = active[0], ReleaseBasis.ACTIVE
+            elif cost := [(k, s) for k, s in near if (k, s) in by_cost]:
+                released, basis = cost[-1], ReleaseBasis.COST
             if not span.certain and released is None:
                 continue  # 只读到一次就绪、又没有点开放技能佐证的，按误读处理
             items = ready_evidence(d, span)
             if released is not None:
                 k, s = released
-                events.append(
-                    SkillEvent(d, SkillTrigger.MANUAL, span.start, span.end, s.end, gives, k, False, items + s.evidence)
-                )
+                add(span, s.end, basis, k, items=items + s.evidence)
             unsure = [(k, s) for k, s in near if (k, s) != released] if multi_charge(event) else []
             for k, s in unsure:
-                events.append(
-                    SkillEvent(d, SkillTrigger.MANUAL, span.start, span.end, None, gives, k, True, items + s.evidence)
-                )
-            if released is None and not unsure:
-                events.append(SkillEvent(d, SkillTrigger.MANUAL, span.start, span.end, None, gives, None, False, items))
+                add(span, None, ReleaseBasis.SELECT, k, True, items + s.evidence)
+            if released is not None or unsure:
+                continue
+            if span.end is None or any(corroborates(s, span) for s in retreats):
+                add(span, None, None, items=items)  # 标记一直在，或者是撤退时随单位消失：没有释放
+                continue
+            stays = present(d, span.end)
+            if stays is False:
+                add(span, None, None, items=items)  # 单位离场了（撤退的点选没扫到、或者被打倒）
+            elif _active(rs, span.last, _ACTIVE_MIN):
+                add(span, span.end, ReleaseBasis.ACTIVE, items=items)
+            else:
+                # 标记消失、没看到点开或生效的画面：单位还在场上时按放了算，看不出在不在时不算；都要核对
+                add(span, span.end if stays else None, ReleaseBasis.VANISHED, unsure=True, items=items)
+        for k, s in sorted(by_cost):
+            # 没读到就绪标记的给费技能释放；落在就绪段里的已经在上面按那一段算过
+            if not any(corroborates(s, span) for span in spans):
+                add(None, s.end, ReleaseBasis.COST, k, items=s.evidence)
     return sorted(events, key=lambda e: (e.released or e.ready_start or 0.0, e.deploy))
 
 
