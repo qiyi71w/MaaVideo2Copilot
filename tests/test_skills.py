@@ -22,6 +22,7 @@ from maavideo2copilot.analyze.skills import (
     SelectRead,
     Span,
     associate,
+    lookback_windows,
     merge_marker_reads,
     ready_spans,
     revise,
@@ -515,10 +516,13 @@ def test_marker_turning_active_after_it_vanishes_is_a_release_without_a_select()
     # 塔露拉那样：就绪标记换成技能生效的深色标记，没有扫描到点开
     rs = readings(idle(20.0, 24.0), steady(24.0, 28.0), steady(28.0, 34.0, ACTIVE))
     (event,) = skill_events([operator()], [], {0: rs})
-    assert (event.ready_start, event.released, event.unsure, event.select) == (24.0, 28.0, False, None)
-    oper = compiled([operator()], [], [event])["copilot"]["opers"][0]
+    # 逐帧补看也没找到点开：按放了一次算，同时要核对（也可能是技能自己生效）
+    assert (event.ready_start, event.released, event.unsure, event.select) == (24.0, 28.0, True, None)
+    draft = compiled([operator()], [], [event])
+    oper = draft["copilot"]["opers"][0]
     assert (oper["skill_usage"], oper["skill_times"]) == (2, 1)
-    assert not items_at(compiled([operator()], [], [event]), "/opers/0/skill_usage")
+    (item,) = items_at(draft, "/opers/0/skill_usage")
+    assert [c["value"] for c in item["candidates"]] == [2, 0]
     # 单独一次深色读数是误读，不算生效的画面
     rs = readings(idle(20.0, 24.0), steady(24.0, 28.0), [(28.0, IDLE), (28.2, ACTIVE)], idle(28.4, 34.0))
     (event,) = skill_events([operator()], [], {0: rs})
@@ -533,7 +537,7 @@ def test_marker_vanishing_with_no_evidence_is_asked_with_the_right_value_among_t
     draft = compiled([operator()], [], [event])
     assert draft["copilot"]["opers"][0]["skill_usage"] == 2
     (item,) = items_at(draft, "/opers/0/skill_usage")
-    assert {c["value"] for c in item["candidates"]} >= {0, 1, 2}
+    assert [c["value"] for c in item["candidates"]] == [2, 0]  # 候选只列可能的次数：放了一次或没放
     # 看不出单位还在不在：不算释放，同样要核对，不写成确定的 0
     (event,) = skill_events([operator()], [], {0: rs})
     assert (event.released, event.unsure) == (None, True)
@@ -680,8 +684,10 @@ def test_each_run_of_the_skill_effect_is_one_release_even_with_no_marker_or_sele
     again = readings(idle(100.2, 103.8), steady(104.0, 117.0, ACTIVE))
     events = skill_events([operator(), operator()], [], {0: first, 1: again})
     draft = compiled([operator(), operator()], [], events)
-    assert draft["copilot"]["opers"][0]["skill_usage"] == 1  # 一共放了两次：好了就用
-    assert not items_at(draft, "/opers/0/skill_usage")
+    assert draft["copilot"]["opers"][0]["skill_usage"] == 1  # 按两次生效各放了一次填：好了就用
+    # 两次都没看到点开，也可能是技能自己生效：要核对，候选是放了 0、1、2 次分别写出的用法
+    (item,) = items_at(draft, "/opers/0/skill_usage")
+    assert [c["value"] for c in item["candidates"]] == [1, 0, 2]
 
 
 def test_one_release_is_not_counted_for_two_ready_spans():
@@ -734,4 +740,55 @@ def test_effect_coming_back_without_a_select_after_a_release_is_asked():
     assert [(e.released, e.unsure) for e in events] == [(50.6, False), (88.4, True)]
     draft = compiled([operator()], [select_at(50.4, 50.6)], events)
     (item,) = items_at(draft, "/opers/0/skill_usage")
-    assert {c["value"] for c in item["candidates"]} >= {0, 1, 2}
+    assert [c["value"] for c in item["candidates"]] == [1, 2]  # 放了两次或一次
+
+
+def test_quick_recharge_after_a_select_is_a_new_ready_span_not_the_same_one():
+    # 娜仁图亚那样：就绪 24.8–25.4，25.6–25.8 点开放掉，26.0 标记不在，26.8 又就绪；前后只隔 1.4 秒也不连成一段
+    rs = readings(idle(20.0, 24.8), steady(24.8, 25.6), [(25.6, None), (25.8, None)], steady(26.0, 26.8, IDLE))
+    rs += readings(steady(26.8, 30.0), idle(30.0, 34.0))
+    events = skill_events([operator()], [select_at(25.6, 25.8)], {0: rs}, present=lambda d, t: True)
+    first, again = events
+    assert (first.ready_start, first.released, first.basis) == (24.8, 25.8, ReleaseBasis.SELECT)
+    assert again.ready_start == 26.8
+    # 标记本来就在闪的，点开以后读到一会儿不在说明不了放过技能：照常连成一段
+    rs = readings(idle(20.0, 24.0), [(24.0, READY), (24.2, IDLE), (24.4, READY)], steady(24.6, 25.6))
+    rs += readings([(25.6, None), (25.8, None)], steady(26.0, 26.8, IDLE), steady(26.8, 30.0), idle(30.0, 34.0))
+    events = skill_events([operator()], [select_at(25.6, 25.8)], {0: rs}, present=lambda d, t: True)
+    assert (events[0].ready_start, events[0].ready_end) == (24.0, 30.0)
+
+
+def test_lookback_windows_are_where_the_marker_changes_and_no_select_was_found():
+    rs = readings(idle(20.0, 24.0), steady(24.0, 25.0), idle(25.0, 30.0), steady(30.0, 32.0, ACTIVE))
+    # 就绪 24.8 → 不在 25.0；不在 29.4 → 深色 30.0：各往前看 0.8 秒、往后看 0.4 秒
+    assert lookback_windows(rs, []) == [(24.0, 25.4), (28.6, 30.4)]
+    # 第一处附近已经找到点选：只补看第二处
+    assert lookback_windows(rs, [select_at(24.2, 24.4)]) == [(28.6, 30.4)]
+
+
+def test_select_between_scan_frames_before_the_effect_starts_is_found_frame_by_frame(res, tmp_path):
+    # 21.1 秒点开（一帧，没扫描到），之后头顶换成深色：逐帧补看找到点选，按看到的点选算释放
+    frames = g_frames(
+        (200, normal(boxes=((0, 0),))),
+        (11, normal(boxes=((0, 0),), marker=READY)),
+        (1, g_side(10, "冻河")),
+        (100, normal(boxes=((0, 0),), marker=ACTIVE)),
+    )
+    event = replace(deploy(10.0, "冻河", location=(0, 0)), skills=MANUAL)
+    events, selects, skills, unread = follow(res, frames, tmp_path, [event])
+    assert [s.start for s in selects] == [21.1]
+    assert [(e.released, e.basis, e.unsure) for e in skills] == [(21.1, ReleaseBasis.SELECT, False)]
+    assert not items_at(compiled(events, selects, skills, unread), "/opers/0/skill_usage")
+
+
+def test_unsure_release_is_not_asked_when_every_possible_count_writes_the_same_usage():
+    # 点开放过两次，第三次生效没看到点开：放了两次或三次都写好了就用，不问
+    rs = readings(idle(40.0, 50.0), steady(50.0, 50.6), steady(50.6, 60.0, ACTIVE), idle(60.0, 70.0))
+    rs += readings(steady(70.0, 70.6), steady(70.6, 80.0, ACTIVE), idle(80.0, 88.0))
+    rs += readings(steady(88.0, 88.4), steady(88.4, 100.0, ACTIVE))
+    selects = [select_at(50.4, 50.6), select_at(70.4, 70.6)]
+    events = skill_events([operator()], selects, {0: rs}, present=lambda d, t: True)
+    assert [(e.released, e.unsure) for e in events] == [(50.6, False), (70.6, False), (88.4, True)]
+    draft = compiled([operator()], selects, events)
+    assert draft["copilot"]["opers"][0]["skill_usage"] == 1
+    assert not items_at(draft, "/opers/0/skill_usage")

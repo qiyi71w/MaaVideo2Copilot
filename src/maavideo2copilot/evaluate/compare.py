@@ -14,6 +14,7 @@ from typing import Any
 
 from maavideo2copilot.draft.format import ACTION, CATEGORY, DELETE, FIELD, REVIEW
 from maavideo2copilot.draft.protocol import CopilotProtocol, action_type, is_int, is_location, role_profession
+from maavideo2copilot.draft.usage import EVERY, JUDGE, release_effect, same_release
 from maavideo2copilot.observation import UnitKind
 
 DEPLOY = "Deploy"
@@ -55,9 +56,6 @@ NORMALIZED = "normalized"
 UNVERIFIABLE_FIELDS = ("location", "direction")
 SYMMETRIC_NOTE = "攻击范围在四个方向旋转下完全相同、技能和天赋也和朝向无关，朝向不影响执行，工具没有问朝向，不比较"
 
-# 技能用法的释放效果：好了就用（每次就绪都放）和自动判断时机（skill_usage 3）；其余是释放次数。
-EVERY = "every"
-JUDGE = "judge"
 # 时机条件：写了其中任何一个（取值不是“直接执行”的默认值）的动作是择时写法，否则是即时写法。
 _TIMING_DEFAULTS = {"kills": 0, "costs": 0, "cost_changes": 0, "cooling": -1, "elapsed_time": 0, "pre_delay": 0}
 
@@ -824,19 +822,6 @@ def _match_targets(tool: list[_Act], ref: list[_Act]) -> tuple[list[tuple[int, i
     return ordered, moved
 
 
-def _auto(usage: Any, times: Any) -> Any:
-    """一次技能用法设定的释放：不自动是 0 次，好了就用是 EVERY，使用 X 次是 X（skill_times 默认 1），自动判断是 JUDGE。"""
-    if not is_int(usage):
-        return 0
-    if usage == 1:
-        return EVERY
-    if usage == 3:
-        return JUDGE
-    if usage == 2:
-        return times if is_int(times) and times >= 1 else 1
-    return 0
-
-
 def _plus(a: Any, b: Any) -> Any:
     for token in (EVERY, JUDGE):
         if token in (a, b):
@@ -870,20 +855,15 @@ def _segments(settings: list[tuple[int, Any]], explicit: list[int]) -> tuple[Any
 
 def _effect(phases: list[tuple[int, _Phase]], explicit: list[int]) -> list[tuple[Any, ...]]:
     """释放效果的各种可能（_segments）：列为待确认项的设定按各个候选算，候选为空时没有可能的取值。"""
-    choices = [[(pos, _auto(u, t)) for u, t in product(p.usages, p.times)] for pos, p in phases]
+    choices = [[(pos, release_effect(u, t)) for u, t in product(p.usages, p.times)] for pos, p in phases]
     return [_segments(list(combo), explicit) for combo in islice(product(*choices), 4096)]
 
 
 def _same_effect(a: tuple[Any, ...], b: tuple[Any, ...]) -> bool:
-    """释放效果相同：段数相同，每一段取值相同，或者一边是好了就用、另一边释放至少两次（每次都即时的两次以上释放就写成
-    好了就用）。"""
+    """释放效果相同：段数相同，每一段在执行上相同（draft.usage.same_release）。"""
     if len(a) != len(b):
         return False
-    for x, y in zip(a, b, strict=True):
-        count = y if x == EVERY else x if y == EVERY else None
-        if x != y and not (is_int(count) and count >= 2):
-            return False
-    return True
+    return all(same_release(x, y) for x, y in zip(a, b, strict=True))
 
 
 def _subject_label(subject: tuple[Any, ...], ref: list[_RefDeploy]) -> Any:
@@ -964,7 +944,7 @@ def _usage(
             absorbed_ref.update(k for k, _ in missing)
         written = None
         if not any(p.value[0] is None for _, p in tool_phases if p.pending):
-            written = _segments([(pos, _auto(*p.value)) for pos, p in tool_phases], [])
+            written = _segments([(pos, release_effect(*p.value)) for pos, p in tool_phases], [])
         entry = {
             "subject": _subject_label(subject, ref),
             "tool": {"skill_usage": written, "pending": pending, "unmatched_skills": len(extra)},
