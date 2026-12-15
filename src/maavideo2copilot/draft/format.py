@@ -61,12 +61,18 @@ class DifficultyBasisJSON(TypedDict):
     evidence: list[EvidenceJSON]  # 开战前画面；没拍到或由参数指定时为空
 
 
+# 提示的类型：镜头移动。pointer 指向一个位置（/actions/N 是第 N 个动作之前），作业要在这里补移动镜头动作。
+CAMERA_MOVE = "camera_move"
+
+
 class HintJSON(TypedDict):
-    """提示：不阻止定稿的说明，例如同名冲突时 MAA 可能拖错卡。不写进作业。"""
+    """提示：不阻止定稿的说明，例如同名冲突时 MAA 可能拖错卡、对局中途镜头移动了。不写进作业。"""
 
     id: str  # 如 h1
     pointer: str  # 作业内的 JSON Pointer，指向提示涉及的动作（按草稿里的原始位置）
     message: str
+    kind: NotRequired[Literal["camera_move"]]  # 只有镜头移动的提示有：pointer 指向一个位置，见 CAMERA_MOVE
+    evidence: NotRequired[list[EvidenceJSON]]  # 只有镜头移动的提示有：移动前后的画面
 
 
 class UnitEventJSON(TypedDict):
