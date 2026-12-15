@@ -6,9 +6,9 @@ import cv2
 import numpy as np
 import pytest
 
-from maavideo2copilot.analyze import screen
-from maavideo2copilot.analyze.admission import split_battles
-from maavideo2copilot.analyze.deploy import Sample, find_cost_drops
+from maavideo2copilot.analyze import ocr, screen
+from maavideo2copilot.analyze.admission import admit, split_battles
+from maavideo2copilot.analyze.deploy import Sample, card_change, find_cost_drops
 from maavideo2copilot.analyze.ocr import Text, decode, decode_number
 from maavideo2copilot.analyze.pipeline import admission_frames, scan
 from maavideo2copilot.analyze.screen import (
@@ -20,6 +20,7 @@ from maavideo2copilot.analyze.screen import (
     ScreenReader,
     without_lost_signs,
 )
+from maavideo2copilot.analyze.video import UnsupportedVideo
 
 
 class NoIcons:
@@ -316,15 +317,71 @@ def test_a_reading_that_lost_its_minus_sign_is_unreadable():
 @pytest.mark.parametrize(
     ("costs", "kept"),
     [
-        ([-5, 5, 5, -1], [-5, None, None, -1]),
+        ([-5, 5, -1], [-5, None, -1]),
+        ([-5, 3, 3, -1], [-5, 3, 3, -1]),  # 连续两次正数：费用真的回到了正数
         ([-1, 0, 1, -8], [-1, 0, 1, -8]),  # 读到了 0：费用真的回到过正数，之后又部署了一次
         ([-5, 7, -5], [-5, 7, -5]),  # 添上负号也接不上前后，是别的误读，交给骤降的误读规则
-        ([4, 5, -5, None, -5], [4, 5, -5, None, -5]),  # 一边不是负数，不算夹在中间
-        ([-5, None, 5, None, -5], [-5, None, None, None, -5]),
+        ([4, 5, -5], [4, 5, -5]),  # 一边不是负数，不算夹在中间
+        ([-5, None, 5, None, -5], [-5, None, 5, None, -5]),  # 隔着读不出的帧，不算紧挨
     ],
 )
-def test_only_positive_readings_between_negative_ones_lose_their_value(costs, kept):
+def test_only_an_isolated_positive_reading_between_negative_ones_loses_its_value(costs, kept):
     assert without_lost_signs(costs) == kept
+
+
+def test_a_real_jump_from_negative_to_positive_keeps_the_positive_readings():
+    # 费用从 −5 真的涨到 3（例如关卡机制给费），两帧以后部署降到 −1：保留 3，降幅 4
+    samples, (battle,) = scanned(costs_script(*(["-5"] * 5 + ["3"] * 2 + ["-1"] * 5)))
+    assert [(d.before.cost, d.after.cost, d.amount) for d in battle_drops(samples, battle)] == [(3, -1, 4)]
+
+
+def test_a_battle_after_one_that_ended_with_a_negative_cost_is_read_as_if_alone():
+    second = [{"title": "1-7"}] * 2 + [{UPPER: (v, 0.99), "kills": "0/7"} for v in ["4"] * 5 + ["-5"] * 5]
+    samples, (_, battle) = scanned(costs_script(*(["3"] * 10 + ["-1"] * 10)) + [{}] * 10 + second)
+    assert [(d.before.cost, d.after.cost, d.amount) for d in battle_drops(samples, battle)] == [(4, -5, 9)]
+
+
+class ChangeVideo(ScriptVideo):
+    """剧本里可以写这一帧的整体差异分数（"change"），没写的是正常画面的 2.0。"""
+
+    def scan(self, step):
+        for i, now in enumerate(self.script):
+            self.ocr.now = now
+            yield i, rows_frame(), now.get("change", 2.0)
+
+
+def test_a_jump_cut_from_a_negative_to_a_positive_cost_is_rejected():
+    # 画面整体突变的同时费用从 −5 变成 3，击杀数不变，附近没有暂停和拖卡：费用这条强依据仍然起作用
+    script = costs_script(*(["-5"] * 25 + ["3"] * 16 + ["-1"] * 10))
+    script[len(OPENING) + 25] = {**script[len(OPENING) + 25], "change": 12.0}
+    fake = ScriptOcr()
+    samples = scan(ChangeVideo(fake, script), ScreenReader(fake, elite_icons=None, role_icons=NO_ICONS))
+    with pytest.raises(UnsupportedVideo, match="费用从 -5 变成 3"):
+        admit(admission_frames(samples), lambda k: 0)
+
+
+LINE_CHARS = ["", "-", "5", "1", "一"]  # 空白、负号、两个数字和别的横线
+LINE_BLANK = [0.97, 0.01, 0.01, 0.005, 0.005]
+LINE_FIVE = [0.005, 0.0, 0.99, 0.005, 0.0]
+
+
+def test_a_background_line_far_from_the_digits_is_not_a_minus_sign():
+    # 模型在那一步读成别的横线，离数字又隔着好几个空白步：只在负号和数字之间比较时负号的把握再高也不算
+    line = [0.001, 0.09, 0.0005, 0.0005, 0.908]
+    probs = np.array([LINE_BLANK, line, *[LINE_BLANK] * 4, LINE_FIVE, LINE_BLANK])
+    assert decode_number(probs, LINE_CHARS, [2, 3], 1).text == "5"
+
+
+def test_a_faint_leading_digit_read_as_a_line_keeps_the_positive_reading():
+    # 两位数 15 的首位读得淡，模型在那一步读成“一”：不是负号，仍读成 15，不按读不出处理
+    probs = np.array([LINE_BLANK, [0.001, 0.09, 0.0, 0.004, 0.905], LINE_BLANK, LINE_FIVE, LINE_BLANK])
+    text = decode_number(probs, LINE_CHARS, [2, 3], 1)
+    assert text.text == "15" and text.score >= screen._MIN_SCORE
+
+
+def test_a_minus_sign_too_far_from_the_digits_is_not_read():
+    probs = np.array([BLANK, [0.02, 0.97, 0.0, 0.01], *[BLANK] * (ocr._MINUS_GAP + 1), FIVE, BLANK])
+    assert decode_number(probs, NUMBER_CHARS, [2, 3], 1).text == "5"
 
 
 def name_strip(*blocks, dot=None):
@@ -594,6 +651,43 @@ def test_a_zero_cost_under_the_cost_icon_is_read_with_the_icon_moved_out_of_the_
     frame[588:616, 1126:1166] = ZERO_SHADE
     cards = ScreenReader(ZeroCardOcr(), elite_icons=None, role_icons=RoleIcons(icons)).cards(frame)
     assert [c.cost for c in cards] == [0, 13]
+
+
+THIRTEEN_SHADE, COUNT_BEFORE, COUNT_AFTER, OTHER_COUNT = 160, 77, 90, 60
+
+
+class ShortReadOcr:
+    """13 费卡（灰度 THIRTEEN_SHADE）原样读不出，补读的第 step 步（2：只认数字读原裁图；3：挪开图标的裁图）只读出
+    后一位“3”；旁边真的 3 费卡原样读成 3。数量角标按灰度作答：13 费卡拖卡前 ×2、拖卡后 ×1，3 费卡一直 ×2。"""
+
+    def __init__(self, step):
+        self.step = step
+
+    def __call__(self, image, digits=False):
+        shade, full = float(image.mean()), image.shape[0] == 28
+        if abs(shade - THIRTEEN_SHADE) < 2:
+            return Text("3", 0.98) if digits and full == (self.step == 2) else Text("", 0.0)
+        if abs(shade - COST_SHADE) < 2:
+            return Text("3", 0.98)
+        counts = {COUNT_BEFORE: "X2", COUNT_AFTER: "X1", OTHER_COUNT: "X2"}
+        return next((Text(t, 0.95) for s, t in counts.items() if abs(shade - s) < 2), Text("", 0.0))
+
+
+def short_read_frame(icons, count):
+    frame = strip(icons, [("medic", 1097, 590, False), ("caster", 1204, 590, False)])
+    frame[588:616, 1126:1166] = THIRTEEN_SHADE
+    frame[685:712, 1142:1187] = count
+    frame[685:712, 1249:1280] = OTHER_COUNT
+    return frame
+
+
+@pytest.mark.parametrize("step", [2, 3])
+def test_a_two_digit_card_cost_read_as_one_digit_does_not_confirm_a_deploy(icons, step):
+    reader = ScreenReader(ShortReadOcr(step), elite_icons=None, role_icons=RoleIcons(icons))
+    before = reader.cards(short_read_frame(icons, COUNT_BEFORE))
+    after = reader.cards(short_read_frame(icons, COUNT_AFTER))
+    assert [(c.cost, c.count) for c in before] == [(None, 2), (3, 2)]
+    assert card_change(before, after, 3) is None
 
 
 def test_no_cards_without_a_role_icon_in_the_bottom_right(icons):

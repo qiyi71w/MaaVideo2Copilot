@@ -198,21 +198,16 @@ def leading(votes: Sequence[int]) -> int:
 
 def without_lost_signs(costs: Sequence[int | None]) -> list[int | None]:
     """费用读数里没读出负号的读数改成读不出（None）。费用为负时，个别帧可能只读出数字、没读出负号，例如 −5 中间
-    夹着一次 5，会把部署的骤降当成没有持续的误读。夹在两次负数读数之间的一段正数读数（中间读不出的不算），添上负号后
-    每个都落在两边的负数读数之间（含两端）时，就是这种读数。费用真的从负数回到正数、又因部署降回负数时，中间会读到 0，
-    不在此列。costs 是按时间排列的读数，读不出为 None。"""
+    夹着一次 5，会把部署的骤降当成没有持续的误读。只认孤立的一次：一次正数读数，前后紧挨着的两次读数都是负数（中间
+    没有读不出的帧），添上负号后又落在这两次负数读数之间（含两端）。连续两次以上的正数读数是费用真的回到了正数，保留；
+    隔着读不出的帧（转场、结算、其他画面）不算紧挨，不跨对局。costs 是按时间排列的扫描读数，读不出为 None。"""
     result = list(costs)
-    last = None  # 上一次负数读数的下标；读到 0 以后为 None
-    for k, cost in enumerate(costs):
-        if cost is None or cost > 0:
+    for k in range(1, len(costs) - 1):
+        before, cost, after = costs[k - 1], costs[k], costs[k + 1]
+        if cost is None or cost <= 0 or before is None or after is None or before >= 0 or after >= 0:
             continue
-        if cost < 0 and last is not None:
-            low, high = sorted((costs[last], cost))
-            between = [j for j in range(last + 1, k) if costs[j] is not None]
-            if all(low <= -costs[j] <= high for j in between):
-                for j in between:
-                    result[j] = None
-        last = k if cost < 0 else None
+        if min(before, after) <= -cost <= max(before, after):
+            result[k] = None
     return result
 
 
@@ -487,8 +482,8 @@ def _red_share(image: np.ndarray) -> float:
 
 _COOLDOWN_RED = 0.6  # 卡片中部的红色像素至少占这么多，算再部署冷却（立绘本身偏红的干员卡约 0.3–0.5）
 _CARD_SAME = 6.0  # 卡片上的费用或角标裁图和上一次识别时的平均灰度差小于它，沿用上一次的读数
-# 卡片费用原样读不出时，裁图往下挪这么多像素（按图标的缩放换算）再读，避开压在数字上方的费用图标。110189 指挥中心
-# 的“0”挪 6–8 像素后只认数字的把握在 0.95 以上，原裁图只有 0.66–0.69。
+# 卡片费用原样读不出、只认数字读成把握不够的“0”时，裁图往下挪这么多像素（按图标的缩放换算）再读，避开压在数字上方的
+# 费用图标。
 _CARD_COST_LOWER = 8
 
 
@@ -604,16 +599,21 @@ class ScreenReader:
         return value
 
     def _card_cost_reader(self, scale: float) -> Callable[[np.ndarray], int | None]:
-        """卡片右上角费用的读法。先按原样识别；读不出时只认数字再读：先读原裁图，再读往下挪开 _CARD_COST_LOWER 像素
-        （按图标的缩放换算）的裁图。费用图标压在数字上方，单独一个“0”和图标连在一起时，原样识别常读成“ǒ”这类字符，
-        只认数字也没有把握；挪开图标就读得出。原样读得出的卡不再读。"""
+        """卡片右上角费用的读法。先按原样识别；读不出时只补读一种情况：单独一个“0”和上方的费用图标连在一起，原样识别
+        常读成“ǒ”这类字符。补读只认数字地读原裁图，读成“0”时才算：把握够了就是 0，不够再读往下挪开 _CARD_COST_LOWER
+        像素（按图标的缩放换算）、避开费用图标的裁图，也读成有把握的“0”才算。补读不接受别的数字：两位数的费用只读出
+        一位时（13 读成 3）会被当成另一个费用的卡。"""
 
         def read(image: np.ndarray) -> int | None:
-            for crop, digits in ((image, False), (image, True), (image[round(_CARD_COST_LOWER * scale) :], True)):
-                text = self._ocr(crop, digits=digits)
-                if text.score >= _MIN_SCORE and _CARD_COST.fullmatch(text.text):
-                    return int(text.text)
-            return None
+            text = self._ocr(image)
+            if text.score >= _MIN_SCORE and _CARD_COST.fullmatch(text.text):
+                return int(text.text)
+            zero = self._ocr(image, digits=True)
+            if zero.text != "0":
+                return None
+            if zero.score < _MIN_SCORE:
+                zero = self._ocr(image[round(_CARD_COST_LOWER * scale) :], digits=True)
+            return 0 if zero.text == "0" and zero.score >= _MIN_SCORE else None
 
         return read
 
