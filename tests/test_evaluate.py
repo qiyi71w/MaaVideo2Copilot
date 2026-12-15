@@ -979,20 +979,49 @@ def test_pending_share_of_actions_is_reported_per_battle(tmp_path):
 
 @pytest.mark.parametrize(
     ("candidates", "expected"),
-    [((X,), {"pending_miss": 1}), ((X, Y), {"pending_hit": 1})],
+    [((X,), {"silent_error": 2}), ((X, Y), {"pending_hit": 1})],
     ids=["候选里没有正确目标", "候选里有正确目标"],
 )
 def test_pending_skill_target_counts_once_by_its_candidates(candidates, expected):
+    # 候选里没有 Y、名字和格子也都对不上：不配成一对，草稿多出一次、参照漏掉一次
     truth = raw_reference([deploy(X, [5, 3]), deploy(Y, [5, 5]), act("Skill", name=Y)], {X: 0, Y: 0})
     draft = raw_draft([deploy(X, [5, 3]), deploy(Y, [5, 5]), act("Skill", name=X)], {X: 0, Y: 0})
     result = compare(draft.field("/actions/2/name", *candidates).data, truth, PROTOCOL)
     assert counts(result, "skill_action") == expected
 
 
-def test_pending_retreat_tile_without_the_right_candidate_is_pending_miss():
-    truth = raw_reference([deploy(X, [5, 3]), act("Retreat", location=[2, 2])], {X: 0})
-    draft = raw_draft([deploy(X, [5, 3]), act("Retreat", location=[2, 3])], {X: 0}).field("/actions/1/location", [2, 3])
-    assert counts(compare(draft.data, truth, PROTOCOL), "retreat") == {"pending_miss": 1}
+@pytest.mark.parametrize("kind", ["Retreat", "Skill"])
+@pytest.mark.parametrize(
+    ("deploys", "candidates", "expected"),
+    [
+        # 草稿对 Y、参照对 X，候选里没有 X 的格子：对象对不上，一多一漏
+        ([(X, [5, 3]), (Y, [5, 5])], [[5, 5], [4, 4]], [(2, None, "silent_error"), (None, 2, "silent_error")]),
+        # 两边都放了两个 X，草稿对的是另一个 X：名字对得上，配成一对，候选里没有正确的单位
+        ([(X, [5, 3]), (X, [5, 5])], [[5, 5], [4, 4]], [(2, 2, "pending_miss")]),
+        # 参照的格子在候选里
+        ([(X, [5, 3]), (Y, [5, 5])], [[5, 5], [5, 3]], [(2, 2, "pending_hit")]),
+    ],
+    ids=["对象对不上", "同名的另一个单位", "格子在候选里"],
+)
+def test_pending_target_pairs_only_when_the_name_or_tile_matches(kind, deploys, candidates, expected):
+    units = [deploy(name, tile) for name, tile in deploys]
+    usages = {name: 0 for name, _ in deploys}
+    truth = raw_reference([*units, act(kind, location=[5, 3])], usages)
+    draft = raw_draft([*units, act(kind, location=[5, 5])], usages).field("/actions/2/location", *candidates)
+    result = compare(draft.data, truth, PROTOCOL)
+    found = [(p["tool_action"], p["reference_action"], p["result"]) for p in result["action_positions"]]
+    assert sorted((p for p in found if p[2] != "normalized"), key=str) == expected
+
+
+def test_bullet_time_on_another_unit_is_not_paired():
+    # 两边的子弹时间都写在冻河的部署之前，但点开的单位不同
+    units = [deploy(X, [5, 3]), deploy(Y, [5, 5])]
+    usages = {X: 0, Y: 0, "冻河": 0}
+    truth = raw_reference([*units, act("BulletTime", name=X), deploy("冻河", [4, 4])], usages)
+    other = raw_draft([*units, act("BulletTime", name=Y), deploy("冻河", [4, 4])], usages)
+    assert counts(compare(other.data, truth, PROTOCOL), "bullet_time") == {"silent_error": 2}
+    same = raw_draft([*units, act("BulletTime", location=[5, 3]), deploy("冻河", [4, 4])], usages)
+    assert counts(compare(same.data, truth, PROTOCOL), "bullet_time") == {"correct": 1}
 
 
 def test_deletable_one_of_two_same_target_skills_is_the_extra_one():

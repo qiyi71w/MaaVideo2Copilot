@@ -667,6 +667,10 @@ class _Act:
     keys: frozenset[tuple[Any, ...]]  # 加上待确认项各候选认出的目标
     hits: frozenset[tuple[Any, ...]]  # 只按待确认项的候选认出的目标
     pending: bool  # 目标列为待确认项
+    # 写下的值和各候选认出的单位的名字和类别（名字, 是否干员）；按格子认出的预先摆在地图上的单位没有名字
+    names: frozenset[tuple[Any, bool]]
+    tiles: frozenset[tuple[Any, ...]]  # 动作的格子字段写下的值和各候选
+    place: tuple[Any, ...] | None  # 按写下的值认出的单位所在的格子（动作只写了名字时用）
     subject: tuple[Any, ...] | None  # 技能用法的对象：干员是 ("op", 名字)，其他单位同目标
     anchor: tuple[Any, ...] | None  # 前面最近一次部署的单位标识
     attach: tuple[str, int] | None  # 子弹时间：紧接着的部署、技能或撤退动作（类型，在这一类动作里的序号）
@@ -763,6 +767,9 @@ def _walk(
             hit_names = names[:1] if name_candidates is None else name_candidates
             hit_locations = locations[:1] if location_candidates is None else location_candidates
             hits = {resolve(n, loc)[0] for n in hit_names for loc in hit_locations}
+        labels = {_label(*resolve(n, loc)) for n in names for loc in locations}
+        tiles = {tuple(loc) for loc in locations if is_location(loc)}
+        place = next((tuple(tile) for entry, tile in field if entry is unit and is_location(tile)), None)
         if unit is not None:
             subject = ("op", unit.name) if unit.is_operator else unit.key
         elif top is not None and top[0] == "unit" and top[2]:
@@ -783,6 +790,9 @@ def _walk(
                 keys=frozenset(keys - {None}),
                 hits=frozenset(hits - {None}),
                 pending=pending,
+                names=frozenset(labels - {None}),
+                tiles=frozenset(tiles),
+                place=place,
                 subject=subject,
                 anchor=anchor,
                 attach=attach,
@@ -795,18 +805,35 @@ def _walk(
     return acts, others
 
 
+def _label(key: tuple[Any, ...] | None, unit: _Unit | None) -> tuple[Any, bool] | None:
+    """认出的目标的名字和类别：按名字认出、又不是对应上的那个单位时取写下的名字和类别，认出了场上的单位时取它的 label，
+    按格子认出的预先摆在地图上的单位没有名字。"""
+    if key is not None and key[0] == "unit":
+        return key[1], key[2]
+    return unit.label if unit is not None else None
+
+
+def _same_target(tool: _Act, ref: _Act) -> bool:
+    """草稿动作和人写作业的动作对象对得上：人写作业目标的名字和类别是草稿写下的值或候选认出的单位之一（同名单位按
+    类别区分），或者人写作业的格子（只写名字时是目标单位所在的格子）是草稿格子字段写下的值或候选之一。"""
+    if any(name in tool.names for name in ref.names):
+        return True
+    tiles = ref.tiles or ({ref.place} if ref.place is not None else set())
+    return bool(tiles & tool.tiles)
+
+
 def _match_targets(tool: list[_Act], ref: list[_Act]) -> tuple[list[tuple[int, int]], list[tuple[int, int]]]:
-    """技能或撤退动作的对应：先按先后对应目标相同的动作；目标列为待确认项、候选里又没有人写作业的目标的草稿动作，在剩下
-    的位置上也可以和人写作业的动作对应（计“待确认但候选中没有正确值”）。对应得一样多时优先前面最近一次部署也相同的，
-    再优先把带删除候选的草稿动作当作多出。剩下的动作里目标相同的再依次配对，这些动作和其他动作的先后与人写作业不同。
-    返回（按先后对应的，先后不同的）。"""
+    """技能或撤退动作的对应：先按先后对应目标相同的动作；目标列为待确认项、候选里又没有人写作业的目标、但对象对得上
+    （_same_target）的草稿动作，在剩下的位置上也可以和人写作业的动作对应（计“待确认但候选中没有正确值”）。对应得一样
+    多时优先前面最近一次部署也相同的，再优先把带删除候选的草稿动作当作多出。剩下的动作里目标相同的再依次配对，这些
+    动作和其他动作的先后与人写作业不同。返回（按先后对应的，先后不同的）。"""
 
     def pair(i: int, j: int) -> tuple[int, ...] | None:
         t, r = tool[i], ref[j]
         anchor = int(t.anchor == r.anchor)
         if r.top in t.keys:
             return 1, 0, anchor, 0
-        return (0, 1, anchor, 0) if t.pending else None
+        return (0, 1, anchor, 0) if t.pending and _same_target(t, r) else None
 
     ordered = _align(len(tool), len(ref), pair, 4, lambda i: (0, 0, 0, int(tool[i].deletable)))
     used_tool, used_ref = {i for i, _ in ordered}, {j for _, j in ordered}
@@ -1067,7 +1094,7 @@ def _compare_actions(
     for entry in usage:
         counts["skill_usage"][entry["result"]] += 1
 
-    # 子弹时间按写在哪个动作前对应：两边紧接着的动作是对应上的同一对动作。
+    # 子弹时间按写在哪个动作前对应：两边紧接着的动作是对应上的同一对动作，而且对象对得上（_same_target）。
     counterpart: dict[Any, tuple[str, int]] = {(DEPLOY, i): (DEPLOY, j) for i, j in pairs}
     for kind in (SKILL, RETREAT):
         counterpart.update({(kind, i): (kind, j) for i, j in ordered[kind] + moved[kind]})
@@ -1077,8 +1104,10 @@ def _compare_actions(
             ref_bullets.setdefault(act.attach, j)
     bullet_pairs = []
     for i, act in enumerate(tool_acts[BULLET_TIME]):
-        j = ref_bullets.pop(counterpart.get(act.attach), None) if act.attach is not None else None
-        if j is not None:
+        key = counterpart.get(act.attach) if act.attach is not None else None
+        j = ref_bullets.get(key) if key is not None else None
+        if j is not None and _same_target(act, ref_acts[BULLET_TIME][j]):
+            del ref_bullets[key]
             bullet_pairs.append((i, j))
 
     # 按先后对应上的动作（下标对），用来找漏掉的动作在草稿里对应的间隙。
