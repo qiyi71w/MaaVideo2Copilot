@@ -201,10 +201,12 @@ class _Builder:
         threshold: Threshold,
         extra_reasons: tuple[str, ...] = (),
         extra_values: tuple[Any, ...] = (),
+        notes: tuple[str, ...] = (),
     ) -> Any:
         """返回字段应填的值（把握最高的候选，没有候选时为 None）；需要确认时登记待确认项。
 
-        threshold 是这个字段的待确认阈值；extra_values 是工具没有给出把握程度的补充候选，排在识别出的候选之后。
+        threshold 是这个字段的待确认阈值；extra_values 是工具没有给出把握程度的补充候选，排在识别出的候选之后；
+        notes 只在需要确认时附在原因后面。
         """
         ranked = _ranked(candidates)
         reasons = [*extra_reasons, *uncertainty(candidates, threshold)]
@@ -215,7 +217,7 @@ class _Builder:
                 if _json_value(v) not in seen:
                     listed.append({"value": _json_value(v), "confidence": None})
                     seen.append(_json_value(v))
-            self.add(pointer, FIELD, reasons, listed, evidence)
+            self.add(pointer, FIELD, [*reasons, *notes], listed, evidence)
         return _json_value(ranked[0].value) if ranked else None
 
     def operation(self, pointer: str, reason: str, evidence: tuple[Evidence, ...]) -> None:
@@ -252,7 +254,8 @@ def compile_draft(
     """编译草稿。resources 是本次实际使用的两个上游的完整 SHA，
     minimum_required 取自该 MAA 提交的作业协议（见 protocol.load_protocol）。"""
     b = _Builder()
-    stage_name = b.field("/stage_name", obs.stage.candidates, obs.stage.evidence, thresholds.other)
+    stage = obs.stage
+    stage_name = b.field("/stage_name", stage.candidates, stage.evidence, thresholds.other, notes=stage.notes)
 
     # 动作序列：(视频时间, 先后次序, 动作, 证据, 部署事件)。同一时刻部署在倍速切换之前。
     timeline: list[tuple[float, int, dict[str, Any], tuple[Evidence, ...], DeployEvent | None]] = []

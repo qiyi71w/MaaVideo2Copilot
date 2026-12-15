@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from maavideo2copilot.resources import validate
-from maavideo2copilot.resources.errors import ResourceError
+from maavideo2copilot.resources.errors import MissingResource, ResourceError
 from maavideo2copilot.resources.validate import Validator
 
 FULL_SHA = re.compile(r"[0-9a-f]{40}")
@@ -45,6 +45,8 @@ ROLE_ICONS = {
     role.lower(): f"resource/template/Battle/OperRole/BattleOperRole{role}.png"
     for role in ("Caster", "Drone", "Medic", "Pioneer", "Sniper", "Special", "Support", "Tank", "Warrior")
 }
+# 结算画面左上角“OPERATION”后面的关卡标志模板（1280×720 画面上的大小），MAA 用它判断是不是磨难关卡。
+TOUGH_EMBLEM = "resource/template/Battle/StageDrops/StageDrops-Difficulty-Tough.png"
 
 _EXCEL = "zh_CN/gamedata/excel/"
 CHARACTER_TABLE = _EXCEL + "character_table.json"
@@ -163,7 +165,8 @@ class GitHub:
         try:
             return _opener.open(urllib.request.Request(url, headers=headers), timeout=TIMEOUT_SECONDS)
         except urllib.error.HTTPError as e:
-            raise ResourceError(f"请求失败：{url}（HTTP {e.code}）") from e
+            error = MissingResource if e.code == 404 else ResourceError
+            raise error(f"请求失败：{url}（HTTP {e.code}）") from e
         except (urllib.error.URLError, OSError, http.client.HTTPException) as e:
             reason = getattr(e, "reason", e)
             raise ResourceError(f"无法访问 {url}：{reason}") from e

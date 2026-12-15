@@ -106,6 +106,8 @@ _KILLS = re.compile(r"(\d{1,3})/\d{1,3}")
 # “0/7”这类读数里的斜杠读成 1（“017”）；补边后这类读数大多能读对，但补边也会让少数原本读对的帧读不出，所以只用来补读。
 _KILLS_PAD = 8
 _STAGE_CODE = re.compile(r"[0-9A-Z]+(?:-[0-9A-Z]+)+")
+# 悖论模拟的开场标题：关卡代号的位置上写的是“悖论模拟”，下面一行是关卡名。读到它时 Reading.title 记为这个值。
+PARADOX_TITLE = "悖论模拟"
 _DASHES = str.maketrans({"—": "-", "–": "-", "－": "-", "_": "-", "一": "-"})
 _DARK_LEVEL = 40  # 整帧平均灰度低于它算暗场
 _ACTIVE_LEVEL = 200  # 倍速箭头最亮处达到它，按钮才是可点的状态
@@ -151,7 +153,7 @@ class Reading:
     kills: int | None = None  # 击杀数，只在战斗画面读
     level: float | None = None  # 战场中央的平均灰度，只在常规机位读
     speed: SpeedIcon | None = None  # 只在常规机位读
-    title: str | None = None  # 关卡代号，只在要求时读
+    title: str | None = None  # 关卡代号（悖论模拟是 PARADOX_TITLE），只在要求时读
     stage_name: str | None = None  # 关卡代号下方的关卡名，读到关卡代号时才读；可能带着背景里读出的杂字
     roster: tuple[Text, ...] = ()  # 编队界面上各干员卡的干员名，只在编队界面读
     start_button: str | None = None  # 开战前画面按钮上的字（START_BUTTONS 之一），只在开战前画面读
@@ -341,6 +343,33 @@ class EliteIcons:
         )
 
 
+# 结算画面左上角“OPERATION”后面的关卡标志，做法和阈值同 MAA 掉落识别判断磨难关卡（StageDrops-Difficulty-Tough）：
+# 在左上角找标志模板，找到后数标志里饱和的红色像素，超过 _TOUGH_RED 个是磨难关卡。
+TOUGH_EMBLEM_REGION = (0, 0, 220, 220)
+_EMBLEM_MIN_SCORE = 0.6
+_TOUGH_RED = 100
+_RED_HSV = (((0, 150, 100), (2, 255, 255)), ((177, 150, 100), (179, 255, 255)))
+
+
+class ToughEmblem:
+    """拿 MAA 的关卡标志模板看结算画面：是不是磨难关卡。"""
+
+    def __init__(self, template: Path):
+        self._template = cv2.imdecode(np.fromfile(template, np.uint8), cv2.IMREAD_COLOR)
+
+    def __call__(self, frame: np.ndarray) -> bool | None:
+        """标志是红色的（磨难关卡）时为 True，是别的颜色时为 False，找不到标志时为 None。"""
+        region = _crop(frame, TOUGH_EMBLEM_REGION)
+        scores = np.nan_to_num(cv2.matchTemplate(region, self._template, cv2.TM_CCOEFF_NORMED))
+        _, best, _, (x, y) = cv2.minMaxLoc(scores)
+        if best < _EMBLEM_MIN_SCORE:
+            return None
+        h, w = self._template.shape[:2]
+        hsv = cv2.cvtColor(region[y : y + h, x : x + w], cv2.COLOR_BGR2HSV)
+        red = sum(cv2.countNonZero(cv2.inRange(hsv, np.array(lo), np.array(hi))) for lo, hi in _RED_HSV)
+        return red > _TOUGH_RED
+
+
 DRONE = "drone"  # 召唤物和关卡装置的职业图标（召唤物图标）
 _CARD_BAND = (540, 700)  # 待部署区卡片的职业图标所在的横条，包括拖卡时被选中、抬起来的那张卡
 _CARD_RIGHT = 1120  # 最右边一张卡的职业图标在这条竖线右边
@@ -511,8 +540,11 @@ class ScreenReader:
         return None
 
     def title(self, frame: np.ndarray) -> str | None:
+        """开场标题里的关卡代号；悖论模拟的开场标题读成 PARADOX_TITLE（叠在战斗画面上时可能带着背景里读出的杂字）。"""
         text = self._text(frame, TITLE_REGION)
-        return normalize_stage_code(text) if text else None
+        if not text:
+            return None
+        return PARADOX_TITLE if PARADOX_TITLE in text else normalize_stage_code(text)
 
     def stage_name(self, frame: np.ndarray) -> str | None:
         text = self._ocr(_crop(frame, STAGE_NAME_REGION)).text.strip()

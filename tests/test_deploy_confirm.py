@@ -171,7 +171,7 @@ def find(res, steps, tmp_path, devices=None, roster=()):
         tmp_path,
         Identifier(res),
         tuple(roster),
-        stage_devices(res, stage_map.info) if devices is None else devices,
+        stage_devices(res.stage_level(stage_map.info)) if devices is None else devices,
         summons_of(res),
     )
     samples = []
@@ -404,7 +404,7 @@ def finder_of(res, frames, tmp_path, fps=10.0, scan=2, roster=(), devices=(), pr
         tmp_path,
         Identifier(res),
         tuple(roster),
-        [*stage_devices(res, stage_map.info), BARRICADE, *devices],
+        [*stage_devices(res.stage_level(stage_map.info)), BARRICADE, *devices],
         summons_of(res),
         preplaced or {},
     )
@@ -558,7 +558,11 @@ def test_unsure_category_with_a_directional_summon_needs_a_real_direction(res, k
         kind=tuple(Candidate(k, 0.5) for k in kinds),
     )
     events = [deploy_event("凯尔希", (2, 0)), mon3tr, deploy_event("障碍物", (1, 0), UnitKind.DEVICE, None, t=40.0)]
-    units = (*summons_of(res)("凯尔希"), *stage_devices(res, res.find_stages("act56side_ex04#f#")[0]), *extra)
+    units = (
+        *summons_of(res)("凯尔希"),
+        *stage_devices(res.stage_level(res.find_stages("act56side_ex04#f#")[0])),
+        *extra,
+    )
     draft = draft_of(res, events, units=units)
     (item,) = [p for p in draft["pending"] if p["pointer"] == "/actions/1/direction"]
     values = [c["value"] for c in item["candidates"]]

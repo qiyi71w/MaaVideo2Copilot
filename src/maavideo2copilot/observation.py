@@ -132,6 +132,7 @@ class Estimate(Generic[T]):
 
     candidates: tuple[Candidate[T], ...]
     evidence: tuple[Evidence, ...]
+    notes: tuple[str, ...] = ()  # 列为待确认项时附在原因后面的说明，例如格子按哪一关的地图换算
 
 
 @dataclass(frozen=True)

@@ -341,7 +341,7 @@ def skill_finder(res, frames, tmp_path, devices=(), preplaced=None):
         tmp_path,
         Identifier(res),
         (),
-        [*stage_devices(res, stage_map.info), BARRICADE, *devices],
+        [*stage_devices(res.stage_level(stage_map.info)), BARRICADE, *devices],
         summons_of(res),
         preplaced or {},
     )

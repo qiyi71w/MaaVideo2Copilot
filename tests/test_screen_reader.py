@@ -7,7 +7,7 @@ import numpy as np
 import pytest
 
 from maavideo2copilot.analyze import screen
-from maavideo2copilot.analyze.admission import split_battles
+from maavideo2copilot.analyze.admission import admit, split_battles
 from maavideo2copilot.analyze.deploy import Sample, find_cost_drops
 from maavideo2copilot.analyze.ocr import Text, decode
 from maavideo2copilot.analyze.pipeline import admission_frames, scan
@@ -216,6 +216,15 @@ def test_a_title_read_in_mid_battle_keeps_the_cost_position(kills):
     samples, battles = scanned(OPENING + battle + [stray] + after)
     assert len(battles) == 1
     assert [s.reading.cost for s in samples[-2:]] == [11, 11]
+
+
+@pytest.mark.parametrize("title", ["悖论模拟", "悖论模拟丶"], ids=["clean", "with-clutter"])
+def test_paradox_simulation_title_is_an_opening_title(title):
+    # 悖论模拟的开场标题“悖论模拟”还叠在战场上时就部署了：击杀数是 0，第一个战斗帧上检测到 1 名干员，照样受支持
+    battle = {UPPER: ("10", 0.97), LOWER: ("10", 0.95), "kills": "0/31"}
+    samples, (battle_span,) = scanned([{"title": title}] * 5 + [{**battle, "title": title}] * 5 + [battle] * 20)
+    assert {s.title for s in samples[:10]} == {screen.PARADOX_TITLE}
+    assert admit(admission_frames(samples), lambda k: 1) == battle_span
 
 
 def test_digit_only_decoding_reads_a_lone_zero_but_not_noise():
@@ -510,3 +519,39 @@ def test_summon_icon_on_the_panel_marks_a_summon_panel(icons, role, summon):
 
 def test_unrecognised_panel_icon_gives_no_reading(icons):
     assert RoleIcons(icons).panel(FRAME) is None
+
+
+# ---- 结算画面的关卡标志 ----
+
+RED, GREY = (30, 30, 220), (90, 90, 90)  # BGR：磨难关卡的红色标志，别的模式同样亮度的灰色
+
+
+def emblem(colour):
+    """54×48 的标志：灰度随机花纹，中间 20×20 的一块涂成 colour。"""
+    pattern = np.random.default_rng(3).integers(0, 256, (48, 54), dtype=np.uint8)
+    image = cv2.cvtColor(pattern, cv2.COLOR_GRAY2BGR)
+    image[14:34, 17:37] = colour
+    return image
+
+
+@pytest.fixture
+def tough_emblem(tmp_path):
+    path = tmp_path / "tough.png"
+    cv2.imwrite(str(path), emblem(RED))
+    return screen.ToughEmblem(path)
+
+
+def settlement_with(image):
+    frame = FRAME.copy()
+    frame[64 : 64 + image.shape[0], 74 : 74 + image.shape[1]] = image
+    return frame
+
+
+@pytest.mark.parametrize(("colour", "tough"), [(RED, True), (GREY, False)], ids=["red", "grey"])
+def test_settlement_emblem_tells_whether_the_stage_is_adverse(tough_emblem, colour, tough):
+    assert tough_emblem(settlement_with(emblem(colour))) is tough
+
+
+def test_settlement_without_the_emblem_gives_no_reading(tough_emblem):
+    assert tough_emblem(FRAME) is None
+    assert tough_emblem(settlement_with(np.random.default_rng(9).integers(0, 256, (48, 54, 3), np.uint8))) is None
