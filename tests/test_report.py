@@ -298,3 +298,5 @@ def test_camera_move_hint_shows_its_position_and_frames(tmp_path):
     assert "0:25.0–0:27.0" in page.text[row] and "补移动镜头动作" in page.text[row]
     assert hid in page.anchors[row] and row in page.anchors[hid]
     assert hid not in page.anchors["a2"]
+    # 提示区的导语不再说提示不用处理：镜头移动的提示要在作业里补动作
+    assert "提示不用处理" not in html and "要在定稿后的作业里补上移动镜头动作" in html

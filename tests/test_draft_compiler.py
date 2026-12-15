@@ -4,7 +4,6 @@ from dataclasses import replace
 import pytest
 
 from maavideo2copilot.draft import Threshold, Thresholds, compile_draft
-from maavideo2copilot.draft.compiler import VIEW_UNKNOWN_REASON
 from maavideo2copilot.observation import (
     CameraMove,
     Candidate,
@@ -91,16 +90,28 @@ def test_camera_move_hint_marks_the_position_before_the_next_action():
     assert [e["image"] for e in hint["evidence"]] == ["camera-025.0-before.jpg", "camera-025.0-after.jpg"]
     # 移动以后视角估不出来的部署：格子列为待确认项，原因写明；不写移动镜头动作
     (item,) = items_at(draft, "/actions/1/location")
-    assert item["reason"].startswith(VIEW_UNKNOWN_REASON)
+    assert "镜头移动以后" in item["reason"] and "估不出来" in item["reason"]
     assert all(a["type"] != "MoveCamera" for a in draft["copilot"]["actions"])
     # 估出了视角：提示照样有，说明格子按移动后的视角写
     (hint,) = compile_(observe(deploys, moves=(camera_move(25.0, estimated=True),)))["hints"]
     assert "按移动后的视角写" in hint["message"]
 
 
-def test_camera_move_after_the_last_deploy_needs_no_hint():
+def test_deploy_while_the_camera_moves_is_pending_with_its_own_reason():
+    draft = compile_(observe([deploy(26.0, "德克萨斯", flags={Flag.VIEW_MOVING})], moves=(camera_move(25.0),)))
+    (item,) = items_at(draft, "/actions/0/location")
+    assert "镜头移动的过程中" in item["reason"]
+
+
+def test_camera_move_after_the_last_deploy_still_has_a_hint():
     draft = compile_(observe([deploy(18.0, "塔露拉")], toggles=(60.0,), moves=(camera_move(50.0),)))
-    assert draft["hints"] == []
+    (hint,) = draft["hints"]
+    # 位置在部署之后、倍速切换之前；照样提醒补移动镜头动作，带移动前后的画面；不阻止定稿，也不写这个动作
+    assert (hint["pointer"], hint["kind"]) == ("/actions/1", "camera_move")
+    assert "MoveCamera" in hint["message"] and "没有部署" in hint["message"]
+    assert len(hint["evidence"]) == 2
+    assert not [p for p in draft["pending"] if p["pointer"].startswith("/actions/1")]
+    assert all(a["type"] != "MoveCamera" for a in draft["copilot"]["actions"])
 
 
 def compile_(obs, **kwargs):

@@ -121,12 +121,14 @@ class Sample:
 @dataclass(frozen=True)
 class CameraSegment:
     """移镜以后的一段视角：从帧 start 起，相机在地图平面上平移了 shift（见 camera.Shift）。移动后的视角估不出来时
-    shift 为 None，hypotheses 是推测的几种平移，由 DeployFinder 在识别这一段的部署之前补上（见 camera.shift_hypotheses）。"""
+    shift 为 None，hypotheses 是推测的几种平移，由 DeployFinder 在识别这一段的部署之前补上（见 camera.shift_hypotheses）。
+    从 start 到 settled 之前（不含）是移镜的过程：最后一张移镜前的画面之后、新视角稳定下来之前，这时的视角说不准。"""
 
     start: int
     time: float  # 移镜前最后一张常规机位画面的视频时间
     shift: Shift | None
     hypotheses: tuple[Shift, ...] = ()
+    settled: int | None = None  # 新视角稳定下来的第一帧；None 表示和 start 相同
 
 
 @dataclass(frozen=True)
@@ -140,7 +142,8 @@ class StageGeometry:
     view: Sequence[Sequence[float]] = ()  # 关卡地图的相机位置（StageMap.view），移镜以后重新投影时用
     segments: tuple[CameraSegment, ...] = ()  # 移镜以后的各段视角，按 start 排列
     weight: float = 1.0  # at 给出几种可能的视角时，这一种的可能性
-    known: bool = True  # False：移动后的视角估不出来，这是推测的视角之一，格子要列为待确认项
+    known: bool = True  # False：移动后的视角估不出来或者正在移镜，这是可能的视角之一，格子要列为待确认项
+    moving: bool = False  # True：正在移镜，这是移镜前或移镜后的视角之一
     _cache: dict[Shift, tuple[dict, dict]] = field(default_factory=dict, init=False, repr=False, compare=False)
 
     def segment(self, index: int) -> CameraSegment | None:
@@ -149,13 +152,21 @@ class StageGeometry:
 
     def at(self, index: int) -> tuple["StageGeometry", ...]:
         """帧 index 时的换算。还没有移镜、或者移动后的视角估出来了时只有一个；移动后的视角估不出来时是推测的几种
-        视角（known 为 False，weight 是各自的可能性），调用方按 weight 合并各视角下的结论；还没有推测时为空。"""
+        视角（known 为 False，weight 是各自的可能性），调用方按 weight 合并各视角下的结论；还没有推测时为空。
+        正在移镜时（见 CameraSegment.settled）是移镜前和移镜后的各种视角，各占一半可能性，known 都为 False、moving
+        为 True。"""
         seg = self.segment(index)
         if seg is None:
             return (self,)
         if seg.shift is not None:
-            return (self._shifted(seg.shift, 1.0, True),)
-        return tuple(self._shifted(s, 1 / len(seg.hypotheses), False) for s in seg.hypotheses)
+            after = (self._shifted(seg.shift, 1.0, True),)
+        else:
+            after = tuple(self._shifted(s, 1 / len(seg.hypotheses), False) for s in seg.hypotheses)
+        if seg.settled is None or index >= seg.settled:
+            return after
+        before = self.at(seg.start - 1)
+        share = 0.5 if before and after else 1.0
+        return tuple(self._variant(g, g.weight * share, False, True) for g in (*before, *after))
 
     def with_hypotheses(self, segment: CameraSegment, hypotheses: Sequence[Shift]) -> "StageGeometry":
         """给估不出视角的那一段补上推测的平移。"""
@@ -169,6 +180,9 @@ class StageGeometry:
             )
         normal, side = self._cache[shift]
         return StageGeometry(self.tiles, normal, side, self.view, (), weight, known)
+
+    def _variant(self, geo: "StageGeometry", weight: float, known: bool, moving: bool) -> "StageGeometry":
+        return StageGeometry(self.tiles, geo.normal, geo.side, self.view, (), weight, known, moving)
 
     def deployable(self, positions: frozenset[str] = frozenset()) -> set[Tile]:
         """可部署的格子；给了 position 时，只取格子类型和其中某个 position 对得上的格子。"""
@@ -591,8 +605,9 @@ class DeployFinder:
         units: Sequence[Unit],
     ) -> None:
         """第 k 次骤降落在移动后视角估不出来、还没推测过视角的一段里时，先读一遍这段里的各次部署，按朝向选择 UI 的
-        位置推测几种可能的视角（camera.shift_hypotheses），补进 self.geo。这段里有部署、却推不出任何视角时（例如部署
-        都没有朝向选择界面），格子无从换算，这一局不受支持。"""
+        位置推测几种可能的视角（camera.shift_hypotheses），补进 self.geo。移镜过程中的部署（见 CameraSegment.settled）
+        可能还是移镜前的视角，不拿来推测。这段里有部署、却推不出任何视角时（例如部署都没有朝向选择界面），格子无从
+        换算，这一局不受支持。"""
         segment = self.geo.segment(drops[k].after.index)
         if segment is None or segment.shift is not None or segment.hypotheses:
             return
@@ -607,7 +622,8 @@ class DeployFinder:
             if seen is None:
                 continue
             deploys += 1
-            if seen.ui_center is not None:
+            settled = segment.settled if segment.settled is not None else segment.start
+            if seen.ui_center is not None and seen.drop_index >= settled:
                 placements.append(Placement(seen.ui_center, frozenset(self._allowed(seen.identity, set()))))
         self._claimed = claimed  # 正式识别时还要用这些卡片变化
         hypotheses = shift_hypotheses(self.geo.tiles, self.geo.view, placements)
@@ -814,7 +830,7 @@ class DeployFinder:
             xs, ys = zip(*(ui.center for _, ui in run), strict=True)
             ui_center = (float(np.median(xs)), float(np.median(ys)))
         views = self.geo.at(drop_index)
-        verdict = self._preplaced_verdict(identity, units, ui_center, views[0].side if views else {}, signals, change)
+        verdict = self._preplaced_verdict(identity, units, ui_center, [g.side for g in views], signals, change)
         if verdict == _NOT_DEPLOY:
             return None
         if drop.no_drop:
@@ -915,7 +931,11 @@ class DeployFinder:
         geo, _, dropped, _ = max(located, key=lambda item: item[1].get(top, 0.0) * item[0].weight)
         detected = any(item[3] for item in located)
         known = all(item[0].known for item in located)
-        grid_note = "" if known else "；移动镜头以后的视角估不出来，网格是推测的视角之一"
+        moving = any(item[0].moving for item in located)
+        if moving:
+            grid_note = "；部署时镜头正在移动，网格是移动前后可能的视角之一"
+        else:
+            grid_note = "" if known else "；移动镜头以后的视角估不出来，网格是推测的视角之一"
 
         kinds = {c.value for c in identity.kind}
         directional = bool(identity.name) and any(
@@ -936,7 +956,7 @@ class DeployFinder:
         flags = (
             identity.flags(self.roster)
             | ({Flag.UNCONFIRMED} if unsure else set())
-            | (set() if known else {Flag.VIEW_UNKNOWN})
+            | ({Flag.VIEW_MOVING} if moving else set() if known else {Flag.VIEW_UNKNOWN})
         )
 
         panel = self._panel_evidence(seen.panels, identity, number)
@@ -1023,7 +1043,7 @@ class DeployFinder:
         identity: Identity,
         units: Sequence[Unit],
         ui_center: tuple[float, float] | None,
-        side: Mapping[Tile, tuple[float, float]],
+        sides: Sequence[Mapping[Tile, tuple[float, float]]],
         signals: DeploySignals,
         change: CardChange | None,
     ) -> str | None:
@@ -1037,13 +1057,15 @@ class DeployFinder:
           角色加 1 说明是点开；菱形中心在别的格子上、剩余可放置角色减 1、卡片变化说明是部署。只有一边的线索时按它
           判定，两边都有或都没有时分不清；
         - 名字读不出、菱形中心落在预置装置的格子上：有卡片变化或剩余可放置角色减 1 时照常算部署；只有剩余可放置
-          角色加 1 时不算部署；都没有时分不清。"""
-        on = self._preplaced_at(ui_center, side)
+          角色加 1 时不算部署；都没有时分不清。
+        sides 是部署时可能的各种视角下侧视机位的投影格心（见 StageGeometry.at）。菱形中心落不落在预置装置的格子上，
+        要各种视角的结论一致才算一条线索；结论不一致时这条线索不算数，结果和视角的先后无关。"""
+        ons = [self._preplaced_at(ui_center, side) for side in sides] or [None]
         deploying = change is not None or signals.remaining_change == -1
         if not identity.name:
-            if on is None or deploying:
+            if all(on is None for on in ons) or deploying:
                 return None
-            if signals.remaining_change == 1:
+            if signals.remaining_change == 1 and all(on is not None for on in ons):
                 print("  名字没读出，菱形中心在预置装置上，剩余可放置角色加 1：不算部署", file=sys.stderr)
                 return _NOT_DEPLOY
             return _UNSURE
@@ -1058,9 +1080,9 @@ class DeployFinder:
         if sure and not any(deployable(c.value) for c in identity.name):
             print(f"  面板名字「{name}」是本关的预置装置：点开装置不算部署", file=sys.stderr)
             return _NOT_DEPLOY
-        on_same = on is not None and on.name == name
-        clicked = on_same or signals.remaining_change == 1
-        deploying = deploying or (ui_center is not None and not on_same)
+        on_same = [on is not None and on.name == name for on in ons]
+        clicked = all(on_same) or signals.remaining_change == 1
+        deploying = deploying or (ui_center is not None and not any(on_same))
         if clicked and not deploying:
             print(f"  「{name}」既是可部署单位又是预置装置，这次是点开预置装置：不算部署", file=sys.stderr)
             return _NOT_DEPLOY

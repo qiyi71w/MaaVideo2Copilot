@@ -47,6 +47,9 @@ class Flag(StrEnum):
     UNCONFIRMED = "unconfirmed"
     # 部署在镜头移动以后，移动后的视角从画面上估不出来：格子是在推测的几种视角下换算的，要列为待确认项
     VIEW_UNKNOWN = "view_unknown"
+    # 部署在镜头移动的过程中（移镜前最后一张画面之后、新视角稳定之前）：格子是在移镜前后的各种视角下换算的，要列为
+    # 待确认项
+    VIEW_MOVING = "view_moving"
 
 
 class UnitKind(StrEnum):

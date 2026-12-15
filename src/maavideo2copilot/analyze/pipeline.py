@@ -235,18 +235,22 @@ def camera_segments(video: Video, moves: Sequence[camera.Move], view: Sequence[S
                 shift = camera.estimate_shift(before, after, view, base)
             shifts.append(shift)
             current = len(shifts) - 1
-        segments.append(CameraSegment(move.before.index + 1, move.before.time, shifts[current]))
+        segments.append(
+            CameraSegment(move.before.index + 1, move.before.time, shifts[current], settled=move.after.index)
+        )
     return segments
 
 
 def cuts_outside_moves(
     cuts: Sequence[SuspectedCut], samples: Sequence[Scanned], moves: Sequence[camera.Move]
 ) -> list[SuspectedCut]:
-    """准入找到的可能剪辑里，去掉和移镜重叠的：移镜时画面整体变了，击杀数也可能接着涨，那是移镜，不是跳剪。"""
+    """准入找到的可能剪辑里，去掉移镜那一刻造成的：突变前一帧还是移镜前的视角（不晚于移镜前最后一张画面），突变后
+    已经离开了它。移镜时画面整体变了，击杀数也可能接着涨，那是移镜，不是跳剪。突变前镜头已经离开了原来的视角（例如
+    平移途中）的突变和移镜无关，照样列出来。"""
     return [
         cut
         for cut in cuts
-        if not any(samples[cut.before].time < m.after.time and samples[cut.after].time > m.before.time for m in moves)
+        if not any(samples[cut.before].time <= m.before.time < samples[cut.after].time for m in moves)
     ]
 
 
@@ -396,9 +400,9 @@ def analyze(
         ]
     )
     unsettled = moves.unsettled
-    if unsettled is not None and any(e.video_time >= unsettled.time for e in deployments):
+    if unsettled is not None and any(e.video_time > unsettled.time for e in deployments):
         raise UnsupportedVideo(
-            f"{clock(unsettled.time)} 起常规机位的画面和之前的视角对不上，又一直没有稳定成新的视角，判断不了镜头有没有"
+            f"{clock(unsettled.time)} 以后常规机位的画面和之前的视角对不上，又一直没有稳定成新的视角，判断不了镜头有没有"
             "移动，这以后部署的格子无从换算"
         )
     by_index = {s.index: s for s in samples}

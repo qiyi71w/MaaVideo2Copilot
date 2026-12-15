@@ -322,6 +322,7 @@ def _timeline(draft: DraftJSON) -> str:
             f"{flags}{_hint_links(hints.get(i, []))}{_evidence(items)}</div></li>"
         )
     rows += [_cut_row(item) for i, group in sorted(cuts.items()) if i >= len(actions) for item in group]
+    rows += [_camera_row(hint) for i, group in sorted(moves.items()) if i >= len(actions) for hint in group]
     return f'<ol class="timeline">{"".join(rows)}</ol>'
 
 
@@ -347,7 +348,13 @@ def _hints(draft: DraftJSON) -> str:
             f'<li class="hint" id="{hid}"><div class="item-head"><h3><span class="hid">{hid}</span>{_e(where)}</h3>'
             f'{link}</div><p class="reason">{_e(hint["message"])}</p>{shown}</li>'
         )
-    lead = '<p class="lead">提示不用处理，也不影响定稿；用 MAA 运行作业时，留意这些步骤。</p>'
+    if any(hint.get("kind") == CAMERA_MOVE for hint in hints):
+        lead = (
+            '<p class="lead">提示不影响定稿。镜头移动的提示要在定稿后的作业里补上移动镜头动作；'
+            "其他提示在用 MAA 运行作业时留意。</p>"
+        )
+    else:
+        lead = '<p class="lead">提示不用处理，也不影响定稿；用 MAA 运行作业时，留意这些步骤。</p>'
     return f'{lead}<ul class="hints">{"".join(items)}</ul>'
 
 

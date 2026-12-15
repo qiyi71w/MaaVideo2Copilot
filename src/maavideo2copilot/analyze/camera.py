@@ -1,10 +1,14 @@
 """移动镜头（移镜）：有些关卡打到一定击杀数后整体平移视角，人写作业里对应移动镜头动作 MoveCamera。移镜以后，
 格子要按移动后的视角换算（见 deploy.StageGeometry.at）。
 
-- 识别（find_moves）：只看常规机位的扫描帧，比较战场中央（VIEW_REGION）的缩略图。相邻两张缩略图之间用相位相关
-  求整体位移，位移不到 _SAME 像素就是同一个视角。和当前视角对不上的画面先记下来：之后又对上了，是暂停、技能特效、
-  单位走动一类的局部或暂时的变化；这些画面彼此对得上、稳定了 _STABLE 秒以上，而且一直没有回到原来的视角，才是
-  移镜。侧视机位（拖卡、点开场上单位）不是常规机位，不参与比较；纹理太少的画面（变黑的转场）也不比较。
+- 识别（find_moves）：只看常规机位的扫描帧，比较战场中央（VIEW_REGION）的缩略图（相位相关求整体位移）。每张画面
+  都和当前视角的参照帧比，不和上一张画面比：位移不到 _DRIFT 像素就是同一个视角。参照帧只在画面和它几乎重合（位移
+  不到 _SAME 像素）、又已经隔了 _REFRESH 秒时才换成当前画面，所以缓慢平移的位移会累计起来，平移速度不到每秒
+  _SAME / _REFRESH 像素（约每 90 秒一格）才会被当成同一个视角；参照帧也不会太旧，画面内容的变化（单位、特效、
+  地图上的变化）不会让它对不上。和参照帧对不上的画面先记下来：之后又对上了，是暂停、技能特效、单位走动一类的局部
+  或暂时的变化；这些画面彼此对得上（都和其中第一张比）、稳定了 _STABLE 秒以上，而且一直没有回到原来的视角，才是
+  移镜。新视角在对局开始 _OPENING 秒以内就出现的，是开场的镜头动画，只换参照帧，不算移镜。侧视机位（拖卡、点开场上单位）
+  不是常规机位，不参与比较；纹理太少的画面（变黑的转场）也不比较。
 - 估计（estimate_shift）：移镜前后的画面还对得上（整体平移了一段距离）时，把移镜前战场上的几条横带在移镜后的画面里
   找出来，按相机模型解出相机在地图平面上平移了多少格。有横带找不到、或者几条横带的位移和相机模型对不上时估不出来。
 - 推测（shift_hypotheses）：移镜前后的画面对不上（例如画面先变黑、再显示地图的另一处）时，按移镜后各次部署的朝向
@@ -29,9 +33,14 @@ Tile = tuple[int, int]
 VIEW_REGION = (160, 120, 1120, 540)
 _SCALE = 4  # 缩略图缩小的倍数
 _MIN_TEXTURE = 12.0  # 缩略图灰度的标准差低于它（变黑的转场、淡入淡出），不拿来比较视角
-_SAME = 1.0  # 两张缩略图整体位移不到这么多像素（缩略图的像素），算同一个视角
-# 新视角至少稳定这么久（秒）、这么多个扫描帧，才算移镜。评估视频里没有移镜的对局，和当前视角对不上的画面最长连续
-# 3.6 秒，其中彼此对得上的最多 4 帧、0.6 秒
+_SAME = 1.0  # 两张缩略图整体位移不到这么多像素（缩略图的像素），算几乎重合
+# 和参照帧比时，位移不到 _DRIFT 像素算同一个视角；参照帧至少隔 _REFRESH 秒才换（1 格约 18 个缩略图像素）。评估视频
+# 的 56 段对局里，除了真有移镜的一局，都没有检出移镜，也没有末尾视角对不上的一段；参照帧换得更慢（10 秒）时，开始有
+# 对局被误当成移镜
+_DRIFT = 2.0
+_REFRESH = 5.0
+_OPENING = 6.0  # 对局开始以后这么多秒以内出现的新视角，算开场镜头动画的结果（评估视频里最晚 5 秒）
+# 新视角至少稳定这么久（秒）、这么多个扫描帧，才算移镜
 _STABLE = 2.0
 _STABLE_FRAMES = 5
 # 估计平移的横带 (y0, y1)，x 范围是 VIEW_REGION 左右各收进 _BAND_MARGIN；几条横带的深度不同，平移量不同，能解出两个
@@ -62,8 +71,9 @@ class ViewFrame:
 
 @dataclass(frozen=True)
 class Move:
-    """一次移镜：before 是移镜前视角的最后一帧，after 是新视角稳定下来的第一帧（ViewFrame）。returns_to 是新视角和之前
-    第几段视角（从 0 开始，0 是开局的视角）相同，都不同时为 None。"""
+    """一次移镜：before 是移镜前视角的最后一帧（和参照帧对得上的最后一张），after 是新视角稳定下来的第一帧
+    （ViewFrame）。两帧之间（不含）的画面里视角说不准：可能还是移镜前的，也可能已经是移镜后的。returns_to 是新视角
+    和之前第几段视角（从 0 开始，0 是开局的视角）相同，都不同时为 None。"""
 
     before: ViewFrame
     after: ViewFrame
@@ -72,8 +82,8 @@ class Move:
 
 @dataclass(frozen=True)
 class Moves:
-    """find_moves 的结果。unsettled 是对局末尾一直没有稳定下来的一段的第一帧：从这一帧起画面和之前的视角对不上，
-    也没有稳定成新的视角，判断不了镜头有没有移动；没有这样一段时为 None。"""
+    """find_moves 的结果。unsettled 是对局末尾画面和当前视角对不上、又一直没有稳定成新视角时，当前视角的最后一帧：
+    这一帧以后判断不了镜头有没有移动；没有这样一段时为 None。"""
 
     moves: tuple[Move, ...]
     unsettled: ViewFrame | None = None
@@ -87,11 +97,11 @@ def _phase(a: np.ndarray, b: np.ndarray) -> tuple[float, float, float]:
     return dx, dy, response
 
 
-def _same(a: np.ndarray, b: np.ndarray) -> bool:
-    """两张缩略图是同一个视角：整体位移不到 _SAME 像素。画面变化大时响应会很低，但对不上的两张画面，相关峰随机落在
+def _same(a: np.ndarray, b: np.ndarray, limit: float = _SAME) -> bool:
+    """两张缩略图是同一个视角：整体位移不到 limit 像素。画面变化大时响应会很低，但对不上的两张画面，相关峰随机落在
     别处，恰好落在原点附近的机会极小，所以只看位移。"""
     dx, dy, _ = _phase(a, b)
-    return math.hypot(dx, dy) < _SAME
+    return math.hypot(dx, dy) < limit
 
 
 def _textured(thumb: np.ndarray) -> bool:
@@ -103,33 +113,38 @@ def find_moves(frames: Sequence[ViewFrame]) -> Moves:
     frames = [f for f in frames if _textured(f.thumb)]
     if not frames:
         return Moves(())
-    views = [frames[0]]  # 各段视角最后一张对得上的画面
+    views = [frames[0]]  # 各段视角的参照帧
     current = 0
-    lost: ViewFrame | None = None  # 和当前视角对不上的第一帧
-    run: list[ViewFrame] = []  # 最近一段彼此对得上、又和当前视角对不上的画面
+    last = frames[0]  # 和当前参照帧对得上的最后一张画面
+    lost = False  # 最近的画面和当前参照帧对不上
+    run: list[ViewFrame] = []  # 最近一段彼此对得上（都和第一张比）、又和当前参照帧对不上的画面
     moves = []
     for f in frames[1:]:
-        if _same(views[current].thumb, f.thumb):
-            views[current] = f
-            lost, run = None, []
+        ref = views[current]
+        if _same(ref.thumb, f.thumb, _DRIFT):
+            last, lost, run = f, False, []
+            if f.time - ref.time >= _REFRESH and _same(ref.thumb, f.thumb):
+                views[current] = f
             continue
-        lost = lost or f
-        if run and not _same(run[-1].thumb, f.thumb):
+        lost = True
+        if run and not _same(run[0].thumb, f.thumb):
             run = []
         run.append(f)
         if len(run) < _STABLE_FRAMES or run[-1].time - run[0].time < _STABLE:
             continue
-        before, after = views[current], run[0]
-        back = next((k for k, v in enumerate(views) if k != current and _same(v.thumb, after.thumb)), None)
-        moves.append(Move(before, after, back))
-        if back is None:
-            views.append(run[-1])
-            current = len(views) - 1
+        if run[0].time - frames[0].time < _OPENING:
+            views[current] = run[0]
         else:
-            views[back] = run[-1]
-            current = back
-        lost, run = None, []
-    return Moves(tuple(moves), lost)
+            back = next((k for k, v in enumerate(views) if k != current and _same(v.thumb, run[0].thumb, _DRIFT)), None)
+            moves.append(Move(last, run[0], back))
+            if back is None:
+                views.append(run[0])
+                current = len(views) - 1
+            else:
+                views[back] = run[0]
+                current = back
+        last, lost, run = run[-1], False, []
+    return Moves(tuple(moves), last if lost else None)
 
 
 def _band_offset(before: np.ndarray, after: np.ndarray, y0: int, y1: int) -> tuple[float, float] | None:
