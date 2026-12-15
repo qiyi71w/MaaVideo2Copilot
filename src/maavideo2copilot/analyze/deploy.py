@@ -458,12 +458,14 @@ def find_cost_drops(samples: Sequence[Sample]) -> list[CostDrop]:
 def tile_candidates(
     center: tuple[float, float], side: dict[Tile, tuple[float, float]], allowed: set[Tile]
 ) -> list[Candidate[Tile]]:
-    """朝向选择 UI 中心附近的格子，按距离给出把握程度。"""
+    """朝向选择 UI 中心附近的格子，按距离给出把握程度。离所有格子都很远时（例如移镜时某种视角下 UI 落在格子外）
+    没有候选。"""
     dist = sorted((math.dist(center, side[t]), t) for t in allowed if t in side)
     if not dist:
         return []
     nearest = dist[0][0]
-    weights = [(math.exp(-(d**2) / (2 * _SIGMA**2)), t) for d, t in dist]
+    # 相对最近的格子算权重（归一化后和直接算相同），离得很远时也不会全部下溢成 0
+    weights = [(math.exp(-(d**2 - nearest**2) / (2 * _SIGMA**2)), t) for d, t in dist]
     total = sum(w for w, _ in weights)
     factor = 1.0 if nearest <= _FREE_DISTANCE else math.exp(-(((nearest - _FREE_DISTANCE) / _SIGMA) ** 2))
     result = [Candidate(t, round(w / total * factor, 3)) for w, t in weights]

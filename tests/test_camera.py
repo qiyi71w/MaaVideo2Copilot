@@ -26,7 +26,7 @@ from maavideo2copilot.analyze.camera import (
     shift_hypotheses,
     thumbnail,
 )
-from maavideo2copilot.analyze.deploy import CameraSegment, DeployFinder, Sample, StageGeometry
+from maavideo2copilot.analyze.deploy import CameraSegment, DeployFinder, Sample, StageGeometry, tile_candidates
 from maavideo2copilot.analyze.identity import Identifier
 from maavideo2copilot.analyze.pipeline import camera_segments, cuts_outside_moves
 from maavideo2copilot.analyze.projection import ground_point, screen_point, tile_centers, tile_world
@@ -330,6 +330,14 @@ def test_drop_in_the_old_view_just_before_the_move_is_not_written_in_the_new_vie
     # 说不准落地时是哪个视角：格子列为待确认项，两个视角下的格子都在候选里
     assert item is not None and "镜头移动" in item["reason"]
     assert {OPEN_TILE, PANNED_TILE} <= {tuple(c["value"]) for c in item["candidates"]}
+
+
+def test_view_far_from_the_direction_ui_gives_no_candidates():
+    # 移镜途中的部署要在移镜前后的各种视角下各找一次格子；某种视角下朝向选择界面离所有格子都很远（几百像素）时，
+    # 这种视角给不出候选，不能因为权重全部下溢而出错
+    side = {(0, 0): (100.0, 100.0), (1, 0): (140.0, 100.0)}
+    assert tile_candidates((900.0, 100.0), side, set(side)) == []
+    assert [c.value for c in tile_candidates((105.0, 100.0), side, set(side))][:1] == [(0, 0)]
 
 
 def test_deploy_right_after_a_move_whose_new_view_never_settles_is_unsupported(tmp_path):
