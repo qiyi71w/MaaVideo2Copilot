@@ -358,11 +358,12 @@ class LeaveFinder:
             return _Seen((last.index, last.time), (run[0].index, run[0].time))
         return None
 
-    def _missed_select(self, d: int, seen: _Seen) -> tuple[int | None, UnitSelect] | None:
-        """占用部署位的单位离场前后这名单位的点选（selects 的下标，点选）：扫描到的点选里没有时逐帧找。有就是撤退。"""
+    def _missed_select(self, d: int, seen: _Seen, used: set[int]) -> tuple[int | None, UnitSelect] | None:
+        """占用部署位的单位离场前后这名单位的点选（selects 的下标，点选）：扫描到的点选（同名单位分不清的点选也算，
+        used 是已经算作撤退的点选）里没有时逐帧找。有就是撤退。"""
         last = seen.last[1] if seen.last else seen.gone[1] - _PROBE_STEP
         for k, s in enumerate(self.selects):
-            if s.deploy == d and last - _HIDDEN_BACK <= s.end <= seen.gone[1]:
+            if k not in used and d in self._candidates(s) and last - _HIDDEN_BACK <= s.end <= seen.gone[1]:
                 return k, s
         fps = self.finder.video.fps
         self._number += 1
@@ -384,12 +385,6 @@ class LeaveFinder:
         print(f"  {gone.time:.1f} 秒：离场，第 {d + 1} 次部署的单位（{REASON_NOTES[reason]}）", file=sys.stderr)
         return Departure(d, round(gone.time, 3), reason, tuple(items))
 
-    def _reason(self, d: int, seen: _Seen) -> LeaveReason:
-        if self.occupies(d):
-            return LeaveReason.DEFEATED
-        start = seen.last[1] if seen.last else seen.gone[1]
-        return LeaveReason.CONSUMED if self._kills_rose(start, seen.gone[1]) else LeaveReason.DEFEATED
-
     def find(self) -> tuple[list[Retreat], list[Departure]]:
         """撤退和离场列表，各按时间排列。"""
         retreats: list[Retreat] = []
@@ -408,17 +403,26 @@ class LeaveFinder:
                 found = self._infer(d, retreats)
                 if found is not None:
                     seen[d] = found
-        for d in [d for d in seen if self.occupies(d)]:
-            # 占用部署位的单位离场：先找没扫描到的点选，有就是撤退
-            found = self._missed_select(d, seen[d])
-            if found is None:
+        used = {r.select for r in retreats if r.select is not None}
+        missed = {d: found for d in seen if self.occupies(d) and (found := self._missed_select(d, seen[d], used))}
+        by_select: dict[int | None, list[int]] = {}
+        for d, (k, _) in missed.items():
+            by_select.setdefault(k, []).append(d)
+        for d, (k, select) in missed.items():
+            # 占用部署位的单位离场前后点开过它：是撤退。同名单位分不清的一次点选，对上了几个同时离场的单位时只算一次
+            # 撤退，格子列出这几个
+            group = by_select[k] if k is not None else [d]
+            if d != group[0]:
                 continue
-            del seen[d]
-            k, select = found
-            refund = self._refund(select) if operator_deploy(self.events[d]) else None
-            location = (Candidate(self.tiles[d], 1.0),)
+            for g in group:
+                del seen[g]
+            share = 1.0 if len(group) == 1 else round(1 / len(group), 3)
+            location = tuple(Candidate(self.tiles[g], share) for g in group)
+            one = d if len(group) == 1 else None
+            refund = self._refund(select) if one is not None and operator_deploy(self.events[d]) else None
+            expected = self._expected(d) if one is not None else None
             before, after = self._before(select.start), self._after(select.end)
-            retreats.append(self._record(select, k, d, location, refund, self._expected(d), before, after, None))
+            retreats.append(self._record(select, k, one, location, refund, expected, before, after, None))
         reasons = self._reasons(seen)
         departures = [self._departure(d, s, reasons[d]) for d, s in sorted(seen.items(), key=lambda x: x[1].gone)]
         return sorted(retreats, key=lambda r: r.video_time), departures

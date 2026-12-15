@@ -11,6 +11,7 @@ from test_skills import G, g_frames, g_side, normal, skill_finder
 from test_summon_flow import choose, deploy_event, draft_of, finalize, rejected
 
 from maavideo2copilot.analyze.pipeline import follow_up
+from maavideo2copilot.analyze.screen import Screen
 from maavideo2copilot.draft.compiler import (
     OCCUPIED_REASON,
     REDEPLOY_REASON,
@@ -133,6 +134,26 @@ def test_retreat_among_same_name_units_that_cannot_be_told_apart_asks_the_tile(r
     draft = compile_(replace(observe(events), selects=tuple(selects), retreats=tuple(retreats)))
     [item] = items_at(draft, "/actions/2/location")
     assert item["kind"] == FIELD and {tuple(c["value"]) for c in item["candidates"]} == {(1, 0), TILE}
+
+
+def test_opened_same_name_unit_that_left_later_is_one_retreat_not_departures(res, tmp_path):
+    # 两个占用部署位的路障，30 秒点开其中一个，紧接着切到别的画面；回来时两格都看着空了，“剩余可放置角色”只加了 1
+    events = [
+        replace(deploy_event("路障", spot, UnitKind.DEVICE, None, t=t), signals=DeploySignals(remaining_change=-1))
+        for spot, t in (((1, 0), 9.0), (TILE, 9.2))
+    ]
+    frames = g_frames(
+        (95, normal(remaining=7)),
+        (205, normal(white=((1, 0), TILE), remaining=5)),
+        (6, g_side(10, "路障", remaining=5)),
+        (30, G(Screen.OTHER, 10)),
+        (100, normal(remaining=6)),
+    )
+    *_, retreats, departures = followed(res, frames, tmp_path, events)
+    assert departures == []
+    [retreat] = retreats
+    assert retreat.select == 0 and retreat.deploy is None
+    assert {c.value for c in retreat.location} == {(1, 0), TILE}
 
 
 def test_retreat_of_a_unit_placed_by_the_stage_is_asked(res, tmp_path):
