@@ -103,7 +103,14 @@ def evaluate(
         else:
             draft = json.loads((out / rel / DRAFT_FILE).read_text("utf-8"))
             result = compare(
-                draft, case.reference, protocol, case.units, case.skill_less, case.sample.unverifiable, case.symmetric
+                draft,
+                case.reference,
+                protocol,
+                case.units,
+                case.skill_less,
+                case.sample.unverifiable,
+                case.symmetric,
+                case.self_triggered,
             )
             for field, counts in result["fields"].items():
                 for category, count in counts.items():
