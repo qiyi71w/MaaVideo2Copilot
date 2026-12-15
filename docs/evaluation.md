@@ -67,13 +67,13 @@ mv2c evaluate eval/samples.json --out 输出目录 --video-root 视频目录 [--
 |---|---|---|
 | [`eval/samples.json`](../eval/samples.json) | 20 组，加变体 | 回归集：只部署干员、全是即时动作的样本，改动识别代码后检查有没有退化 |
 | [`eval/summon-device.json`](../eval/summon-device.json) | 9 组 | 召唤物和关卡装置的验收样本，和回归集一起用于验收 |
-| [`eval/timing-actions.json`](../eval/timing-actions.json) | 6 组 | 择时、技能、撤退和子弹时间的验收样本，和回归集、`summon-device.json` 一起用于验收 |
+| [`eval/timing-actions.json`](../eval/timing-actions.json) | 8 组 | 择时、技能、撤退和子弹时间的验收样本，和回归集、`summon-device.json` 一起用于验收 |
 | [`eval/calibration.json`](../eval/calibration.json) | 22 组 | 校准集：只用来定识别的阈值，不参与验收 |
 | [`eval/mobile.json`](../eval/mobile.json) | 2 组 | 手机录屏：确认这类视频被明确拒收，不参与验收 |
 
 `summon-device.json` 的 9 组：召唤物 6 组（望 2 组，都用了三技能；凯尔希的 Mon3tr；凛御银灰的风雪之眼；罗宾的“夹子”；维什戴尔部署后自动召唤的魂灵之影），关卡装置 3 组（自爆榴弹、障碍物、水汽汽水瓶）。一组望的样本里也放了障碍物。
 
-`timing-actions.json` 的 6 组覆盖按击杀数、费用等条件等时机的动作，干员技能（作业里的技能动作和技能用法），撤退（干员和召唤物都有，也有撤退后再部署），以及子弹时间。各组的 `notes` 写明这些动作在视频里的时刻。
+`timing-actions.json` 的 8 组覆盖按击杀数、费用等条件等时机的动作，干员技能（作业里的技能动作和技能用法，包括技能持续中按 STOP 提前结束），撤退（干员和召唤物都有，也有撤退后再部署），以及子弹时间。各组的 `notes` 写明这些动作在视频里的时刻；用了干员组的样本，标签更正把组名换成了实际上场的干员。
 
 `calibration.json` 里有两组部署了没有技能的干员 Lancet-2，人写作业对它没写几技能。
 
