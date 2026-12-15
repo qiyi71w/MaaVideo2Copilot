@@ -287,6 +287,7 @@ def skill_events(
     说 t 以后第 d 次部署的单位还在不在原来的格子上（看不出为 None）；costs 是 (视频时间, 费用) 读数。规则见模块说明。"""
     events: list[SkillEvent] = []
     for d, event in enumerate(deploys):
+        first = len(events)  # 这次部署的事件从这里开始
         auto = _possible(event, SkillTrigger.AUTO)
         if auto:
             events.append(
@@ -367,6 +368,14 @@ def skill_events(
             if not any(t - _RELEASE_LAG <= onset <= t + _ACTIVE_WITHIN for t in done):
                 add(None, onset, ReleaseBasis.ACTIVE)
                 done.append(onset)
+        # 放过一次以后，没有点开、只凭深色标记算的释放要核对：评估视频上有的技能放过以后会自己再次生效（维什戴尔、
+        # 塔露拉、结城理，前面闪一下就绪标记就换成深色），和作者又放了一次分不出来
+        later = sorted(
+            (i for i in range(first, len(events)) if events[i].released is not None), key=lambda i: events[i].released
+        )
+        for i in later[1:]:
+            if events[i].basis == ReleaseBasis.ACTIVE and events[i].select is None:
+                events[i] = replace(events[i], unsure=True)
     return sorted(events, key=lambda e: (e.released or e.ready_start or 0.0, e.deploy))
 
 

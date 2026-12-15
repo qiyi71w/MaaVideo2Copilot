@@ -691,3 +691,14 @@ def test_one_panel_read_as_two_selects_is_one_release():
     rs = readings(idle(30.0, 38.2), steady(38.2, 38.6), steady(38.6, 44.0, ACTIVE))
     events = skill_events([operator()], [select_at(37.6, 37.8), select_at(37.9, 38.0)], {0: rs})
     assert [(e.released, e.select) for e in events] == [(38.0, 1)]
+
+
+def test_effect_coming_back_without_a_select_after_a_release_is_asked():
+    # 维什戴尔那样：点开放过一次以后，标记亮了半秒就换成深色，没有点开：可能又放了，也可能是技能自己又生效了
+    rs = readings(idle(40.0, 50.0), steady(50.0, 50.6), steady(50.6, 60.0, ACTIVE), idle(60.0, 88.0))
+    rs += readings(steady(88.0, 88.4), steady(88.4, 100.0, ACTIVE))
+    events = skill_events([operator()], [select_at(50.4, 50.6)], {0: rs}, present=lambda d, t: True)
+    assert [(e.released, e.unsure) for e in events] == [(50.6, False), (88.4, True)]
+    draft = compiled([operator()], [select_at(50.4, 50.6)], events)
+    (item,) = items_at(draft, "/opers/0/skill_usage")
+    assert {c["value"] for c in item["candidates"]} >= {0, 1, 2}

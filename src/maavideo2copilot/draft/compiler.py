@@ -103,6 +103,10 @@ SKILL_VANISHED_REASON = (
     "这名干员头顶的技能就绪标记消失了，但没有看到点开它、技能生效或费用跳升的画面：单位还在场上的按放了一次技能算，"
     "看不出单位还在不在的没有算"
 )
+SKILL_AGAIN_REASON = (
+    "这名干员放过技能以后，头顶又换成了技能生效的标记，但没有看到点开它：可能是作者又放了一次（按放了算），"
+    "也可能是技能自己又生效了"
+)
 CUT_REASON = (
     "这里可能剪掉了一段视频，可能少了动作；技能和召唤物爆炸也会这样，工具还分不出来。对照前后画面和视频："
     '没有漏掉动作时选 "none_missing"；漏掉了动作时，把它们按作业里动作的写法依次写进这一项的 actions，再选 "inserted"'
@@ -377,8 +381,13 @@ def compile_draft(
             if not_pressed
             else [
                 *([SKILL_UNREAD_REASON] if any(d in obs.skill_unread for d in mine) else []),
-                *([SKILL_UNSURE_REASON] if any(e.unsure and e.basis != ReleaseBasis.VANISHED for e in manual) else []),
+                *(
+                    [SKILL_UNSURE_REASON]
+                    if any(e.unsure and e.basis in (None, ReleaseBasis.SELECT) for e in manual)
+                    else []
+                ),
                 *([SKILL_VANISHED_REASON] if any(e.basis == ReleaseBasis.VANISHED for e in manual) else []),
+                *([SKILL_AGAIN_REASON] if any(e.unsure and e.basis == ReleaseBasis.ACTIVE for e in manual) else []),
             ]
         )
         quiet = not released and not doubts and _skill_free(event, unsure_at, position, thresholds)
@@ -462,6 +471,8 @@ def _skill_message(event: SkillEvent) -> str:
         if event.released is not None:
             return f"可能释放了技能：就绪标记消失时单位还在场上，但没有看到点开它或技能生效的画面，要核对{cost}"
         return f"看不出放没放技能：就绪标记消失了，没有看到点开或技能生效的画面，也看不出单位还在不在场上{cost}"
+    if event.unsure and event.basis == ReleaseBasis.ACTIVE:
+        return f"可能又放了一次技能：头顶又换成技能生效的标记，但没有看到点开这名单位，也可能是技能自己又生效了{cost}"
     if event.unsure:
         return f"点开这名单位时技能是就绪的，之后就绪标记还在（技能还有充能），看不出放没放技能{cost}"
     if event.basis == ReleaseBasis.COST:
