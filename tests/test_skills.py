@@ -2,6 +2,7 @@
 资源来自本地假上游（tests/fake_upstream.py）。"""
 
 import json
+import weakref
 from dataclasses import dataclass, replace
 
 import pytest
@@ -395,6 +396,38 @@ def test_hidden_select_settles_the_skill_and_rules_out_the_auto_candidate(res, t
     draft = compiled(events, selects, skills, unread)
     assert not items_at(draft, "/opers/0/skill")
     assert draft["copilot"]["opers"][0]["skill"] == 2
+
+
+class CountingTimeline(SkillTimeline):
+    """记下同时还活着的画面最多有几张：读一帧时数一数之前给出的画面还有几张没被释放。"""
+
+    def __init__(self, frames, fps):
+        super().__init__(frames, fps)
+        self.alive: list[weakref.ref] = []
+        self.peak = 0
+
+    def frame(self, i):
+        img = super().frame(i)
+        self.alive = [r for r in self.alive if r() is not None]
+        self.alive.append(weakref.ref(img))
+        self.peak = max(self.peak, len(self.alive))
+        return img
+
+
+def test_memory_of_reading_a_select_does_not_grow_with_how_long_the_panel_stays_open(res, tmp_path):
+    # 20.0 秒点开冻河，面板开着两分钟（1200 帧）。逐帧找点选只记帧号，要看的画面按帧号重新读、读几帧有上限
+    frames = g_frames(
+        (200, normal(boxes=((0, 0),))),
+        (1200, g_side(10, "冻河")),
+        (100, normal(boxes=((0, 0),))),
+    )
+    tl = CountingTimeline(frames, FPS)
+    finder, samples, _ = skill_finder(res, frames, tmp_path)
+    finder.video = finder.reader = tl
+    finder.units = list(finder.devices)
+    _, selects, *_ = follow_up(finder, samples, [deploy(10.0, "冻河", location=(0, 0))], tl.classify)
+    assert [(s.deploy, s.start) for s in selects] == [(0, 20.0)]
+    assert tl.peak <= 30, tl.peak
 
 
 def test_skill_ready_on_deploy_and_released_right_away_is_counted(res, tmp_path):
