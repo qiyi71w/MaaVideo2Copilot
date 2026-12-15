@@ -573,6 +573,29 @@ def test_card_readings_take_cost_count_and_cooldown_from_around_the_icon(icons):
     assert all(isinstance(c, Card) and c.box[0] < 1280 for c in cards)
 
 
+ZERO_SHADE = 150  # 费用是“0”、上面压着费用图标的卡（110189 的指挥中心）
+
+
+class ZeroCardOcr:
+    """卡片费用：整块裁图（28 像素高）上，“0”压着费用图标，普通识别读成“ǒ”、只认数字也没有把握；往下挪开图标的裁图
+    只认数字读得出“0”。正常的卡普通识别读成 13，挪开图标的裁图上只剩下半截，读成 3。"""
+
+    def __call__(self, image, digits=False):
+        shade, full = float(image.mean()), image.shape[0] == 28
+        if abs(shade - ZERO_SHADE) < 2:
+            return Text("0", 0.67 if full else 0.96) if digits else Text("ǒ", 0.27)
+        if abs(shade - COST_SHADE) < 2:
+            return Text("13" if full else "3", 0.98)
+        return Text("", 0.0)
+
+
+def test_a_zero_cost_under_the_cost_icon_is_read_with_the_icon_moved_out_of_the_crop(icons):
+    frame = strip(icons, [(DRONE, 1097, 590, False), (DRONE, 1204, 590, False)])
+    frame[588:616, 1126:1166] = ZERO_SHADE
+    cards = ScreenReader(ZeroCardOcr(), elite_icons=None, role_icons=RoleIcons(icons)).cards(frame)
+    assert [c.cost for c in cards] == [0, 13]
+
+
 def test_no_cards_without_a_role_icon_in_the_bottom_right(icons):
     assert RoleIcons(icons).cards(FRAME) == []
 

@@ -10,7 +10,7 @@
 """
 
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from enum import StrEnum
 from pathlib import Path
@@ -487,6 +487,9 @@ def _red_share(image: np.ndarray) -> float:
 
 _COOLDOWN_RED = 0.6  # 卡片中部的红色像素至少占这么多，算再部署冷却（立绘本身偏红的干员卡约 0.3–0.5）
 _CARD_SAME = 6.0  # 卡片上的费用或角标裁图和上一次识别时的平均灰度差小于它，沿用上一次的读数
+# 卡片费用原样读不出时，裁图往下挪这么多像素（按图标的缩放换算）再读，避开压在数字上方的费用图标。110189 指挥中心
+# 的“0”挪 6–8 像素后只认数字的把握在 0.95 以上，原裁图只有 0.66–0.69。
+_CARD_COST_LOWER = 8
 
 
 class ScreenReader:
@@ -509,7 +512,7 @@ class ScreenReader:
 
     def _cost_reads(self, frame: np.ndarray) -> tuple[tuple[int | None, float], ...]:
         """COST_REGIONS 的每个位置都只认数字（和数字前面的负号）地读一次：(读数, 把握)，读不出时是 (None, 0)。
-        费用可以是负数（伊内丝这类干员费用不够时也能部署），负号读得出时读数是负数。"""
+        费用可以是负数（有的关卡和干员会让费用降到 0 以下），负号读得出时读数是负数。"""
         reads = []
         for region in COST_REGIONS:
             text = self._ocr(_crop(frame, region), digits=True)
@@ -576,7 +579,7 @@ class ScreenReader:
             cards.append(
                 Card(
                     role=icon.role,
-                    cost=None if cost is None else self._card_text(("cost", *key), cost, self._card_cost),
+                    cost=None if cost is None else self._card_text(("cost", *key), cost, self._card_cost_reader(s)),
                     count=None if count is None else self._card_text(("count", *key), count, self._card_count),
                     cooldown=None if body is None else _red_share(body) >= _COOLDOWN_RED,
                     box=(
@@ -589,21 +592,33 @@ class ScreenReader:
             )
         return tuple(cards)
 
-    def _card_text(self, key: tuple[str, str, int], image: np.ndarray, parse) -> int | None:
+    def _card_text(
+        self, key: tuple[str, str, int], image: np.ndarray, read: Callable[[np.ndarray], int | None]
+    ) -> int | None:
         gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY).astype(np.int16)
         seen = self._card_texts.get(key)
         if seen is not None and seen[0].shape == gray.shape and float(np.abs(seen[0] - gray).mean()) < _CARD_SAME:
             return seen[1]
-        value = parse(self._ocr(image))
+        value = read(image)
         self._card_texts[key] = (gray, value)
         return value
 
-    @staticmethod
-    def _card_cost(text: Text) -> int | None:
-        return int(text.text) if text.score >= _MIN_SCORE and _CARD_COST.fullmatch(text.text) else None
+    def _card_cost_reader(self, scale: float) -> Callable[[np.ndarray], int | None]:
+        """卡片右上角费用的读法。先按原样识别；读不出时只认数字再读：先读原裁图，再读往下挪开 _CARD_COST_LOWER 像素
+        （按图标的缩放换算）的裁图。费用图标压在数字上方，单独一个“0”和图标连在一起时，原样识别常读成“ǒ”这类字符，
+        只认数字也没有把握；挪开图标就读得出。原样读得出的卡不再读。"""
 
-    @staticmethod
-    def _card_count(text: Text) -> int | None:
+        def read(image: np.ndarray) -> int | None:
+            for crop, digits in ((image, False), (image, True), (image[round(_CARD_COST_LOWER * scale) :], True)):
+                text = self._ocr(crop, digits=digits)
+                if text.score >= _MIN_SCORE and _CARD_COST.fullmatch(text.text):
+                    return int(text.text)
+            return None
+
+        return read
+
+    def _card_count(self, image: np.ndarray) -> int | None:
+        text = self._ocr(image)
         found = _COUNT.fullmatch(text.text.strip())
         return int(found[1]) if found and text.score >= _COUNT_SCORE else None
 
