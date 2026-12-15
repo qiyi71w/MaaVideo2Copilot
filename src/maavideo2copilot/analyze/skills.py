@@ -14,9 +14,12 @@
     点开以后标记还在（最后一次就绪读数比面板消失晚 _RELEASE_LAG 秒以上）的点选没有放技能，可能还有充能时除外：
     那时看不出点没点技能，记为拿不准的点选。
   - 会直接给费用的技能，点开以后费用随即跳升（见 cost_jumped），算一次释放，读没读到就绪标记都一样。
+  - 没读到就绪标记（被挡住、或者标记整段落在扫描帧之间）的点选，点开以后接连读到深色标记、点开以前没有的，
+    也算一次释放：不是技能正在生效时点开看看。
   - 点开的面板常常整段落在两张扫描帧之间、逐帧也没找到。没有释放的点选时，标记消失以后单位还在场上：接着读到
     深色标记（技能生效）的算释放；只是消失、没有别的依据的，按可能放了算、要核对（ReleaseBasis.VANISHED）。
-  - 撤退的点选、单位离场时标记消失都不算释放。
+  - 撤退的点选、单位离场时标记消失都不算释放。撤退和被打倒时“剩余可放置角色”加 1，读得出时按它判断单位还在
+    不在（技能特效可能让检测框一时框不到单位），读不出时看检测框（见 DeployFinder.left_after、stays）。
   - 中间只有读不到的帧、没读到标记不在的两段就绪是同一段：标记没有被看到消失过。
 - 后续证据（见 revise）：之后点开同一名单位时面板上再读到的名字和几技能、攻击范围高亮给出的朝向，
   部署后常规机位检测框持续框到的格子，以及就绪标记（手动技能才有）都用来修正部署时拿不准的读数，修正以后草稿再
@@ -25,6 +28,7 @@
 """
 
 import functools
+import math
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 
@@ -202,9 +206,9 @@ def cost_jumped(costs: Sequence[tuple[float, int]], select: UnitSelect) -> float
     return None
 
 
-def _active(readings: Sequence[Reading], after: float, least: int) -> bool:
-    """after 以后 _ACTIVE_WITHIN 秒内至少读到 least 次深色标记（技能生效）。"""
-    return sum(c == ACTIVE and after < t <= after + _ACTIVE_WITHIN for t, c in readings) >= least
+def _active(readings: Sequence[Reading], start: float, end: float, least: int = 1) -> bool:
+    """start 以后、end 以前（含）至少读到 least 次深色标记（技能生效）。"""
+    return sum(c == ACTIVE and start < t <= end for t, c in readings) >= least
 
 
 def _manual(
@@ -266,7 +270,7 @@ def skill_events(
             released, basis = None, None
             if span.end is not None and vanished:
                 released, basis = vanished[-1], ReleaseBasis.SELECT
-            elif active := [(k, s) for k, s in near if _active(rs, s.end, 1)]:
+            elif active := [(k, s) for k, s in near if _active(rs, s.end, s.end + _ACTIVE_WITHIN)]:
                 released, basis = active[0], ReleaseBasis.ACTIVE
             elif cost := [(k, s) for k, s in near if (k, s) in by_cost]:
                 released, basis = cost[-1], ReleaseBasis.COST
@@ -287,15 +291,27 @@ def skill_events(
             stays = present(d, span.end)
             if stays is False:
                 add(span, None, None, items=items)  # 单位离场了（撤退的点选没扫到、或者被打倒）
-            elif _active(rs, span.last, _ACTIVE_MIN):
+            elif _active(rs, span.last, span.last + _ACTIVE_WITHIN, _ACTIVE_MIN):
                 add(span, span.end, ReleaseBasis.ACTIVE, items=items)
             else:
                 # 标记消失、没看到点开或生效的画面：单位还在场上时按放了算，看不出在不在时不算；都要核对
                 add(span, span.end if stays else None, ReleaseBasis.VANISHED, unsure=True, items=items)
-        for k, s in sorted(by_cost):
-            # 没读到就绪标记的给费技能释放；落在就绪段里的已经在上面按那一段算过
-            if not any(corroborates(s, span) for span in spans):
-                add(None, s.end, ReleaseBasis.COST, k, items=s.evidence)
+        # 不在任何一段就绪里的点选（没读到就绪标记，例如标记被挡住、或者整段落在扫描帧之间）：给费技能点开后费用
+        # 跳升，或者点开以后接连读到深色标记（点开以前没有，不是技能正在生效时点开看看），算一次释放
+        last = -math.inf
+        for k, s in mine:
+            if any(corroborates(s, span) for span in spans) or s.end - last <= _ACTIVE_WITHIN:
+                continue
+            if (k, s) in by_cost:
+                basis = ReleaseBasis.COST
+            elif _active(rs, s.end, s.end + _ACTIVE_WITHIN, _ACTIVE_MIN) and not _active(
+                rs, s.start - _ACTIVE_WITHIN, s.start
+            ):
+                basis = ReleaseBasis.ACTIVE
+            else:
+                continue
+            add(None, s.end, basis, k, items=s.evidence)
+            last = s.end
     return sorted(events, key=lambda e: (e.released or e.ready_start or 0.0, e.deploy))
 
 

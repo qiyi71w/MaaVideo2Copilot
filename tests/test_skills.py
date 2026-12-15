@@ -599,3 +599,36 @@ def test_cost_jump_follow_up_after_opening_the_unit(res, tmp_path):
     event = replace(deploy(10.0, "冻河", location=(0, 0)), skills=COSTLY, skill=cands((1, 0.99)))
     _, _, skills, _ = follow(res, frames, tmp_path, [event])
     assert [(e.released, e.select) for e in skills] == [(22.2, 0)]
+
+
+def test_select_without_a_ready_marker_followed_by_the_skill_effect_is_a_release():
+    # 塔露拉那样：没读到就绪标记，点开以后头顶接连是技能生效的深色标记
+    rs = readings(idle(18.0, 22.4), steady(22.4, 26.0, ACTIVE))
+    (event,) = skill_events([operator()], [select_at(20.6, 22.2)], {0: rs})
+    assert (event.ready_start, event.released, event.select, event.unsure) == (None, 22.2, 0, False)
+    # 技能正在生效时点开看看：点开以前就是深色标记，不算
+    rs = readings(idle(18.0, 19.0), steady(19.0, 26.0, ACTIVE))
+    assert skill_events([operator()], [select_at(20.6, 22.2)], {0: rs}) == []
+
+
+def test_unit_hidden_by_its_skill_effect_is_not_taken_for_a_retreat(res, tmp_path):
+    # 予愿安洁莉娜那样：点开放技能以后检测框一时框不到她，但剩余可放置角色没变，不是撤退
+    on = {"boxes": ((0, 0),), "remaining": 5}
+    frames = g_frames(
+        (200, normal(**on)),
+        (6, normal(marker=READY, **on)),
+        (3, g_side(10, "冻河", remaining=5)),
+        (100, normal(remaining=5)),
+    )
+    event = replace(deploy(10.0, "冻河", location=(0, 0)), skills=MANUAL)
+    _, selects, skills, _ = follow(res, frames, tmp_path, [event])
+    assert [(e.released, e.select) for e in skills] == [(selects[0].end, 0)]
+    # 剩余可放置角色加 1、单位不在了：撤退，不算释放
+    back = g_frames(
+        (200, normal(**on)),
+        (6, normal(marker=READY, **on)),
+        (3, g_side(10, "冻河", remaining=5)),
+        (100, normal(remaining=6)),
+    )
+    _, _, skills, _ = follow(res, back, tmp_path / "retreat", [event])
+    assert [(e.released, e.unsure) for e in skills] == [(None, False)]

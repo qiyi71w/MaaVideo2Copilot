@@ -454,7 +454,7 @@ def follow_up(
         return finder.ready_evidence(tiles[d], span.start, f"skill-{next(count):02d}-ready.jpg") if d in tiles else ()
 
     def present(d: int, t: float) -> bool | None:
-        return finder.present_after(samples, tiles[d], t) if d in tiles else None
+        return finder.stays(samples, tiles[d], t) if d in tiles else None
 
     costs = [(s.time, s.cost) for s in samples if s.cost is not None]
     events_out = skill_events(events, selects, readings, left, ready_evidence, present, costs)

@@ -1042,9 +1042,19 @@ class DeployFinder:
                 readings[d].append((s.time, seen.get(k)))
         return readings
 
+    def _remaining_across(self, samples: Sequence[Sample], start: float, end: float) -> int | None:
+        """start 以前和 end 以后（_SETTLE 到 _LEAVE_AFTER 秒）的常规机位画面上“剩余可放置角色”之差，见 remaining_change。"""
+        before = [s for s in samples if s.screen == Screen.BATTLE and start - _AFTER <= s.time < start]
+        after = [s for s in samples if s.screen == Screen.BATTLE and end + _SETTLE <= s.time <= end + _LEAVE_AFTER]
+        return remaining_change(before, after)
+
     def left_after(self, samples: Sequence[Sample], select: UnitSelect, tile: Tile) -> bool:
-        """点选以前常规机位的检测框框到了 tile 上的单位，点选以后不在了（见 present_after）：这次点选把单位撤下了
-        （撤退），不是放技能。看不出来时为 False。"""
+        """这次点选把单位撤下了（撤退），不是放技能。撤退时“剩余可放置角色”加 1：读得出时按它判断（不变就不是撤退，
+        技能特效可能让检测框一时框不到单位）；加 1 时还要单位之后不是确定还在（见 present_after）。读不出时看检测框：
+        点选以前框到了 tile 上的单位，点选以后不在了。看不出来时为 False。"""
+        change = self._remaining_across(samples, select.start, select.end)
+        if change is not None:
+            return change == 1 and self.present_after(samples, tile, select.end) is not True
         before = [s for s in samples if s.screen == Screen.BATTLE and select.start - _AFTER <= s.time < select.start]
         if not before:
             return False
@@ -1052,6 +1062,14 @@ class DeployFinder:
         return tile in occupied_tiles(self.detector(frame), self.geo.normal) and (
             self.present_after(samples, tile, select.end) is False
         )
+
+    def stays(self, samples: Sequence[Sample], tile: Tile, when: float) -> bool | None:
+        """tile 上的单位在 when 前后还在场上：“剩余可放置角色”读得出时，不变为在、加 1 为不在（撤退和被打倒都会加 1；
+        技能特效可能让检测框一时框不到单位）；读不出时看检测框（见 present_after）。看不出来时为 None。"""
+        change = self._remaining_across(samples, when, when)
+        if change is not None:
+            return {0: True, 1: False}.get(change)
+        return self.present_after(samples, tile, when)
 
     def present_after(self, samples: Sequence[Sample], tile: Tile, when: float) -> bool | None:
         """when 以后 _SETTLE 到 _LEAVE_AFTER 秒内最早和最晚的两张常规机位画面上，检测框都框到了 tile 上的单位（True）、
