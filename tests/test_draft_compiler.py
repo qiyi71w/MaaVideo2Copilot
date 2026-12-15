@@ -389,7 +389,7 @@ def test_unclear_releases_keep_the_guess_and_ask_with_the_reason():
     assert [o["skill_usage"] for o in draft["copilot"]["opers"]] == [0, 0]
     [unsure] = items_at(draft, "/opers/0/skill_usage")
     assert SKILL_UNSURE_REASON in unsure["reason"]
-    assert [c["value"] for c in unsure["candidates"]] == [0, 1, 2]
+    assert [c["value"] for c in unsure["candidates"]] == [0, 2]  # 放了一次或没放
     [unread] = items_at(draft, "/opers/1/skill_usage")
     assert SKILL_UNREAD_REASON in unread["reason"]
 

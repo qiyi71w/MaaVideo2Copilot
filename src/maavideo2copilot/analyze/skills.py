@@ -29,6 +29,7 @@
 """
 
 import functools
+import itertools
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 
@@ -70,6 +71,9 @@ _READY_GAP = 1.6  # 两次就绪读数相隔不超过它（秒），算同一段
 _READY_MIN = 2  # 一段就绪至少要有这么多次就绪读数，只读到一次的是误读
 _SELECT_LEAD = 0.3  # 点选最早可以比第一次就绪读数早这么久（秒）：标记出现在两张扫描帧之间
 _RELEASE_LAG = 0.6  # 释放以后标记还会留一会儿（评估视频上约 0.3 秒）：点选开始不晚于最后一次就绪读数加这么久
+# 点中单位的那一下标记就可能先读不到，面板随后才出现（评估视频上早 0.2 秒，例如 110131 遥、109558 凛御银灰）：
+# 标记消失最早可以比点选开始早这么久，仍算点开以后消失
+_TAP_LEAD = 0.4
 _ACTIVE_WITHIN = 3.0  # 点选结束或标记消失以后这么多秒内读到深色标记，算技能生效
 # 没有点选、只凭深色标记判断释放时，至少要读到这么多次（评估视频上技能生效期间是一连串深色读数，单独一次是误读）
 _ACTIVE_MIN = 2
@@ -93,8 +97,9 @@ def marker_boxes(center: tuple[float, float]) -> tuple[Region, Region]:
 
 
 def merge_marker_reads(main: str | None, low: str | None) -> str | None:
-    """两处裁图的读数合成一次读数：有一处读到就绪就是就绪，否则取 MAA 位置的读数（深色标记按 MAA 的位置读得准）。"""
-    return READY if READY in (main, low) else main
+    """两处裁图的读数合成一次读数：有一处读到就绪就是就绪，否则取 MAA 位置的读数（深色标记按 MAA 的位置读得准）；
+    MAA 的位置读不到（例如上沿压着顶部击杀数一栏）时取往下一处的读数，不然放过技能以后标记不在也读不出来。"""
+    return READY if READY in (main, low) else main if main is not None else low
 
 
 def overlaps(a: Region, b: Region) -> bool:
@@ -151,22 +156,32 @@ class Span:
         return self.reads >= _READY_MIN
 
 
-def ready_groups(readings: Sequence[Reading]) -> list[Span]:
+def ready_groups(readings: Sequence[Reading], cuts: Sequence[float] = ()) -> list[Span]:
     """就绪读数连成的各段，按时间排列，含只读到一次的段。相隔不超过 _READY_GAP 秒的就绪读数算同一段（标记会闪）；
-    隔得再久，中间只有读不到的帧（没有读到标记不在）时也算同一段。"""
+    隔得再久，中间只有读不到的帧（没有读到标记不在）时也算同一段。cuts 是这名单位各次点选面板消失的时刻：标记一直
+    亮着（这一段里还没闪过）、点开以后才读到标记不在的，是放了技能以后重新就绪，不连成一段（娜仁图亚那样技力很快
+    回满的技能，前后两段可能只隔一秒）；标记本来就在闪的，点开以后不见一会儿说明不了什么，照常连。"""
     groups: list[list[float]] = []
-    absent = False  # 上一次就绪读数以后读到过标记不在
+    absent: list[float] = []  # 上一次就绪读数以后读到标记不在的时刻
+    blinked = False  # 这一段里闪过（两次就绪读数之间读到过标记不在）
     for t, c in readings:
         if c is None:
             continue
         if c != READY:
-            absent = True
+            absent.append(t)
             continue
-        if groups and (t - groups[-1][-1] <= _READY_GAP or not absent):
-            groups[-1].append(t)
-        else:
-            groups.append([t])
-        absent = False
+        if groups:
+            last = groups[-1][-1]
+            # 空档里第一次读到标记不在要在点选之后：点选以前标记就已经不在的，点开说明不了什么
+            cut = not blinked and bool(absent) and any(last - _RELEASE_LAG <= x < t and absent[0] > x for x in cuts)
+            if not cut and (t - last <= _READY_GAP or not absent):
+                groups[-1].append(t)
+                blinked = blinked or bool(absent)
+                absent = []
+                continue
+        groups.append([t])
+        absent = []
+        blinked = False
     spans = []
     for times in groups:
         later = [t for t, c in readings if t > times[-1] and c is not None]
@@ -180,6 +195,33 @@ def ready_groups(readings: Sequence[Reading]) -> list[Span]:
 def ready_spans(readings: Sequence[Reading]) -> list[Span]:
     """确实出现过的就绪段：至少读到 _READY_MIN 次就绪（只读到一次的段可能是误读，见 Span.certain）。"""
     return [s for s in ready_groups(readings) if s.certain]
+
+
+# 标记状态变化处逐帧补看没扫描到的点选（见 lookback_windows）：从变化前一次读数以前 _LOOK_BACK 秒（释放以后标记还会留
+# 一会儿）到变化后一次读数以后 _LOOK_AFTER 秒（标记可能在点开之前就读不到了，面板可能只出现一两帧）；两次读数隔得
+# 再久（中间读不到），也只往回看到变化后一次读数以前 _LOOK_MAX 秒，解码只放在变化附近
+_LOOK_BACK = 0.8
+_LOOK_AFTER = 0.4
+_LOOK_MAX = 2.0
+
+
+def lookback_windows(readings: Sequence[Reading], selects: Sequence[UnitSelect]) -> list[tuple[float, float]]:
+    """这名单位头顶标记状态变化处要逐帧补看的时间段（视频秒，按时间排列）。状态变化是相邻两次读得出的读数之间
+    就绪变成别的（标记消失或换成深色），或者别的变成深色（技能生效开始）。selects 是已经找到的这名单位的点选：
+    补看段里已经有点选的不再看。相互重叠的补看段合并成一段。"""
+    seen = [(t, c) for t, c in readings if c is not None]
+    windows: list[tuple[float, float]] = []
+    for (t0, c0), (t1, c1) in itertools.pairwise(seen):
+        if not (c0 == READY and c1 != READY or c1 == ACTIVE and c0 != ACTIVE):
+            continue
+        a, b = round(max(t0 - _LOOK_BACK, t1 - _LOOK_MAX), 3), round(t1 + _LOOK_AFTER, 3)
+        if any(s.end >= a and s.start <= b for s in selects):
+            continue
+        if windows and a <= windows[-1][1]:
+            windows[-1] = (windows[-1][0], b)
+        else:
+            windows.append((a, b))
+    return windows
 
 
 def readable(readings: Sequence[Reading]) -> bool:
@@ -287,7 +329,6 @@ def skill_events(
     说 t 以后第 d 次部署的单位还在不在原来的格子上（看不出为 None）；costs 是 (视频时间, 费用) 读数。规则见模块说明。"""
     events: list[SkillEvent] = []
     for d, event in enumerate(deploys):
-        first = len(events)  # 这次部署的事件从这里开始
         auto = _possible(event, SkillTrigger.AUTO)
         if auto:
             events.append(
@@ -307,19 +348,25 @@ def skill_events(
                 if t is not None and present(d, s.end) is not False:
                     jumps[t] = (k, s)
         by_cost = set(jumps.values())
-        spans = ready_groups(rs)
+        spans = ready_groups(rs, [s.end for _, s in mine])
         add = functools.partial(_manual, events, d, gives)
         used: set[int] = set()  # 已经归给一段就绪的点选：一次点选只算一次释放
 
         for span in spans:
             near = [(k, s) for k, s in mine if corroborates(s, span) and k not in used]
             # 标记在点开以后才消失的点选才可能是释放；点开时看了一眼、标记还在的不是（撤退的那次点选已经剔除）
-            vanished = [(k, s) for k, s in near if span.last <= s.end + _RELEASE_LAG]
+            # 标记消失的时刻（span.end）也要在点开以后（容许点中那一下早 _TAP_LEAD 秒），点开以前就不见了的不算
+            vanished = [
+                (k, s)
+                for k, s in near
+                if span.last <= s.end + _RELEASE_LAG and span.end is not None and span.end > s.start - _TAP_LEAD
+            ]
             released, basis = None, None
             if span.end is not None and vanished:
                 released, basis = vanished[-1], ReleaseBasis.SELECT
             elif active := [(k, s) for k, s in near if _active(rs, s.end, s.end + _ACTIVE_WITHIN)]:
-                released, basis = active[0], ReleaseBasis.ACTIVE
+                # 点开以前读到就绪、点开以后标记换成深色：就绪标记随点开消失，看到了按技能的直接后果
+                released, basis = active[0], ReleaseBasis.SELECT
             elif cost := [(k, s) for k, s in near if (k, s) in by_cost]:
                 released, basis = cost[-1], ReleaseBasis.COST
             if not span.certain and released is None:
@@ -342,7 +389,8 @@ def skill_events(
             if stays is False:
                 add(span, None, None, items=items)  # 单位离场了（撤退的点选没扫到、或者被打倒）
             elif _active(rs, span.last, span.last + _ACTIVE_WITHIN, _ACTIVE_MIN):
-                add(span, span.end, ReleaseBasis.ACTIVE, items=items)
+                # 换成深色但逐帧补看也没找到点开：按放了算，要核对（技能也可能自己又生效了）
+                add(span, span.end, ReleaseBasis.ACTIVE, unsure=True, items=items)
             else:
                 # 标记消失、没看到点开或生效的画面：单位还在场上时按放了算，看不出在不在时不算；都要核对
                 add(span, span.end if stays else None, ReleaseBasis.VANISHED, unsure=True, items=items)
@@ -355,27 +403,21 @@ def skill_events(
             if any(corroborates(s, span) for span in spans) or any(abs(s.end - t) <= _ACTIVE_WITHIN for t in done):
                 continue
             if (k, s) in by_cost:
-                basis = ReleaseBasis.COST
+                add(None, s.end, ReleaseBasis.COST, k, items=s.evidence)
             elif any(s.start < o <= s.end + _ACTIVE_WITHIN for o in onsets):
-                basis = ReleaseBasis.ACTIVE
+                # 点开以后开始一段深色标记，但点开以前没读到就绪：没看到按技能的直接后果（标记消失、费用跳升），
+                # 也可能只是点开看了看、技能自己生效。按放了算，要核对
+                add(None, s.end, ReleaseBasis.ACTIVE, k, True, s.evidence)
             else:
                 continue
-            add(None, s.end, basis, k, items=s.evidence)
             done.append(s.end)
-        # 其余看得出是放了技能的深色标记段、前后又没有已经算上的释放：就绪标记和点开都落在扫描帧之间（例如刚放下
-        # 技能就好了、马上放掉），也是一次释放，释放时刻取第一次读到深色标记
+        # 其余看得出是放了技能的深色标记段、前后又没有已经算上的释放：逐帧补看也没找到点开（例如刚放下技能就好了、
+        # 马上放掉）。按放了算，释放时刻取第一次读到深色标记；要核对：评估视频上有的技能放过以后会自己再次生效
+        # （维什戴尔、塔露拉、结城理，前面闪一下就绪标记就换成深色），和作者又放了一次分不出来
         for onset in onsets:
             if not any(t - _RELEASE_LAG <= onset <= t + _ACTIVE_WITHIN for t in done):
-                add(None, onset, ReleaseBasis.ACTIVE)
+                add(None, onset, ReleaseBasis.ACTIVE, unsure=True)
                 done.append(onset)
-        # 放过一次以后，没有点开、只凭深色标记算的释放要核对：评估视频上有的技能放过以后会自己再次生效（维什戴尔、
-        # 塔露拉、结城理，前面闪一下就绪标记就换成深色），和作者又放了一次分不出来
-        later = sorted(
-            (i for i in range(first, len(events)) if events[i].released is not None), key=lambda i: events[i].released
-        )
-        for i in later[1:]:
-            if events[i].basis == ReleaseBasis.ACTIVE and events[i].select is None:
-                events[i] = replace(events[i], unsure=True)
     return sorted(events, key=lambda e: (e.released or e.ready_start or 0.0, e.deploy))
 
 

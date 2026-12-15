@@ -25,6 +25,7 @@ from maavideo2copilot.draft.format import (
     ResourcesJSON,
     UnitEventJSON,
 )
+from maavideo2copilot.draft.usage import release_effect, same_release, usage_for
 from maavideo2copilot.observation import (
     CameraMove,
     Candidate,
@@ -102,12 +103,15 @@ USAGE_CHOICES = "可选 0 不自动使用、1 好了就用、2 好了就用、�
 SKILL_UNREAD_REASON = "这名干员头顶的技能就绪标记大半时间在画面外或被界面挡住，看不出放过几次技能"
 SKILL_UNSURE_REASON = "点开这名干员时技能是就绪的，但之后就绪标记还在（技能还有充能），看不出那次放没放技能"
 SKILL_VANISHED_REASON = (
-    "这名干员头顶的技能就绪标记消失了，但没有看到点开它、技能生效或费用跳升的画面：单位还在场上的按放了一次技能算，"
-    "看不出单位还在不在的没有算"
+    "这名干员头顶的技能就绪标记消失了，逐帧补看也没找到点开它、技能生效或费用跳升的画面：单位还在场上的按放了一次"
+    "技能算，看不出单位还在不在的没有算"
 )
-SKILL_AGAIN_REASON = (
-    "这名干员放过技能以后，头顶又换成了技能生效的标记，但没有看到点开它：可能是作者又放了一次（按放了算），"
-    "也可能是技能自己又生效了"
+SKILL_ACTIVE_REASON = (
+    "这名干员头顶换成了技能生效的标记，逐帧补看也没找到点开它的画面：按放了一次算，也可能是技能自己又生效了"
+)
+SKILL_SELECT_ACTIVE_REASON = (
+    "点开过这名干员、之后头顶开始一段技能生效的标记，但点开以前没读到就绪标记，没看到按技能的直接后果：按放了一次算，"
+    "也可能只是点开看了看、技能自己生效了"
 )
 CUT_REASON = (
     "这里可能剪掉了一段视频，可能少了动作；技能和召唤物爆炸也会这样，工具还分不出来。对照前后画面和视频："
@@ -392,6 +396,13 @@ def compile_draft(
         ]
         manual = [e for e in obs.skill_events if e.deploy in mine and e.trigger == SkillTrigger.MANUAL]
         released = sum(e.released is not None for e in manual)
+        unread = any(d in obs.skill_unread for d in mine)
+        # 可能的释放次数：看到的（不含拿不准的）到再加上每一个拿不准的；标记大半读不到时往上不封顶（两次以上效果一样）
+        sure = sum(e.released is not None and not e.unsure for e in manual)
+        possible = range(sure, sure + (2 if unread else sum(e.unsure for e in manual)) + 1)
+        written = usage_for(released)
+        # 各种可能写出来在执行上都一样（draft.usage.same_release，评估按同一套归一比较）时，没有要问的
+        alike = all(same_release(release_effect(*usage_for(n)), release_effect(*written)) for n in possible)
         # 几技能已定、这个技能是自动触发或被动的：MAA 不用去点它，技能用法写 0，看不看得到就绪标记都不影响
         triggers = {s.number: s.trigger for s in event.skills}
         settled = event.skill and not uncertainty(event.skill, thresholds.skill)
@@ -401,16 +412,25 @@ def compile_draft(
         )
         doubts = (
             []
-            if not_pressed
+            if not_pressed or alike
             else [
-                *([SKILL_UNREAD_REASON] if any(d in obs.skill_unread for d in mine) else []),
+                *([SKILL_UNREAD_REASON] if unread else []),
                 *(
                     [SKILL_UNSURE_REASON]
                     if any(e.unsure and e.basis in (None, ReleaseBasis.SELECT) for e in manual)
                     else []
                 ),
                 *([SKILL_VANISHED_REASON] if any(e.basis == ReleaseBasis.VANISHED for e in manual) else []),
-                *([SKILL_AGAIN_REASON] if any(e.unsure and e.basis == ReleaseBasis.ACTIVE for e in manual) else []),
+                *(
+                    [SKILL_ACTIVE_REASON]
+                    if any(e.unsure and e.basis == ReleaseBasis.ACTIVE and e.select is None for e in manual)
+                    else []
+                ),
+                *(
+                    [SKILL_SELECT_ACTIVE_REASON]
+                    if any(e.unsure and e.basis == ReleaseBasis.ACTIVE and e.select is not None for e in manual)
+                    else []
+                ),
             ]
         )
         quiet = not released and not doubts and _skill_free(event, unsure_at, position, thresholds)
@@ -423,15 +443,16 @@ def compile_draft(
             # 没有技能的干员：几技能和技能用法都写 0（协议的默认值），不列待确认项
             opers.append({"name": name, "skill": 0, "skill_usage": 0, GENERATED: True})
             continue
-        # 每次释放都按即时处理：放过多次写好了就用，只放过一次写好了就用仅一次，没放过写不自动（自动触发的技能没有
-        # 就绪标记，也算没放过：MAA 不用去点它）
-        usage, times = (1, None) if released >= 2 else (2, 1) if released == 1 else (0, None)
+        # 每次释放都按即时处理（draft.usage.usage_for）；自动触发的技能没有就绪标记，也算没放过：MAA 不用去点它
+        usage, times = written
         entry: dict[str, Any] = {"name": name, "skill": skill, "skill_usage": usage}
         if times is not None:
             entry["skill_times"] = times
         if doubts:
             reason = [*doubts, f"按看到的 {released} 次释放填的是 {usage}", USAGE_CHOICES]
-            choices: list[CandidateJSON] = [{"value": v, "confidence": None} for v in dict.fromkeys((usage, 0, 1, 2))]
+            # 候选是按可能的释放次数写出的技能用法，最高的是按看到的次数填的
+            values = dict.fromkeys((usage, *(usage_for(n)[0] for n in possible)))
+            choices: list[CandidateJSON] = [{"value": v, "confidence": None} for v in values]
             b.add(f"/opers/{i}/skill_usage", FIELD, reason, choices, event.evidence)
         opers.append({**entry, GENERATED: True})
 
@@ -530,16 +551,19 @@ def _skill_message(event: SkillEvent) -> str:
         return f"技能自动触发：技能点满以后自己释放，画面上没有就绪标记，读不出释放时刻{cost}"
     if event.basis == ReleaseBasis.VANISHED:
         if event.released is not None:
-            return f"可能释放了技能：就绪标记消失时单位还在场上，但没有看到点开它或技能生效的画面，要核对{cost}"
+            return f"可能释放了技能：就绪标记消失时单位还在场上，但逐帧补看也没找到点开它或技能生效的画面，要核对{cost}"
         return f"看不出放没放技能：就绪标记消失了，没有看到点开或技能生效的画面，也看不出单位还在不在场上{cost}"
+    if event.unsure and event.basis == ReleaseBasis.ACTIVE and event.select is not None:
+        return (
+            "可能放了技能：点开这名单位以后头顶开始一段技能生效的标记，但点开以前没读到就绪标记，也可能只是点开看了看、"
+            f"技能自己生效了{cost}"
+        )
     if event.unsure and event.basis == ReleaseBasis.ACTIVE:
-        return f"可能又放了一次技能：头顶又换成技能生效的标记，但没有看到点开这名单位，也可能是技能自己又生效了{cost}"
+        return f"可能放了技能：头顶换成技能生效的标记，但逐帧补看也没找到点开这名单位，也可能是技能自己又生效了{cost}"
     if event.unsure:
         return f"点开这名单位时技能是就绪的，之后就绪标记还在（技能还有充能），看不出放没放技能{cost}"
     if event.basis == ReleaseBasis.COST:
         return "释放技能：作者点开这名单位以后部署费用随即跳升（这个技能会直接给部署费用）"
-    if event.basis == ReleaseBasis.ACTIVE and event.select is None:
-        return f"释放技能：头顶的就绪标记消失以后换成技能生效的标记（没有扫描到点开这名单位的画面）{cost}"
     if event.released is not None:
         return f"释放技能：头顶出现就绪标记以后，作者点开这名单位、点了技能按钮{cost}"
     return f"技能就绪，没有释放{cost}"

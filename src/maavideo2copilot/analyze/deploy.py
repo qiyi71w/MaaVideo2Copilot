@@ -45,6 +45,7 @@ from maavideo2copilot.analyze.direction import (
     DEFAULT_DIRECTION_THRESHOLDS,
     DirectionJudgement,
     highlight_direction,
+    highlight_scores,
     judge_direction,
 )
 from maavideo2copilot.analyze.direction_ui import DirectionUi, find_direction_ui
@@ -113,7 +114,11 @@ _DROP_SPREAD = 10.0  # 两个格子的变化相差这么多，把握相差 e 倍
 _DROP_CANDIDATES = 5
 _DROP_ONLY = 0.85  # 只有放下时刻的画面变化时，格子候选的把握合计；低于草稿的待确认阈值，格子列为待确认项
 _PATCH = 0.3  # 比较格子变化的范围：格心左右各取相邻格心间距的这么多倍，向上取两倍（单位立在格子上方）
-_SELECT_PANELS = 6  # 一次点选最多读几帧信息面板
+# 一次点选最多读几帧信息面板（大约，按均匀间隔取）。逐帧找点选时只记帧号，要用的画面按帧号重新读，内存不随面板开着的
+# 时长增长（面板可能开着几分钟）
+_SELECT_PANELS = 6
+# 看攻击范围高亮时最多在几帧里找朝向选择界面（均匀间隔取）；找到界面的各帧都投票，每帧当场算出分数，不留画面
+_HIGHLIGHT_SCAN = 40
 _SELECT_NAME = 0.5  # 点选面板上最可能的名字至少有这么大的把握，才拿它对场上的部署
 _SELECT_SPLIT = 0.1  # 两张侧视机位画面之间隔着至少这么久的常规机位画面，算两次点选（秒）
 _SEEN_SPAN = 20.0  # 部署的格子拿不准时，往后最多看多长时间的检测框（秒）
@@ -1098,8 +1103,8 @@ class DeployFinder:
         for run in side_runs(samples):
             if any(a <= s.index <= b for a, b in self.drags for s in run):
                 continue
-            for frames in self._panel_segments(run[0].index, run[-1].index):
-                read = self._read_select(frames, events, len(reads) + 1)
+            for indices in self._panel_segments(run[0].index, run[-1].index):
+                read = self._read_select(indices, events, len(reads) + 1)
                 if read is not None:
                     reads.append(read)
         return reads
@@ -1109,44 +1114,45 @@ class DeployFinder:
     ) -> SelectRead | None:
         """视频第 start 到 stop 帧（含两端）之间、没扫描到的第 want 次部署的点选：逐帧找侧视机位的信息面板。很快的
         点选（点开就放技能）常常整段落在两张扫描帧之间。属于部署拖卡的帧不算。"""
-        for frames in self._panel_segments(start, stop):
-            read = self._read_select(frames, events, number, want)
+        for indices in self._panel_segments(start, stop):
+            read = self._read_select(indices, events, number, want)
             if read is not None:
                 return read
         return None
 
-    def _panel_segments(self, start: int, stop: int) -> list[list[tuple[int, np.ndarray]]]:
-        """视频第 start 到 stop 帧（含两端）里不属于部署拖卡的侧视机位画面，按时间连成段：中间隔着至少 _SELECT_SPLIT
-        秒常规机位画面的分成两段（接连点开两名单位）。"""
-        segments: list[list[tuple[int, np.ndarray]]] = []
+    def _panel_segments(self, start: int, stop: int) -> list[list[int]]:
+        """视频第 start 到 stop 帧（含两端）里不属于部署拖卡的侧视机位画面的帧号，按时间连成段：中间隔着至少
+        _SELECT_SPLIT 秒常规机位画面的分成两段（接连点开两名单位）。逐帧只看是不是侧视面板，画面不留。"""
+        segments: list[list[int]] = []
         for i, f in self.video.frames(start, stop + 1):
             if any(a <= i <= b for a, b in self.drags) or not self.reader.side_panel(f):
                 continue
-            if segments and (i - segments[-1][-1][0] - 1) / self.video.fps < _SELECT_SPLIT:
-                segments[-1].append((i, f))
+            if segments and (i - segments[-1][-1] - 1) / self.video.fps < _SELECT_SPLIT:
+                segments[-1].append(i)
             else:
-                segments.append([(i, f)])
+                segments.append([i])
         return segments
 
     def _read_select(
         self,
-        frames: Sequence[tuple[int, np.ndarray]],
+        indices: Sequence[int],
         events: Sequence[DeployEvent],
         number: int,
         want: int | None = None,
     ) -> SelectRead | None:
-        """一段点选画面（帧号, 画面）：读面板上的名字和技能名，对到场上的部署，看攻击范围高亮定朝向。给了 want 时
-        只要对到第 want 次部署的点选，别的不算、也不记。
+        """一段点选画面（帧号，见 _panel_segments）：读面板上的名字和技能名，对到场上的部署，看攻击范围高亮定朝向。
+        给了 want 时只要对到第 want 次部署的点选，别的不算、也不记。要看的画面按帧号重新读，读几帧有上限
+        （_SELECT_PANELS、_HIGHLIGHT_SCAN），和面板开着多久无关。
         点选时镜头移到被点开的单位上，侧视机位的格心整体平移：按这次部署的格子，把点选时的格子换算
         （StageGeometry.at）里的侧视格心平移到菱形中心上再看高亮，不另建投影。点选时有几种可能的视角（移镜过程中、
         或者移动后的视角估不出来）时，各视角看出的朝向一致才算。"""
-        if not frames:
+        if not indices:
             return None
-        step = max(1, len(frames) // _SELECT_PANELS)
-        panels = [(i, self.reader.panel(f)) for i, f in frames[::step]]
+        step = max(1, len(indices) // _SELECT_PANELS)
+        panels = [(i, self.reader.panel(f)) for i, f in self.video.pick(indices[::step])]
         preplaced = [u for u in dict.fromkeys(self.preplaced.values()) if u not in self.units]
         identity = self.identifier.identify([p for _, p in panels], True, [*self.units, *preplaced], roster=self.roster)
-        when = self.video.time(frames[0][0])
+        when = self.video.time(indices[0])
         # 对场上的部署只看最可能的名字：点开时面板淡入淡出，几帧读不全会拉低把握，名字又只在这时场上的部署里找，
         # 不会对到不在场上的单位。修正部署的名字时（skills.revise）才要求读得准。
         named = identity.name[0].value if identity.name and identity.name[0].confidence >= _SELECT_NAME else None
@@ -1159,22 +1165,35 @@ class DeployFinder:
             print(f"  {when:.1f} 秒：侧视机位的面板对不上场上的单位，不算点选", file=sys.stderr)
             return None
         where = events[deploy].location[0].value if deploy is not None and events[deploy].location else None
-        uis = [(i, ui, f) for i, f in frames[::2] if (ui := find_direction_ui(f)) is not None]
-        facing, moved = None, None
-        views = self.geo.at(frames[0][0])
-        if where is not None and uis and any(where in geo.side for geo in views):
-            cx, cy = uis[-1][1].center
-            ranges = self.identifier.attack_ranges(identity, self.roster)
-            facings, grids = set(), []
-            for geo in views:
-                if where not in geo.side:
-                    facings.add(None)
-                    continue
-                x0, y0 = geo.side[where]
-                grids.append({t: (x + cx - x0, y + cy - y0) for t, (x, y) in geo.side.items()})
-                facings.add(highlight_direction([f for _, _, f in uis], where, grids[-1], ranges) if ranges else None)
-            facing = facings.pop() if len(facings) == 1 else None
-            moved = grids[0]
+        facing, moved, ui = None, None, None
+        views = self.geo.at(indices[0])
+        if where is not None and any(where in geo.side for geo in views):
+            looked = indices[::2]
+            looked = looked[:: max(1, -(-len(looked) // _HIGHLIGHT_SCAN))]
+            # 先找出有朝向选择界面的帧（只记帧号），格心按最后一帧界面的菱形中心平移；再按帧号重读这些帧，每帧当场
+            # 算出各视角下的高亮打分，全部参与投票
+            found = [(i, u) for i, f in self.video.pick(looked) if (u := find_direction_ui(f)) is not None]
+            if found:
+                ui = found[-1][1]
+                cx, cy = ui.center
+                ranges = self.identifier.attack_ranges(identity, self.roster)
+                grids = [
+                    {t: (x + cx - geo.side[where][0], y + cy - geo.side[where][1]) for t, (x, y) in geo.side.items()}
+                    if where in geo.side
+                    else None
+                    for geo in views
+                ]
+                scores: list[list[dict[Direction, float]]] = [[] for _ in grids]
+                if ranges:
+                    for _, f in self.video.pick(i for i, _ in found):
+                        for k, grid in enumerate(grids):
+                            if grid is not None:
+                                scores[k].append(highlight_scores(f, where, grid, ranges))
+                facings = {
+                    highlight_direction(s) if g is not None else None for g, s in zip(grids, scores, strict=True)
+                }
+                facing = facings.pop() if len(facings) == 1 else None
+                moved = next(g for g in grids if g is not None)
 
         shown_at = identity.shown if identity.shown is not None else 0
         index, text = panels[shown_at]
@@ -1182,7 +1201,7 @@ class DeployFinder:
         for region in (text.name_region, text.skill_region):
             img = evidence.mark_region(img, region)
         if moved is not None:
-            img = evidence.draw_grid(img, moved, self.geo.tiles, where, (), ui=uis[-1][1])
+            img = evidence.draw_grid(img, moved, self.geo.tiles, where, (), ui=ui)
         path = evidence.save(self.out_dir, f"select-{number:02d}.jpg", img)
 
         def shown(t: Text | None) -> str:
@@ -1195,7 +1214,7 @@ class DeployFinder:
             note += f"，攻击范围高亮朝 {facing.value}"
         select = UnitSelect(
             start=round(when, 3),
-            end=round(self.video.time(frames[-1][0]), 3),
+            end=round(self.video.time(indices[-1]), 3),
             deploy=deploy,
             name=identity.name,
             skill=identity.skill,

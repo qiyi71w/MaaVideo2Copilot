@@ -590,3 +590,44 @@ def test_an_operator_that_is_not_settled_is_never_direction_free():
     assert not identifier.direction_free(identifier.identify(symmetric_panels()), ("冻河",))
     # 冻河的攻击范围不对称
     assert not Identifier(Catalog()).direction_free(Identifier(Catalog()).identify(symmetric_panels("冻河")), ())
+
+
+class SelectVideo:
+    """点开冻河的侧视画面（帧 100–139，10 帧/秒）：100–123 有朝向选择菱形和朝右的攻击范围高亮，124–139 只有菱形
+    （高亮淡掉或被挡住）。画面左上角 (0,1) 记录侧视机位的信息面板。"""
+
+    fps, frame_count = FPS, 200
+
+    def time(self, index):
+        return round(index / FPS, 3)
+
+    def frame(self, index):
+        img = with_range(canvas(), RANGES["r2"], RIGHT) if 100 <= index < 124 else canvas()
+        img = with_diamond(img)
+        img[0, 1] = (200, 0, 0)
+        return img
+
+    def frames(self, start, stop):
+        for i in range(max(0, start), min(stop, self.frame_count)):
+            yield i, self.frame(i)
+
+    def pick(self, indices):
+        for i in sorted(set(indices)):
+            yield i, self.frame(i)
+
+
+def test_select_highlight_votes_over_every_sampled_frame_not_just_the_last_ones(tmp_path):
+    # 20 张采样帧都找得到朝向选择界面：前 12 张高亮朝右，后 8 张看不清。全部投票是朝右（只看最后几帧会给不出方向）
+    geometry = StageGeometry([[{"buildableType": 2}] * 11 for _ in range(9)], SIDE, SIDE)
+    finder = DeployFinder(SelectVideo(), FakeReader(), detector, geometry, tmp_path, Identifier(Catalog()), ())
+    event = DeployEvent(
+        video_time=5.0,
+        name=(Candidate("冻河", 0.99),),
+        skill=(),
+        elite=(),
+        location=(Candidate(TILE, 0.99),),
+        direction=(Candidate(RIGHT, 0.6), Candidate(UP, 0.45)),
+        evidence=(Evidence("deploy-01-panel.jpg", "部署", 5.0),),
+    )
+    read = finder._read_select(list(range(100, 140)), [event], 1)
+    assert read is not None and read.select.deploy == 0 and read.select.direction == RIGHT

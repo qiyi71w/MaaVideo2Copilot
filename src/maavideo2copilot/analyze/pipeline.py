@@ -50,6 +50,7 @@ from maavideo2copilot.analyze.skills import (
     SkillReadyClassifier,
     Span,
     corroborates,
+    lookback_windows,
     readable,
     ready_groups,
     revise,
@@ -486,12 +487,6 @@ def analyze(
     return draft
 
 
-_HIDDEN_BACK = 0.8  # 就绪标记消失前、最后一次就绪读数以前这么多秒起补找没扫描到的点选（释放以后标记还会留一会儿）
-# 补找到标记消失以后第一次读到别的读数再往后这么多秒：标记可能在点开之前就读不到了（扫描帧之间只隔 0.2 秒，
-# 点开的面板可能只出现一两帧）
-_HIDDEN_AFTER = 0.4
-
-
 def follow_up(
     finder: DeployFinder,
     samples: Sequence[Sample],
@@ -501,8 +496,8 @@ def follow_up(
     """部署识别之后的后续证据和技能（见 skills.py）：
     1. 扫描帧里的点选场上单位，对到场上的部署；
     2. 用点选面板、点选时的攻击范围高亮、部署后的检测框修正部署时拿不准的读数；
-    3. 在修正后的格子上读头顶的技能就绪标记；就绪标记消失、附近又没有扫描到点选时，逐帧补找没扫描到的点选（作者
-       一看到标记就放技能时，标记可能只在一张扫描帧上读到）；
+    3. 在修正后的格子上读头顶的技能就绪标记；标记状态变化处（就绪变成消失或深色、深色开始）附近又没有扫描到点选时，
+       逐帧补看没扫描到的点选（见 skills.lookback_windows；点开就放技能的面板常常整段落在两张扫描帧之间）；
     4. 出现过就绪标记的干员去掉自动触发和被动的几技能候选，再给出技能就绪和释放的事件。
     返回修正后的部署、点选（按时间排列）、技能事件和就绪标记大半时间读不到的部署下标。"""
     events = list(deployments)
@@ -515,13 +510,12 @@ def follow_up(
     readings = finder.ready_readings(samples, events, classify)
     fps = finder.video.fps
     for d, rs in readings.items():
-        for span in ready_groups(rs):
-            if span.end is None or any(r.select.deploy == d and corroborates(r.select, span) for r in reads):
-                continue
-            a, b = round((span.last - _HIDDEN_BACK) * fps), round((span.end + _HIDDEN_AFTER) * fps)
-            read = finder.hidden_select(a, b, events, len(reads) + 1, d)
-            if read is not None:
+        for a, b in lookback_windows(rs, [r.select for r in reads if r.select.deploy == d]):
+            start, stop = round(a * fps), round(b * fps)
+            # 一段补看里可能有不止一次点开：找到一次就从它后面接着找
+            while start <= stop and (read := finder.hidden_select(start, stop, events, len(reads) + 1, d)) is not None:
                 reads.append(read)
+                start = round(read.select.end * fps) + 1
     reads.sort(key=lambda r: r.select.start)
     selects = [r.select for r in reads]
     for d, rs in readings.items():
