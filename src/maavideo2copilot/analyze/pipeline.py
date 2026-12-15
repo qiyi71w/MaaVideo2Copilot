@@ -1,5 +1,5 @@
 """analyze 的流水线：视频输入 → 画面状态与 HUD → 视频准入（对局切分、开局、跳剪）→ 关卡 → 难度 → 倍速 → 编队名单
-→ 部署 → 部署观测 → 草稿。"""
+→ 移镜 → 部署 → 部署观测 → 草稿。"""
 
 import functools
 import itertools
@@ -8,22 +8,23 @@ import re
 import sys
 from collections import Counter
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 import numpy as np
 
-from maavideo2copilot.analyze import evidence
+from maavideo2copilot.analyze import camera, evidence
 from maavideo2copilot.analyze.admission import (
     NO_TITLE,
     AdmissionFrame,
     SuspectedCut,
     admit,
+    clock,
     opening_titles,
     seconds,
     split_battles,
 )
-from maavideo2copilot.analyze.deploy import DeployFinder, Sample, StageGeometry
+from maavideo2copilot.analyze.deploy import CameraSegment, DeployFinder, Sample, StageGeometry
 from maavideo2copilot.analyze.detector import OperatorDetector
 from maavideo2copilot.analyze.identity import Identifier
 from maavideo2copilot.analyze.leave import LeaveFinder
@@ -59,6 +60,7 @@ from maavideo2copilot.analyze.video import FRAME_HEIGHT, FRAME_WIDTH, Unsupporte
 from maavideo2copilot.draft import DEFAULT_THRESHOLDS, compile_draft, load_protocol
 from maavideo2copilot.draft.compiler import uncertainty
 from maavideo2copilot.observation import (
+    CameraMove,
     Candidate,
     Departure,
     DeployEvent,
@@ -98,6 +100,8 @@ class Scanned:
     time: float
     reading: Reading
     change: float = 0.0  # 整体差异分数（见 Video.scan）
+    # 常规机位画面比较视角用的缩略图（见 camera.thumbnail），其他画面为 None
+    thumb: np.ndarray | None = field(default=None, compare=False, repr=False)
     cost_votes: tuple[int, ...] = ()  # 读完这一帧时各费用位置在这个对局里的票数（见 by_battle_cost_position）
 
     @property
@@ -116,7 +120,9 @@ def scan(video: Video, reader: ScreenReader) -> list[Scanned]:
     result = []
     total = video.frame_count // step
     for n, (index, frame, change) in enumerate(video.scan(step)):
-        result.append(Scanned(index, video.time(index), reader.read(frame, want_title=True), change))
+        reading = reader.read(frame, want_title=True)
+        thumb = camera.thumbnail(frame) if reading.screen == Screen.BATTLE else None
+        result.append(Scanned(index, video.time(index), reading, change, thumb))
         if n % 100 == 0:
             _progress(f"扫描画面 {n}/{total}")
     return by_battle_cost_position(result)
@@ -242,13 +248,51 @@ def _bases(stages: list[StageInfo]) -> set[str]:
     return {info.stage_id.removesuffix(_RAID_SUFFIX) for info in stages}
 
 
-def stage_geometry(resources: Resources, info: StageInfo) -> StageGeometry:
+def stage_geometry(resources: Resources, info: StageInfo, segments: Sequence[CameraSegment] = ()) -> StageGeometry:
+    """本关的格子换算；segments 是移镜以后的各段视角（见 camera_segments）。"""
     stage_map = resources.stage_map(info)
     return StageGeometry(
         tiles=stage_map.tiles,
         normal=tile_centers(stage_map.tiles, stage_map.view, False, FRAME_WIDTH, FRAME_HEIGHT),
         side=tile_centers(stage_map.tiles, stage_map.view, True, FRAME_WIDTH, FRAME_HEIGHT),
+        view=stage_map.view,
+        segments=tuple(segments),
     )
+
+
+def camera_segments(video: Video, moves: Sequence[camera.Move], view: Sequence[Sequence[float]]) -> list[CameraSegment]:
+    """各次移镜以后的视角：回到之前的某段视角时沿用那段的平移；不然按移镜前后的画面估出平移
+    （camera.estimate_shift）；估不出来时平移为 None，由 DeployFinder 按部署推测。"""
+    shifts: list[camera.Shift | None] = [(0.0, 0.0)]  # 各段视角的平移，编号同 camera.Move.returns_to
+    current = 0
+    segments = []
+    for move in moves:
+        if move.returns_to is not None:
+            current = move.returns_to
+        else:
+            base, shift = shifts[current], None
+            if base is not None:
+                before, after = video.frame(move.before.index), video.frame(move.after.index)
+                shift = camera.estimate_shift(before, after, view, base)
+            shifts.append(shift)
+            current = len(shifts) - 1
+        segments.append(
+            CameraSegment(move.before.index + 1, move.before.time, shifts[current], settled=move.after.index)
+        )
+    return segments
+
+
+def cuts_outside_moves(
+    cuts: Sequence[SuspectedCut], samples: Sequence[Scanned], moves: Sequence[camera.Move]
+) -> list[SuspectedCut]:
+    """准入找到的可能剪辑里，去掉移镜那一刻造成的：突变前一帧还是移镜前的视角（不晚于移镜前最后一张画面），突变后
+    已经离开了它。移镜时画面整体变了，击杀数也可能接着涨，那是移镜，不是跳剪。突变前镜头已经离开了原来的视角（例如
+    平移途中）的突变和移镜无关，照样列出来。"""
+    return [
+        cut
+        for cut in cuts
+        if not any(samples[cut.before].time <= m.before.time < samples[cut.after].time for m in moves)
+    ]
 
 
 def last_formation(samples: Sequence[Scanned], start: Scanned) -> list[Scanned]:
@@ -376,7 +420,15 @@ def analyze(
     identifier = Identifier(resources)
     roster = identifier.roster([s.reading.roster for s in last_formation(samples, start)])
     _progress(f"编队名单：{'、'.join(roster)}" if roster else "没有读到编队名单，不核对干员是否在编队内")
-    geometry = stage_geometry(resources, stage_info)
+    stage_map = resources.stage_map(stage_info)
+    moves = camera.find_moves(
+        [camera.ViewFrame(s.index, s.time, s.thumb) for s in battle_samples if s.thumb is not None]
+    )
+    segments = camera_segments(video, moves.moves, stage_map.view)
+    for move, segment in zip(moves.moves, segments, strict=True):
+        how = "估出了移动后的视角" if segment.shift is not None else "移动后的视角估不出来"
+        _progress(f"{move.before.time:.1f}–{move.after.time:.1f} 秒镜头移动了，{how}")
+    geometry = stage_geometry(resources, stage_info, segments)
     devices = stage_devices(resources, stage_info)
     finder = DeployFinder(
         video,
@@ -399,6 +451,18 @@ def analyze(
     deployments, selects, skill_events, unread, retreats, departures = follow_up(
         finder, scanned, deployments, SkillReadyClassifier(resources.skill_ready_model()), kills, end.time
     )
+    unsettled = moves.unsettled
+    if unsettled is not None and any(e.video_time > unsettled.time for e in deployments):
+        raise UnsupportedVideo(
+            f"{clock(unsettled.time)} 以后常规机位的画面和之前的视角对不上，又一直没有稳定成新的视角，判断不了镜头有没有"
+            "移动，这以后部署的格子无从换算"
+        )
+    by_index = {s.index: s for s in samples}
+    camera_moves = tuple(
+        _camera_move(video, out_dir, by_index, n, move, segment.shift is not None)
+        for n, (move, segment) in enumerate(zip(moves.moves, segments, strict=True), 1)
+    )
+    cuts = cuts_outside_moves(chosen.cuts, samples, moves.moves)
 
     end_note = (
         "第一张结算画面" if end.reading.screen == Screen.SETTLEMENT else "视频里没有结算画面，用最后一个战斗帧代替"
@@ -414,7 +478,8 @@ def analyze(
         deployments=tuple(deployments),
         battle_end=Evidence(_save_frame(video, out_dir, "battle-end.jpg", end), end_note, end.time),
         units=tuple(finder.units),
-        possible_cuts=tuple(_possible_cut(video, out_dir, samples, n, cut) for n, cut in enumerate(chosen.cuts, 1)),
+        possible_cuts=tuple(_possible_cut(video, out_dir, samples, n, cut) for n, cut in enumerate(cuts, 1)),
+        camera_moves=camera_moves,
         selects=tuple(selects),
         skill_events=tuple(skill_events),
         skill_unread=tuple(unread),
@@ -552,6 +617,26 @@ def _possible_cut(video: Video, out_dir: Path, samples: Sequence[Scanned], n: in
         ),
     )
     return PossibleCut(before.time, after.time, cut.note, evidence)
+
+
+def _camera_move(
+    video: Video, out_dir: Path, by_index: dict[int, Scanned], n: int, move: camera.Move, estimated: bool
+) -> CameraMove:
+    """一次移镜的观测，附上移动前后的画面，框出击杀数。"""
+    before, after = by_index[move.before.index], by_index[move.after.index]
+    evidence = (
+        Evidence(
+            _save_frame(video, out_dir, f"camera-{n:02d}-before.jpg", before, KILLS_REGION),
+            "镜头移动前最后一张常规机位画面，框出击杀数",
+            before.time,
+        ),
+        Evidence(
+            _save_frame(video, out_dir, f"camera-{n:02d}-after.jpg", after, KILLS_REGION),
+            "镜头移动后新视角稳定下来的第一张画面",
+            after.time,
+        ),
+    )
+    return CameraMove(before.time, after.time, before.reading.kills, estimated, evidence)
 
 
 def _save_frame(

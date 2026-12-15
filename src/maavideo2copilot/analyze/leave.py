@@ -12,12 +12,14 @@
 - 离场列表：撤退以外的离场（被击倒、到时消失、被触发后消耗），不写成动作。
   - 每次部署从放下以后到同一格的下一次部署（同名干员是下一次部署）、或者对局结束，大约每秒看一次格子：格子的画面
     和刚放下时相比变了、又更像部署之前的样子，连续两次，算离场。占用部署位的单位还要“剩余可放置角色”在这时加 1
-    （读得出时）。占用部署位的单位这样离场时，先逐帧找有没有没扫描到的点选：有就是撤退。
+    （读得出时）。占用部署位的单位这样离场时，先找离场前后点开过它没有（扫描到的点选，没有时逐帧找）：有就是撤退；
+    同名单位分不清的一次点选对上了几个同时离场的单位时只算一次撤退，格子列出这几个。
   - 同一格后来又部署了单位、前一个单位没有撤退也没有看出离场时：不占部署位的单位按新部署拖卡前的画面记离场；
     干员和占用部署位的单位要找到这段时间里“剩余可放置角色”加 1 才记，找不到时草稿按再部署和格子占用的规则提问。
   - 原因按画面推断，只供参考：占用部署位的单位是被击倒；其他单位消失时击杀数增加是被触发后消耗，同名单位都在
     部署后差不多同样久消失是到时消失，其余按被击倒。
-格子都按部署识别用的同一份 StageGeometry 换算（见 deploy.py）。
+格子按每张画面当时的视角换算（StageGeometry.at，见 deploy.py）：两张画面视角不同或者拿不准时不拿来逐格比较。
+点选以后紧接着又有点选或拖卡时，只看那以前的画面和读数（_next_side）。
 """
 
 import itertools
@@ -28,7 +30,7 @@ from dataclasses import dataclass
 import numpy as np
 
 from maavideo2copilot.analyze import evidence
-from maavideo2copilot.analyze.deploy import DeployFinder, Sample, blurred
+from maavideo2copilot.analyze.deploy import DeployFinder, Sample, blurred, tile_boxes
 from maavideo2copilot.analyze.screen import Screen
 from maavideo2copilot.analyze.skills import associate, operator_deploy
 from maavideo2copilot.observation import (
@@ -98,7 +100,7 @@ class LeaveFinder:
         self.end = end
         self.tiles = {d: e.location[0].value for d, e in enumerate(events) if e.location}
         self._images: dict[int, np.ndarray] = {}
-        self._boxes: dict[Tile, tuple[slice, slice]] = {}
+        self._boxes: dict[int, dict[Tile, tuple[slice, slice]]] = {}  # 视角（投影格心表的 id）-> 各格比较的区域
         self._diffs: dict[tuple[int, int], dict[Tile, float] | None] = {}
         self._number = len(selects)  # 逐帧补找到的点选的证据编号接在点选后面
         self._saved = {"retreat": 0, "leave": 0}  # 已经写了几组撤退、离场的证据图
@@ -108,30 +110,52 @@ class LeaveFinder:
     def _load(self, indices: set[int]) -> None:
         """解码还没读过的扫描帧，存模糊后的灰度图（逐格比较用）。"""
         for i, frame in self.finder.video.pick(i for i in indices if i not in self._images):
-            img = blurred(frame)
-            self._images[i] = img
-            if not self._boxes:
-                self._boxes = self.finder.tile_boxes(img.shape)
+            self._images[i] = blurred(frame)
+
+    def _view(self, index: int) -> dict[Tile, tuple[float, float]] | None:
+        """第 index 帧的视角（常规机位的投影格心）：只有一种、而且确定（StageGeometry.at）时才有，否则为 None。"""
+        views = self.finder.geo.at(index)
+        return views[0].normal if len(views) == 1 and views[0].known else None
 
     def _diff(self, a: int, b: int) -> dict[Tile, float] | None:
-        """两张扫描帧各格的平均灰度变化；整幅画面都变了（机位、特效）或者画面没读到时为 None。"""
+        """两张扫描帧各格的平均灰度变化。两帧的视角不同或者拿不准（移镜）、整幅画面都变了（机位、特效）、画面没读到
+        时为 None。"""
         key = (min(a, b), max(a, b))
         if key not in self._diffs:
-            if a not in self._images or b not in self._images or not self._boxes:
+            view = self._view(a)
+            if a not in self._images or b not in self._images or view is None or self._view(b) != view:
                 return None
+            if id(view) not in self._boxes:
+                self._boxes[id(view)] = tile_boxes(view, self._images[a].shape)
             diff = np.abs(self._images[a] - self._images[b])
-            result = {t: float(diff[box].mean()) for t, box in self._boxes.items()}
-            self._diffs[key] = None if float(np.median(list(result.values()))) > _NOISE else result
+            result = {t: float(diff[box].mean()) for t, box in self._boxes[id(view)].items()}
+            self._diffs[key] = None if not result or float(np.median(list(result.values()))) > _NOISE else result
         return self._diffs[key]
 
     def _before(self, when: float, within: float = _LOOK_BEFORE) -> Sample | None:
         """when 以前 within 秒内最后一张常规机位扫描帧。"""
         return next((s for s in reversed(self.battle) if when - within <= s.time < when), None)
 
-    def _after(self, when: float) -> list[Sample]:
-        """when 以后 _SETTLE 到 _LOOK_AFTER 秒内最早和最晚的两张常规机位扫描帧。"""
-        after = [s for s in self.battle if when + _SETTLE <= s.time <= when + _LOOK_AFTER]
+    def _after(self, when: float, until: float | None = None) -> list[Sample]:
+        """when 以后 _SETTLE 到 _LOOK_AFTER 秒内（给了 until 时到 until 以前）最早和最晚的两张常规机位扫描帧。"""
+        after = [
+            s
+            for s in self.battle
+            if when + _SETTLE <= s.time <= when + _LOOK_AFTER and (until is None or s.time < until)
+        ]
         return [after[0], after[-1]] if len(after) >= 2 else after
+
+    def _next_side(self, when: float) -> float | None:
+        """when 以后下一段侧视机位（下一次点选或拖卡，中间隔着常规机位画面）开始的时刻；没有时为 None。"""
+        battle = False
+        for s in self.samples:
+            if s.time <= when:
+                continue
+            if s.screen == Screen.BATTLE:
+                battle = True
+            elif s.screen == Screen.BATTLE_SIDE and battle:
+                return s.time
+        return None
 
     def _absent(self, d: int) -> Sample | None:
         """第 d 次部署拖卡以前最后一张常规机位扫描帧：格子上还没有这个单位时的样子。"""
@@ -142,22 +166,25 @@ class LeaveFinder:
     def _gone(self, tile: Tile, before: Sample, after: Sequence[Sample], absent: Sample | None) -> bool | None:
         """before 时 tile 上的单位到 after 的各张画面上都不见了：格子的画面变化够大，而且（有 absent 时）比起 before
         更像部署以前（absent）的样子。画面不可比时为 None。"""
-        if not after or tile not in self._boxes:
+        if not after:
             return None
         verdicts = []
         for s in after:
             changed = self._diff(before.index, s.index)
-            if changed is None:
+            if changed is None or tile not in changed:
                 return None
             back = self._diff(absent.index, s.index) if absent is not None else None
             verdicts.append(changed[tile] >= _GONE_MIN and (back is None or back[tile] < changed[tile]))
         return all(verdicts)
 
     def _image(self, sample: Sample, tile: Tile | None, name: str, note: str) -> Evidence:
+        """证据图：tile 按这一帧的视角（有几种可能的视角时取可能性最大的一种）叠加格子网格。"""
         frame = self.finder.video.frame(sample.index)
-        geo = self.finder.geo
-        img = evidence.draw_grid(frame, geo.normal, geo.tiles, tile) if tile is not None else frame
-        return Evidence(evidence.save(self.finder.out_dir, name, img), note, sample.time)
+        views = [g for g in self.finder.geo.at(sample.index) if tile in g.normal]
+        if tile is not None and views:
+            geo = max(views, key=lambda g: g.weight)
+            frame = evidence.draw_grid(frame, geo.normal, geo.tiles, tile)
+        return Evidence(evidence.save(self.finder.out_dir, name, frame), note, sample.time)
 
     # ---- 读数 ----
 
@@ -217,16 +244,17 @@ class LeaveFinder:
     def _retreat(self, k: int, select: UnitSelect, retreated: set[int]) -> Retreat | None:
         candidates = [d for d in self._candidates(select) if d in self.tiles and d not in retreated]
         before = self._before(select.start)
-        after = self._after(select.end)
+        until = self._next_side(select.end)  # 紧接着的下一次操作以后的画面和读数算那一次的
+        after = self._after(select.end, until)
         self._load({s.index for s in [*([before] if before else []), *after]} | self._absent_indices(candidates))
         preplaced = None
         if candidates:
             if len(candidates) == 1 and self.occupies(candidates[0]):
                 d = candidates[0]
-                gone = [d] if self.finder.left_after(self.samples, select, self.tiles[d]) else []
+                gone = [d] if self.finder.left_after(self.samples, select, self.tiles[d], until) else []
             else:
                 occupying = any(self.occupies(d) for d in candidates)
-                change = self.finder.remaining_across(self.samples, select.start, select.end)
+                change = self.finder.remaining_across(self.samples, select.start, select.end, until)
                 if occupying and change == 0:
                     return None
                 gone = [

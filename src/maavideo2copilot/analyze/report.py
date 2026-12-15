@@ -13,6 +13,7 @@ from urllib.parse import quote
 from maavideo2copilot.analyze.admission import clock
 from maavideo2copilot.draft.format import (
     ACTION,
+    CAMERA_MOVE,
     CATEGORY,
     DELETE,
     INSERTED,
@@ -291,11 +292,26 @@ def _by_action(items: list[Any]) -> dict[int, list[Any]]:
 def _cut_row(item: PendingJSON) -> str:
     """时间线里核对型待确认项指向的位置。"""
     pid = _e(item["id"])
-    times = [e["video_time"] for e in item["evidence"] if isinstance(e.get("video_time"), int | float)]
-    span = f'<span class="time">{_e(clock(min(times)))}–{_e(clock(max(times)))}</span> ' if times else ""
+    span = _span(item["evidence"])
     return (
         f'<li class="cut" id="cut-{pid}"><div class="n">可能剪辑</div><div class="body">'
         f'<p class="flags">{span}这里可能剪掉了一段。待确认：<a href="#{pid}">{pid} 有没有少了动作</a></p></div></li>'
+    )
+
+
+def _span(items: list[EvidenceJSON]) -> str:
+    """几张证据图的视频时间范围。"""
+    times = [e["video_time"] for e in items if isinstance(e.get("video_time"), int | float)]
+    return f'<span class="time">{_e(clock(min(times)))}–{_e(clock(max(times)))}</span> ' if times else ""
+
+
+def _camera_row(hint: HintJSON) -> str:
+    """时间线里镜头移动的位置。"""
+    hid = _e(hint["id"])
+    span = _span(hint.get("evidence", []))
+    return (
+        f'<li class="move" id="camera-{hid}"><div class="n">镜头移动</div><div class="body">'
+        f'<p class="note">{span}这里要补移动镜头动作。提示：<a href="#{hid}">{hid}</a></p></div></li>'
     )
 
 
@@ -367,7 +383,8 @@ def _timeline(draft: DraftJSON) -> str:
     kinds = draft.get("unit_kinds", [])
     pending = _by_action([item for item in draft["pending"] if item["kind"] != REVIEW])
     cuts = _by_action([item for item in draft["pending"] if item["kind"] == REVIEW])
-    hints = _by_action(draft.get("hints", []))
+    hints = _by_action([h for h in draft.get("hints", []) if h.get("kind") != CAMERA_MOVE])
+    moves = _by_action([h for h in draft.get("hints", []) if h.get("kind") == CAMERA_MOVE])
     events = _by_action(draft.get("unit_events", []))
     leaves = _by_action(draft.get("departures", []))
     left_from: dict[int, list[DepartureJSON]] = {}  # 部署动作的下标 -> 这个单位的离场
@@ -385,6 +402,7 @@ def _timeline(draft: DraftJSON) -> str:
     rows = []
     for i, action in enumerate(actions):
         rows += [_cut_row(item) for item in cuts.get(i, [])]
+        rows += [_camera_row(hint) for hint in moves.get(i, [])]
         rows += happenings(i)
         # 草稿里没有动作本身的时刻（部署时刻是费用骤降那一帧，没有骤降的部署是拖卡界面结束后的第一帧），只有各条证据的
         # 视频时间，写在每张证据图下面。
@@ -400,6 +418,7 @@ def _timeline(draft: DraftJSON) -> str:
             f"{flags}{_hint_links(hints.get(i, []))}{_leave_links(left_from.get(i, []))}{_evidence(items)}</div></li>"
         )
     rows += [_cut_row(item) for i, group in sorted(cuts.items()) if i >= len(actions) for item in group]
+    rows += [_camera_row(hint) for i, group in sorted(moves.items()) if i >= len(actions) for hint in group]
     rows += [row for i in sorted(set(events) | set(leaves)) if i >= len(actions) for row in happenings(i)]
     return f'<ol class="timeline">{"".join(rows)}</ol>'
 
@@ -415,13 +434,24 @@ def _hints(draft: DraftJSON) -> str:
     for hint in hints:
         hid = _e(hint["id"])
         i = _index(_tokens(hint["pointer"]), "actions")
-        where = _action_label(actions, kinds, i) if i is not None else hint["pointer"]
-        link = f'<a href="#a{i + 1}">在时间线里看这个动作</a>' if i is not None else ""
+        if hint.get("kind") == CAMERA_MOVE:
+            where = f"{_gap(len(actions), i)}：镜头移动" if i is not None else hint["pointer"]
+            link = f'<a href="#camera-{hid}">在时间线里看这个位置</a>'
+        else:
+            where = _action_label(actions, kinds, i) if i is not None else hint["pointer"]
+            link = f'<a href="#a{i + 1}">在时间线里看这个动作</a>' if i is not None else ""
+        shown = _evidence(hint["evidence"]) if hint.get("evidence") else ""
         items.append(
             f'<li class="hint" id="{hid}"><div class="item-head"><h3><span class="hid">{hid}</span>{_e(where)}</h3>'
-            f'{link}</div><p class="reason">{_e(hint["message"])}</p></li>'
+            f'{link}</div><p class="reason">{_e(hint["message"])}</p>{shown}</li>'
         )
-    lead = '<p class="lead">提示不用处理，也不影响定稿；用 MAA 运行作业时，留意这些步骤。</p>'
+    if any(hint.get("kind") == CAMERA_MOVE for hint in hints):
+        lead = (
+            '<p class="lead">提示不影响定稿。镜头移动的提示要在定稿后的作业里补上移动镜头动作；'
+            "其他提示在用 MAA 运行作业时留意。</p>"
+        )
+    else:
+        lead = '<p class="lead">提示不用处理，也不影响定稿；用 MAA 运行作业时，留意这些步骤。</p>'
     return f'{lead}<ul class="hints">{"".join(items)}</ul>'
 
 
@@ -571,7 +601,7 @@ main > section { padding-top: 40px; scroll-margin-top: 48px; }
 h2 { font-size: 1.25rem; margin: 0 0 16px; font-weight: 650; }
 h3 { font-size: 1.05rem; margin: 0; font-weight: 600; line-height: 1.45; }
 .item, .hint { padding: 20px 0 28px; border-top: 1px solid var(--line); scroll-margin-top: 48px; }
-.item:target, .hint:target, .action:target, .cut:target, .event:target, .leave:target { background: var(--attention-soft); margin: 0 -12px; padding-left: 12px; padding-right: 12px; }
+.item:target, .hint:target, .action:target, .cut:target, .move:target, .event:target, .leave:target { background: var(--attention-soft); margin: 0 -12px; padding-left: 12px; padding-right: 12px; }
 .item-head { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: baseline; gap: 4px 16px; }
 .pid { color: var(--attention); font-weight: 700; margin-right: 10px; font-variant-numeric: tabular-nums; }
 .hid { color: var(--muted); font-weight: 700; margin-right: 10px; font-variant-numeric: tabular-nums; }
@@ -588,7 +618,7 @@ th, td { text-align: left; padding: 6px 24px 6px 0; border-bottom: 1px solid var
 th { font-weight: 600; font-size: 0.9em; color: var(--muted); }
 th.num, td.num { text-align: right; padding-right: 0; }
 .evidence { display: grid; grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); gap: 16px; margin-top: 16px; }
-.item .evidence, .info .evidence { grid-template-columns: repeat(auto-fill, minmax(min(100%, 380px), 1fr)); }
+.item .evidence, .hint .evidence, .info .evidence { grid-template-columns: repeat(auto-fill, minmax(min(100%, 380px), 1fr)); }
 .info .evidence { margin-top: 8px; }
 figure { margin: 0; }
 figure a { display: block; border-radius: 6px; }
@@ -606,6 +636,11 @@ figcaption .time { color: var(--ink); font-weight: 600; margin-right: 4px; }
 .cut .n { font-weight: 600; line-height: 1.45; color: var(--attention); }
 .cut .flags { margin: 0; }
 .cut .time { color: var(--ink); margin-right: 4px; }
+.move { display: grid; grid-template-columns: 112px 1fr; gap: 16px; padding: 12px 0 14px;
+  border-top: 1px dashed var(--muted); scroll-margin-top: 48px; }
+.move .n { font-weight: 600; line-height: 1.45; }
+.move .note { margin: 0; color: var(--muted); }
+.move .time { color: var(--ink); font-weight: 600; margin-right: 4px; }
 .event { display: grid; grid-template-columns: 112px 1fr; gap: 16px; padding: 12px 0 16px;
   border-top: 1px dotted var(--line); scroll-margin-top: 48px; }
 .event .n { font-weight: 600; line-height: 1.45; color: var(--muted); }
@@ -632,7 +667,7 @@ dd { margin: 0; }
 @media (max-width: 640px) {
   header.page, main { padding-left: 16px; padding-right: 16px; }
   nav { gap: 16px; padding-left: 16px; }
-  .action, .cut, .event, .leave { grid-template-columns: 1fr; gap: 4px; }
+  .action, .cut, .move, .event, .leave { grid-template-columns: 1fr; gap: 4px; }
   .candidates { min-width: 0; width: 100%; }
 }
 """

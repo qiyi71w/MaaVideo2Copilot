@@ -99,6 +99,23 @@ def test_opened_but_still_there_is_not_a_retreat(res, tmp_path):
     assert retreats == [] and departures == []
 
 
+def test_two_operators_retreated_back_to_back_are_both_retreats(res, tmp_path):
+    # 20 秒点开冻河撤下（剩余可放置角色 5 → 6），0.4 秒后又点开塔露拉撤下（6 → 7）；检测器一直没框到两人，格子的
+    # 画面也看不出变化。第一次撤退只看第二次点开以前的读数，不然看到的是一下子加了 2
+    events = [tocka(), deploy(10.5, "塔露拉", location=(1, 0))]
+    both = (TILE, (1, 0))
+    frames = g_frames(
+        (100, normal(remaining=7)),
+        (100, normal(white=both, remaining=5)),
+        (2, g_side(10, "冻河", remaining=5)),
+        (4, normal(white=both, remaining=6)),
+        (4, g_side(10, "塔露拉", remaining=6)),
+        (100, normal(white=both, remaining=7)),
+    )
+    *_, retreats, departures = followed(res, frames, tmp_path, events)
+    assert [r.deploy for r in retreats] == [0, 1] and departures == []
+
+
 def barricades(*, after):
     """两个路障（不占部署位）在 (1, 0) 和 (2, 1)，20 秒点开路障，之后还白着的格子是 after。"""
     return g_frames(

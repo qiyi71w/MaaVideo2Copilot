@@ -19,12 +19,15 @@ _TAN_FOV = math.tan(math.radians(20))
 _NEAR, _FAR = 0.3, 1000.0
 
 
-def camera_matrix(view: Sequence[Sequence[float]], side: bool, width: int, height: int) -> np.ndarray:
-    """世界坐标到裁剪空间的 4×4 矩阵。"""
+def camera_matrix(
+    view: Sequence[Sequence[float]], side: bool, width: int, height: int, shift: Sequence[float] = (0.0, 0.0)
+) -> np.ndarray:
+    """世界坐标到裁剪空间的 4×4 矩阵。shift 是移镜后相机在地图平面上的平移（世界坐标的 x、y，单位是格）。"""
     ratio = height / width
     t = 0.0 if ratio < _FROM_RATIO - 1e-5 else (ratio - _FROM_RATIO) / (_TO_RATIO - _FROM_RATIO)
     x, y, z = view[1 if side else 0]
-    y -= 1.4 * t
+    x += shift[0]
+    y += shift[1] - 1.4 * t
     z -= 2.8 * t
     translate = np.array([[1, 0, 0, -x], [0, 1, 0, -y], [0, 0, 1, -z], [0, 0, 0, 1]], dtype=np.float64)
     cos_p, sin_p = math.cos(math.radians(30)), math.sin(math.radians(30))
@@ -44,20 +47,58 @@ def camera_matrix(view: Sequence[Sequence[float]], side: bool, width: int, heigh
     return proj @ pitch @ translate
 
 
+def tile_world(tiles: Sequence[Sequence[dict[str, Any]]], col: int, row: int) -> tuple[float, float, float]:
+    """格子 (列, 行) 格心的世界坐标。"""
+    rows, cols = len(tiles), len(tiles[0])
+    return col - (cols - 1) / 2, (rows - 1) / 2 - row, tiles[row][col]["heightType"] * -0.4
+
+
 def tile_centers(
     tiles: Sequence[Sequence[dict[str, Any]]],
     view: Sequence[Sequence[float]],
     side: bool,
     width: int,
     height: int,
+    shift: Sequence[float] = (0.0, 0.0),
 ) -> dict[tuple[int, int], tuple[float, float]]:
-    """每个格子 (列, 行) 的格心在画面上的像素坐标。tiles[行][列] 需要 heightType 字段。"""
-    rows, cols = len(tiles), len(tiles[0])
-    m = camera_matrix(view, side, width, height)
-    result = {}
-    for row, line in enumerate(tiles):
-        for col, tile in enumerate(line):
-            world = np.array([col - (cols - 1) / 2, (rows - 1) / 2 - row, tile["heightType"] * -0.4, 1.0])
-            x, y, _, w = m @ world
-            result[(col, row)] = ((1 + x / w) / 2 * width, (1 - (1 + y / w) / 2) * height)
-    return result
+    """每个格子 (列, 行) 的格心在画面上的像素坐标。tiles[行][列] 需要 heightType 字段；shift 见 camera_matrix。"""
+    m = camera_matrix(view, side, width, height, shift)
+    return {
+        (col, row): _screen(m, tile_world(tiles, col, row), width, height)
+        for row, line in enumerate(tiles)
+        for col in range(len(line))
+    }
+
+
+def screen_point(
+    view: Sequence[Sequence[float]],
+    side: bool,
+    width: int,
+    height: int,
+    world: Sequence[float],
+    shift: Sequence[float] = (0.0, 0.0),
+) -> tuple[float, float]:
+    """世界坐标 (x, y, z) 的一点在画面上的像素坐标。"""
+    return _screen(camera_matrix(view, side, width, height, shift), world, width, height)
+
+
+def _screen(m: np.ndarray, world: Sequence[float], width: int, height: int) -> tuple[float, float]:
+    x, y, _, w = m @ np.array([*world, 1.0])
+    return float((1 + x / w) / 2 * width), float((1 - (1 + y / w) / 2) * height)
+
+
+def ground_point(
+    view: Sequence[Sequence[float]],
+    side: bool,
+    width: int,
+    height: int,
+    pixel: tuple[float, float],
+    z: float = 0.0,
+    shift: Sequence[float] = (0.0, 0.0),
+) -> tuple[float, float]:
+    """画面上的一点在高度 z 的平面上对应的世界坐标 (x, y)，即 tile_centers 的逆运算。"""
+    m = camera_matrix(view, side, width, height, shift)
+    xn, yn = 2 * pixel[0] / width - 1, 1 - 2 * pixel[1] / height
+    a = np.array([m[0] - xn * m[3], m[1] - yn * m[3]])
+    x, y = np.linalg.solve(a[:, :2], -(a[:, 2] * z + a[:, 3]))
+    return float(x), float(y)

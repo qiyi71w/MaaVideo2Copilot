@@ -45,6 +45,11 @@ class Flag(StrEnum):
     NOT_IN_ROSTER = "not_in_roster"  # 识别出的干员不在编队名单内
     # 有拖卡界面和费用骤降，但没有确认这次部署（见 DeployEvent.doubts：没有确认信号，或者有否定线索）
     UNCONFIRMED = "unconfirmed"
+    # 部署在镜头移动以后，移动后的视角从画面上估不出来：格子是在推测的几种视角下换算的，要列为待确认项
+    VIEW_UNKNOWN = "view_unknown"
+    # 部署在镜头移动的过程中（移镜前最后一张画面之后、新视角稳定之前）：格子是在移镜前后的各种视角下换算的，要列为
+    # 待确认项
+    VIEW_MOVING = "view_moving"
 
 
 class Doubt(StrEnum):
@@ -221,6 +226,22 @@ class PossibleCut:
 
 
 @dataclass(frozen=True)
+class CameraMove:
+    """对局中途的一次镜头移动（移镜）：整体平移了视角，人写作业里对应移动镜头动作 MoveCamera。工具不写这个动作，
+    草稿在这里给一条提示。"""
+
+    start: float  # 移动前最后一张常规机位画面的视频时间
+    end: float  # 新视角稳定下来的第一张画面的视频时间
+    kills: int | None  # 移动前读到的击杀数，MoveCamera 一般按击杀数触发；没读到时为 None
+    estimated: bool  # 移动后的视角从画面上估出来了；估不出来时之后部署的格子列为待确认项
+    evidence: tuple[Evidence, ...]  # 移动前后的画面
+
+    def __post_init__(self):
+        if not self.evidence:
+            raise ValueError(f"{self.start} 秒处的镜头移动没有证据")
+
+
+@dataclass(frozen=True)
 class Source:
     video: str  # 视频文件名
     bv: str | None = None
@@ -337,6 +358,7 @@ class DeploymentObservation:
     battle_end: Evidence  # 第一张结算画面
     units: tuple[Unit, ...] = ()  # 本局识别身份时用到的召唤物和关卡装置候选；名字和干员相同时是同名冲突
     possible_cuts: tuple[PossibleCut, ...] = ()  # 可能剪掉了一段的位置
+    camera_moves: tuple[CameraMove, ...] = ()  # 对局中途的镜头移动
     selects: tuple[UnitSelect, ...] = ()  # 点选场上单位，按时间排列
     skill_events: tuple[SkillEvent, ...] = ()  # 技能就绪和释放，按时间排列
     # 头顶的技能就绪标记大半时间读不到（在画面外或被界面挡住）的部署（deployments 的下标）：看不出放没放过技能
