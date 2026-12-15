@@ -1,0 +1,192 @@
+"""同一关卡代号对应几关：第十章起的主线一个代号对应剧情、标准、磨难三关（easy_、main_、tough_），游戏数据里没有
+剧情关的单关文件；结算画面左上角的关卡标志是红色时是磨难关。用本地假上游和合成读数序列走完整的 analyze 路径，再定稿。"""
+
+import json
+
+import cv2
+import numpy as np
+import pytest
+from fake_upstream import LEVEL_FILE, NORMAL_STAGE_FILE, RAID_STAGE_FILE, gamedata_files, maa_files
+from test_screen_reader import RED, emblem
+from test_summon_flow import AnalyzedReader, AnalyzedVideo, fake_models, rejected
+
+from maavideo2copilot.analyze import pipeline
+from maavideo2copilot.analyze.screen import Card, Reading, Screen
+from maavideo2copilot.draft.format import FIELD
+from maavideo2copilot.observation import Source
+from maavideo2copilot.resources import GAMEDATA, MAA, open_resources
+from maavideo2copilot.resources import upstream as up
+
+CODE, NAME = "12-15", "千疮百孔"
+VARIANTS = ("easy_12-13", "main_12-13", "tough_12-13")
+OTHER = ("main_12-14", "12-16", "伤痕")  # 另一个代号的关卡
+
+
+def build(fake, stages, missing=(), other_map=(), template=None):
+    """stages：(关卡 id, 代号, 关卡名)。missing 里的关卡在游戏数据里没有单关文件；other_map 里的关卡地图和别的不同。
+    template 是关卡标志模板，默认是随机花纹（合成画面上找不到它）。"""
+    maa = maa_files("v1")
+    index = json.loads(maa[up.STAGE_INDEX])
+    gamedata = gamedata_files("v1")
+    for stage_id, code, name in stages:
+        level_id = f"obt/main/level_{stage_id}"
+        filename = f"{stage_id}-{level_id.replace('/', '-')}.json"
+        index[stage_id] = {
+            "stageId": stage_id,
+            "levelId": level_id,
+            "code": code,
+            "name": name,
+            "width": 3,
+            "height": 2,
+            "filename": filename,
+        }
+        maa[up.TILE_DIR + filename] = maa[
+            up.TILE_DIR + (RAID_STAGE_FILE if stage_id in other_map else NORMAL_STAGE_FILE)
+        ]
+        if stage_id not in missing:
+            gamedata[up.LEVEL_DIR + level_id + ".json"] = gamedata[LEVEL_FILE]
+    maa[up.STAGE_INDEX] = json.dumps(index, ensure_ascii=False).encode()
+    if template is None:
+        template = np.random.default_rng(0).integers(0, 256, (48, 54, 3), dtype=np.uint8)
+    maa[up.TOUGH_EMBLEM] = cv2.imencode(".png", template)[1].tobytes()
+    return open_resources(fake.publish(MAA, maa), fake.publish(GAMEDATA, gamedata))
+
+
+@pytest.fixture
+def res(fake):
+    """同一代号的三关，地图相同；游戏数据只有标准关和磨难关的单关文件。"""
+    return build(fake, [(s, CODE, NAME) for s in VARIANTS], missing={"easy_12-13"})
+
+
+class VariantReader(AnalyzedReader):
+    """开场标题（帧 0–19）每一帧读到 title_at(帧号) 给出的 (代号, 关卡名)；dark 里的帧是黑场；settle 起是结算画面，
+    左上角读到 settled_code。战斗画面同 AnalyzedReader：拖一个障碍物（标准关和磨难关的待部署区里都有）。"""
+
+    def __init__(self, title_at=lambda i: (CODE, NAME), settle=120, dark=range(0), settled_code=CODE):
+        super().__init__(Card("drone", 5, 2, False))
+        self.title_at, self.settle, self.dark, self.settled_code = title_at, settle, dark, settled_code
+
+    def read(self, img, want_title=False):
+        i = self.index(img)
+        if i < 20:
+            code, name = self.title_at(i) if want_title else (None, None)
+            return Reading(Screen.TRANSITION, title=code, stage_name=name)
+        if i in self.dark:
+            return Reading(Screen.TRANSITION)
+        if i >= self.settle:
+            return Reading(Screen.SETTLEMENT)
+        return super().read(img, want_title)
+
+    def settlement_code(self, img):
+        return f"OPERATION{self.settled_code}" if self.index(img) >= self.settle else None
+
+
+def analyze(res, tmp_path, monkeypatch, emblem_at=None, reader=None, video=None):
+    """emblem_at：结算画面上的关卡标志（见 screen.ToughEmblem）每一帧的读数；None 时用真的模板比对。"""
+    fake_models(res, monkeypatch, reader or VariantReader())
+    if emblem_at is not None:
+        monkeypatch.setattr(pipeline, "ToughEmblem", lambda path: lambda frame: emblem_at(AnalyzedReader.index(frame)))
+    tmp_path.mkdir(exist_ok=True)
+    return pipeline.analyze(video or AnalyzedVideo(), tmp_path, Source("variants.mp4"), res)
+
+
+def stage_item(draft):
+    return [p for p in draft["pending"] if p["pointer"] == "/stage_name"]
+
+
+def test_variants_without_evidence_are_listed_with_the_standard_stage_first(res, tmp_path, monkeypatch):
+    draft = analyze(res, tmp_path, monkeypatch)
+    assert [a["name"] for a in draft["copilot"]["actions"] if a["type"] == "Deploy"] == ["障碍物"]
+    # 结算画面上没看到关卡标志：分不开，三关都是候选，按标准、磨难、剧情排，预填标准关
+    assert draft["copilot"]["stage_name"] == "main_12-13"
+    (item,) = stage_item(draft)
+    assert item["kind"] == FIELD
+    assert [c["value"] for c in item["candidates"]] == ["main_12-13", "tough_12-13", "easy_12-13"]
+    assert "格子按 main_12-13 的地图换算；各候选的地图相同" in item["reason"]
+
+
+def test_stage_without_a_level_file_is_listed_for_confirmation_with_the_map_used(fake, tmp_path, monkeypatch):
+    # 9 帧读成 12-16（游戏数据里没有它的单关文件，地图也不同），1 帧读成 12-15：分析不退出，格子按 12-15 的地图
+    # 换算；草稿写的关卡和格子换算用的不是同一关，把握再高也要确认
+    res = build(fake, [OTHER, ("main_12-13", CODE, NAME)], missing={"main_12-14"}, other_map={"main_12-14"})
+    reader = VariantReader(lambda i: (CODE, NAME) if i == 18 else OTHER[1:])
+    draft = analyze(res, tmp_path, monkeypatch, reader=reader)
+    (item,) = stage_item(draft)
+    assert [c["value"] for c in item["candidates"]] == ["main_12-14", "main_12-13"]
+    assert "草稿写的 main_12-14 不是格子换算用的关卡" in item["reason"]
+    assert (
+        "格子按 main_12-13 的地图换算（游戏数据里没有 main_12-14 的单关文件）；main_12-14 的地图不同" in item["reason"]
+    )
+
+
+def test_red_settlement_emblem_picks_the_adverse_variant(res, tmp_path, monkeypatch):
+    draft = analyze(res, tmp_path, monkeypatch, emblem_at=lambda index: True)
+    assert draft["copilot"]["stage_name"] == "tough_12-13"
+    assert not stage_item(draft)
+
+
+def test_settlement_emblem_of_another_colour_leaves_standard_and_story_to_confirm(res, tmp_path, monkeypatch):
+    draft = analyze(res, tmp_path, monkeypatch, emblem_at=lambda index: False)
+    (item,) = stage_item(draft)
+    assert [(c["value"], c["confidence"]) for c in item["candidates"]] == [("main_12-13", 0.5), ("easy_12-13", 0.5)]
+    assert any("不是磨难关卡" in e["note"] for e in item["evidence"])
+
+
+def test_settlement_emblem_read_both_ways_is_no_evidence(res, tmp_path, monkeypatch):
+    # 结算画面淡入时标志还没变红
+    draft = analyze(res, tmp_path, monkeypatch, emblem_at=lambda index: index >= 124)
+    (item,) = stage_item(draft)
+    assert {c["value"] for c in item["candidates"]} == set(VARIANTS)
+
+
+class LongVideo(AnalyzedVideo):
+    frame_count = 160
+
+
+@pytest.mark.parametrize("settled_code", ["12-17", "12-151", None], ids=["other-code", "longer-code", "unread"])
+def test_settlement_of_another_stage_cut_in_after_a_dark_gap_is_no_evidence(res, tmp_path, monkeypatch, settled_code):
+    # 本局没拍到结算画面，2 秒黑场之后直接剪进来别的对局的结算画面（标志是红色）：左上角的代号不是本关，不作数
+    reader = VariantReader(settle=140, dark=range(120, 140), settled_code=settled_code)
+    draft = analyze(res, tmp_path, monkeypatch, emblem_at=lambda i: i >= 140, reader=reader, video=LongVideo())
+    (item,) = stage_item(draft)
+    assert {c["value"] for c in item["candidates"]} == set(VARIANTS)
+
+
+class FadingEmblemVideo(AnalyzedVideo):
+    """第 124 帧（结算画面）左上角是正在淡入、红色还不够亮的关卡标志，其余结算画面帧上没有标志。"""
+
+    def frame(self, index):
+        img = super().frame(index)
+        if index == 124:
+            img[64:112, 74:128] = (emblem(RED) * 0.4).astype(np.uint8)
+        return img
+
+
+def test_fading_red_emblem_does_not_drop_the_adverse_variant(fake, tmp_path, monkeypatch):
+    res = build(fake, [(s, CODE, NAME) for s in VARIANTS], missing={"easy_12-13"}, template=emblem(RED))
+    draft = analyze(res, tmp_path, monkeypatch, video=FadingEmblemVideo())
+    (item,) = stage_item(draft)
+    assert {c["value"] for c in item["candidates"]} == set(VARIANTS)
+
+
+def test_variant_filter_is_not_applied_when_the_title_was_read_as_two_codes(fake, tmp_path, monkeypatch):
+    # 开场标题一半读成 12-16（只有一关），一半读成 12-15（三关）：候选不是同一代号的几种模式，结算标志不能拿来筛
+    res = build(fake, [OTHER, *((s, CODE, NAME) for s in VARIANTS)], missing={"easy_12-13"})
+    reader = VariantReader(lambda i: OTHER[1:] if i < 10 else (CODE, NAME))
+    draft = analyze(res, tmp_path, monkeypatch, emblem_at=lambda i: True, reader=reader)
+    (item,) = stage_item(draft)
+    assert {c["value"] for c in item["candidates"]} == {OTHER[0], *VARIANTS}
+
+
+def test_story_variant_finalizes_without_its_stage_level_file(res, tmp_path, monkeypatch):
+    draft = analyze(res, tmp_path, monkeypatch)
+    for item in draft["pending"]:
+        if item["pointer"] == "/stage_name":
+            item["chosen"] = "easy_12-13"
+        elif item["pointer"].endswith("/location"):
+            item["chosen"] = [1, 1]
+        else:
+            item["chosen"] = item["candidates"][0]["value"]
+    # 剧情关没有单关文件，核对不了待部署区的关卡装置：部署障碍物按问题报告并写明原因，定稿不报错退出
+    (issue,) = rejected(draft)
+    assert "障碍物" in issue and "游戏数据里没有关卡 easy_12-13 的单关文件，核对不了本关的关卡装置" in issue

@@ -23,6 +23,7 @@ BUILDABLE_POSITIONS: dict[int, frozenset[str]] = {
 # 职业特性里写明可以额外放置的位置，例如钩索师、推击手是近战干员，特性写着“可以放置于远程位”。
 _TRAIT_POSITIONS = {"可以放置于远程位": "RANGED", "可以放置于近战位": "MELEE"}
 _LEVEL_SEGMENT = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.#-]*")  # levelId 里的一段路径；不允许 .. 和空段
+_PARADOX_PREFIX = "mem_"  # 悖论模拟关卡的关卡 id 前缀；MAA 关卡总表里这类关卡的代号就是关卡 id
 
 
 @dataclass(frozen=True)
@@ -222,12 +223,17 @@ class Resources:
         ]
 
     def find_stages(self, query: str) -> list[StageInfo]:
-        """按关卡 id（stageId）或关卡代号查关卡。同一代号通常对应普通和突袭两关。"""
+        """按关卡 id（stageId）或关卡代号查关卡。同一代号通常对应普通和突袭两关；第十章起的主线一个代号还对应剧情、
+        标准、磨难三关（关卡 id 前缀 easy_、main_、tough_）。"""
         return [s for s in self._stages if query in (s.stage_id, s.code)]
 
     def stages(self) -> list[StageInfo]:
         """关卡总表里的全部关卡。"""
         return list(self._stages)
+
+    def paradox_stages(self) -> list[StageInfo]:
+        """悖论模拟的关卡。开场标题上没有代号，按关卡名找。"""
+        return [s for s in self._stages if s.stage_id.startswith(_PARADOX_PREFIX)]
 
     def stage_map(self, stage: StageInfo) -> StageMap:
         data = _load_json(self._maa(up.TILE_DIR + stage.filename, validate.stage_map))
@@ -398,6 +404,10 @@ class Resources:
     def role_icons(self) -> dict[str, Path]:
         """MAA 的待部署区卡片职业图标模板（PNG）：职业名小写（"medic" 等，召唤物和关卡装置是 "drone"）-> 路径。"""
         return {role: self._maa(rel, validate.icon) for role, rel in up.ROLE_ICONS.items()}
+
+    def tough_emblem(self) -> Path:
+        """MAA 的结算画面关卡标志模板（PNG），磨难关卡的标志是红色的。"""
+        return self._maa(up.TOUGH_EMBLEM, validate.icon)
 
     def copilot_protocol(self) -> str:
         """MAA 作业协议文档（Markdown）。"""

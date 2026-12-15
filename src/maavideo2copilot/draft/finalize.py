@@ -37,6 +37,7 @@ from maavideo2copilot.draft.protocol import (
 from maavideo2copilot.observation import UnitKind
 from maavideo2copilot.resources import (
     BUILDABLE_POSITIONS,
+    MissingResource,
     Operator,
     Resources,
     StageMap,
@@ -379,8 +380,14 @@ class _Semantics:
             self.issues.append(f"/stage_name：{maps}")
             maps = []
         self.maps: list[StageMap] = maps
-        levels = {m.info.level_id: m.info for m in maps}  # 普通和突袭共用一个单关文件
-        self.devices = {c.token.name for info in levels.values() for c in res.stage_level(info).token_cards}
+        self.devices: set[str] = set()
+        # 关卡装置核对不了时补在问题后面的说明：游戏数据里没有剧情模式关卡（easy_）的单关文件
+        self.devices_unknown = ""
+        for info in {m.info.level_id: m.info for m in maps}.values():  # 普通和突袭共用一个单关文件
+            try:
+                self.devices |= {c.token.name for c in res.stage_level(info).token_cards}
+            except MissingResource:
+                self.devices_unknown = f"（游戏数据里没有关卡 {info.stage_id} 的单关文件，核对不了本关的关卡装置）"
 
     def forms(self, name: str, profession: str | None) -> list[Operator]:
         if name not in self._operators:
@@ -455,13 +462,13 @@ class _Semantics:
             if chosen_unit and name is not None and name not in units:
                 self.issues.append(
                     f"{where}：这次部署的类别选了召唤物或关卡装置，但 {name} 不是干员表里干员的召唤物，"
-                    "也不是本关的关卡装置；请在干员表里补上它的主人，或者改选干员"
+                    f"也不是本关的关卡装置{self.devices_unknown}；请在干员表里补上它的主人，或者改选干员"
                 )
             elif name is not None and name.strip() and name not in entries:
                 if name not in units:
                     self.issues.append(
-                        f"{where}：部署的 {name} 不在干员表里，也不是干员表里干员的召唤物或本关的关卡装置；"
-                        "如果是干员，请先在草稿的干员表（copilot.opers）末尾补上这名干员的条目，"
+                        f"{where}：部署的 {name} 不在干员表里，也不是干员表里干员的召唤物或本关的关卡装置"
+                        f"{self.devices_unknown}；如果是干员，请先在草稿的干员表（copilot.opers）末尾补上这名干员的条目，"
                         "写明几技能（skill）和技能用法（skill_usage）"
                     )
                 elif operator:

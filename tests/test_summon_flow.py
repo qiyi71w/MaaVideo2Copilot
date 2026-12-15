@@ -189,7 +189,7 @@ def find(res, segments, tmp_path, roster=()):
         tmp_path,
         Identifier(res),
         tuple(roster),
-        stage_devices(res, stage_map.info),
+        stage_devices(res.stage_level(stage_map.info)),
         summons_of(res),
     )
     samples = []
@@ -253,7 +253,7 @@ def draft_of(res, events, units=None, roster=()):
     units = (
         units
         if units is not None
-        else (*summons_of(res)("凯尔希"), *stage_devices(res, res.find_stages("act56side_ex04#f#")[0]))
+        else (*summons_of(res)("凯尔希"), *stage_devices(res.stage_level(res.find_stages("act56side_ex04#f#")[0])))
     )
     obs = DeploymentObservation(
         source=Source("sample.mp4"),

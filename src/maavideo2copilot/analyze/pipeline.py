@@ -34,15 +34,18 @@ from maavideo2copilot.analyze.screen import (
     BATTLE_SCREENS,
     COST_REGIONS,
     KILLS_REGION,
+    PARADOX_TITLE,
     RAID_BUTTON,
     SPEED_BUTTON_REGION,
     START_BUTTON_REGION,
     TITLE_REGION,
+    TOUGH_EMBLEM_REGION,
     EliteIcons,
     Reading,
     RoleIcons,
     Screen,
     ScreenReader,
+    ToughEmblem,
     leading,
     vote,
 )
@@ -80,11 +83,15 @@ from maavideo2copilot.observation import (
     UnitKind,
     UnitSelect,
 )
-from maavideo2copilot.resources import Resources, StageInfo, UnknownOperator
+from maavideo2copilot.resources import MissingResource, Resources, StageInfo, StageLevel, UnknownOperator
 
 SCAN_FPS = 5  # 平时的扫描帧率
 _FORMATION_GAP = 1.0  # 同一段编队界面相邻两个扫描帧之间最长的空档（秒）
 _RAID_SUFFIX = "#f#"
+_MODES = ("easy_", "main_", "tough_")  # 第十章起的主线同一代号的剧情、标准、磨难三关的关卡 id 前缀
+_TOUGH = "tough_"
+_MODE_ORDER = {"main": 0, "tough": 1, "easy": 2}  # 同一代号的几关把握相同时的先后：标准、磨难、剧情
+_SETTLEMENT_FRAMES = 10  # 看结算画面上的关卡标志时最多看的扫描帧数（约 2 秒）
 DRAFT_FILE = "draft.json"
 
 
@@ -219,7 +226,9 @@ def guess_stage(samples: Sequence[Scanned], start: Scanned, resources: Resources
         for base, info in bases.items():
             infos.setdefault(base, info)
             weights[base] += 1 / len(matched) / len(bases)
-    stage = tuple(Candidate(base, round(w, 3)) for base, w in weights.most_common())
+    # 把握相同的候选按 _MODE_ORDER 排：同一代号的三关分不开时，预填标准关（剧情关没有单关文件）
+    ranked = sorted(weights.items(), key=lambda item: (-item[1], _MODE_ORDER.get(item[0].split("_")[0], 0)))
+    stage = tuple(Candidate(base, round(w, 3)) for base, w in ranked)
     top = stage[0].value
     best = next(s for s, stages in matched if top in _bases(stages))
     return StageGuess(infos, stage, best)
@@ -229,21 +238,97 @@ def _title_stages(reading: Reading, resources: Resources) -> list[StageInfo]:
     """一帧开场标题对应的关卡。读到了关卡名时，找代号包含在读到的代号里、关卡名也包含在读到的关卡名里的关卡：同一个
     代号可能对应不同活动的几关（如 DS-2），读到的代号也可能多出背景里的杂字（如把 DS-3 读成 A-DS-3AX，甚至多出的
     字恰好凑成另一关的代号，如把 1-1 读成 1-11）。几关的名字都对得上时（如“饥渴”和“饥渴祭坛”）取名字最长的。
-    关卡名对不上任何一关时，只按代号查。"""
+    关卡名对不上任何一关时，只按代号查。悖论模拟的开场标题没有代号，只按关卡名在悖论模拟的关卡里找。"""
+    if reading.title == PARADOX_TITLE:
+        return _paradox_names(resources.paradox_stages(), reading.stage_name or "")
     exact = resources.find_stages(reading.title)
     if not reading.stage_name:
         return exact
-    named = [
-        s for s in resources.stages() if s.code and s.code in reading.title and s.name and s.name in reading.stage_name
-    ]
-    if not named:
-        return exact
-    longest = max(len(s.name) for s in named)
+    named = _longest_names([s for s in resources.stages() if s.code and s.code in reading.title], reading.stage_name)
+    return named or exact
+
+
+def _longest_names(stages: list[StageInfo], read: str) -> list[StageInfo]:
+    """名字包含在读到的关卡名里的关卡，几关都对得上时只留名字最长的。"""
+    named = [s for s in stages if s.name and s.name in read]
+    longest = max((len(s.name) for s in named), default=0)
     return [s for s in named if len(s.name) == longest]
+
+
+def _paradox_names(stages: list[StageInfo], read: str) -> list[StageInfo]:
+    """悖论模拟开场标题下方读到的关卡名对应的关卡。读数（去掉空白）和某一关的名字完全相同时只取这一关；否则取名字包含在
+    读数里、名字最长的那几关，再加上名字比它长、又包含它的关卡：读数可能读残了（把“直面心灵”读成“直面心”），
+    这时“直面”和“直面心灵”都是候选，由权重和待确认项决定，不猜。"""
+    read = "".join(read.split())
+    exact = [s for s in stages if s.name == read]
+    if exact:
+        return exact
+    named = _longest_names(stages, read)
+    if not named:
+        return []
+    return named + [s for s in stages if s not in named and any(n.name in s.name for n in named)]
 
 
 def _bases(stages: list[StageInfo]) -> set[str]:
     return {info.stage_id.removesuffix(_RAID_SUFFIX) for info in stages}
+
+
+def mode_variants(guess: StageGuess) -> bool:
+    """候选都是同一代号的几种模式：第十章起的主线一个代号对应剧情、标准、磨难三关，开场标题上看不出是哪一关。
+    候选里有别的代号的关卡（开场标题有的帧读成了别的代号）时不算。"""
+    codes = {guess.infos[c.value].code for c in guess.stage}
+    return len(guess.stage) > 1 and len(codes) == 1 and all(c.value.startswith(_MODES) for c in guess.stage)
+
+
+def judge_tough(readings: Sequence[tuple[Scanned, bool | None]]) -> tuple[bool | None, Scanned | None]:
+    """结算画面上的关卡标志（见 screen.ToughEmblem）说明是不是磨难关卡，以及用作证据的帧。看到标志的帧说法都一致才算；
+    说法不一（例如结算画面还在淡入）或者都没看到标志时为 None。按标志分不出剧情和标准模式（MAA 也只分磨难和其他）。"""
+    seen = [(s, tough) for s, tough in readings if tough is not None]
+    if not seen or any(tough != seen[0][1] for _, tough in seen):
+        return None, None
+    return seen[0][1], seen[0][0]
+
+
+def pick_variant(guess: StageGuess, tough: bool) -> StageGuess:
+    """按是不是磨难关卡筛掉同一代号的其他模式，留下的候选按原来的权重重新归一。全部筛掉时不变。"""
+    kept = [c for c in guess.stage if c.value.startswith(_TOUGH) == tough]
+    if not kept:
+        return guess
+    total = sum(c.confidence for c in kept)
+    return replace(guess, stage=tuple(Candidate(c.value, round(c.confidence / total, 3)) for c in kept))
+
+
+@dataclass(frozen=True)
+class StageData:
+    """格子换算和关卡装置所用的关卡。"""
+
+    info: StageInfo
+    level: StageLevel
+    note: str | None  # 关卡有几个候选时的说明：格子按哪一关的地图换算，各候选的地图是否相同
+
+
+def stage_data(resources: Resources, guess: StageGuess) -> StageData:
+    """按候选的先后，取第一个单关文件取得到的关卡，地图、待部署区的关卡装置和预置装置都用这一关的。游戏数据里没有
+    剧情模式关卡（easy_）的单关文件，剧情关排在前面时改用后面的候选。候选的单关文件都取不到时报错。"""
+    infos = {c.value: guess.infos[c.value] for c in guess.stage}
+    missing: list[MissingResource] = []
+    for base, info in infos.items():
+        try:
+            level = resources.stage_level(info)
+        except MissingResource as e:
+            missing.append(e)
+            continue
+        skipped = list(infos)[: len(missing)]
+        if len(infos) == 1:
+            return StageData(info, level, None)
+        note = f"格子按 {base} 的地图换算"
+        if skipped:
+            note += f"（游戏数据里没有 {'、'.join(skipped)} 的单关文件）"
+        maps = {b: resources.stage_map(i) for b, i in infos.items()}
+        differ = [b for b, m in maps.items() if (m.tiles, m.view) != (maps[base].tiles, maps[base].view)]
+        note += f"；{'、'.join(differ)} 的地图不同，选它时要核对格子" if differ else "；各候选的地图相同"
+        return StageData(info, level, note)
+    raise missing[0]
 
 
 def stage_geometry(resources: Resources, info: StageInfo, segments: Sequence[CameraSegment] = ()) -> StageGeometry:
@@ -316,6 +401,11 @@ def shows_stage(reading: Reading, stage: StageInfo) -> bool:
     return code is not None and stage.name in (reading.pre_battle_name or "")
 
 
+def _has_code(text: str | None, code: str) -> bool:
+    """读到的一行文字里有这个关卡代号，前后不紧挨数字或连字符（免得把 1-11、11-1 当成 1-1）。"""
+    return re.search(r"(?<![0-9-])" + re.escape(code) + r"(?![0-9-])", text or "") is not None
+
+
 def judge_difficulty(
     samples: Sequence[Scanned], start: Scanned, stage: StageInfo, chosen: Difficulty | None = None
 ) -> tuple[Difficulty, DifficultyBasis, Scanned | None]:
@@ -377,9 +467,26 @@ def analyze(
 
     guess = guess_stage(samples, start, resources)
     title_image = evidence.mark_region(video.frame(guess.title.index), TITLE_REGION)
-    title_evidence = (
+    stage_evidence = (
         Evidence(evidence.save(out_dir, "stage-title.jpg", title_image), "开场标题：关卡代号", guess.title.time),
     )
+    if mode_variants(guess) and end.reading.screen == Screen.SETTLEMENT:
+        settlement = list(
+            itertools.takewhile(
+                lambda s: s.reading.screen == Screen.SETTLEMENT, samples[chosen.end : chosen.end + _SETTLEMENT_FRAMES]
+            )
+        )
+        frames = dict(video.pick(s.index for s in settlement))
+        # 只看左上角读得出本关代号的结算画面：没拍到本局结算、紧接着剪进来别的对局的结算画面不算
+        code = guess.infos[guess.stage[0].value].code
+        ours = [s for s in settlement if _has_code(reader.settlement_code(frames[s.index]), code)]
+        emblem = ToughEmblem(resources.tough_emblem())
+        tough, shown = judge_tough([(s, emblem(frames[s.index])) for s in ours])
+        if tough is not None and shown is not None:
+            guess = pick_variant(guess, tough)
+            note = f"结算画面左上角的关卡标志{'是红色：磨难' if tough else '不是红色：不是磨难'}关卡"
+            image = _save_frame(video, out_dir, "stage-settlement.jpg", shown, TOUGH_EMBLEM_REGION)
+            stage_evidence += (Evidence(image, note, shown.time),)
     stage_info = guess.infos[guess.stage[0].value]
     level, basis, pre_battle = judge_difficulty(samples, start, stage_info, difficulty)
     difficulty_evidence: tuple[Evidence, ...] = ()
@@ -418,7 +525,13 @@ def analyze(
     identifier = Identifier(resources)
     roster = identifier.roster([s.reading.roster for s in last_formation(samples, start)])
     _progress(f"编队名单：{'、'.join(roster)}" if roster else "没有读到编队名单，不核对干员是否在编队内")
-    stage_map = resources.stage_map(stage_info)
+    stage = stage_data(resources, guess)
+    if stage.note:
+        _progress(f"关卡候选：{'、'.join(c.value for c in guess.stage)}；{stage.note}")
+    top = guess.stage[0].value
+    # 草稿写的关卡和格子换算用的关卡不是同一关时，一定列为待确认项
+    stage_doubts = (f"草稿写的 {top} 不是格子换算用的关卡",) if guess.infos[top] != stage.info else ()
+    stage_map = resources.stage_map(stage.info)
     moves = camera.find_moves(
         [camera.ViewFrame(s.index, s.time, s.thumb) for s in battle_samples if s.thumb is not None]
     )
@@ -426,19 +539,17 @@ def analyze(
     for move, segment in zip(moves.moves, segments, strict=True):
         how = "估出了移动后的视角" if segment.shift is not None else "移动后的视角估不出来"
         _progress(f"{move.before.time:.1f}–{move.after.time:.1f} 秒镜头移动了，{how}")
-    geometry = stage_geometry(resources, stage_info, segments)
-    devices = stage_devices(resources, stage_info)
     finder = DeployFinder(
         video,
         reader,
         detector,
-        geometry,
+        stage_geometry(resources, stage.info, segments),
         out_dir,
         identifier,
         roster,
-        devices,
+        stage_devices(stage.level),
         functools.cache(summons_of(resources)),
-        stage_preplaced(resources, stage_info),
+        stage_preplaced(stage.level),
     )
     scanned = [
         Sample(s.index, s.time, s.reading.screen, s.reading.cost, s.reading.remaining, s.reading.cards)
@@ -467,7 +578,7 @@ def analyze(
     observation = DeploymentObservation(
         source=source,
         battle=TimeSpan(start.time, end.time),
-        stage=Estimate(guess.stage, title_evidence),
+        stage=Estimate(guess.stage, stage_evidence, (stage.note,) if stage.note else (), stage_doubts),
         difficulty=DifficultyDecision(level, basis, difficulty_evidence),
         roster=roster,
         initial_speed=initial_speed,
@@ -553,19 +664,15 @@ def follow_up(
     return events, selects, events_out, unread
 
 
-def stage_devices(resources: Resources, info: StageInfo) -> tuple[Unit, ...]:
+def stage_devices(level: StageLevel) -> tuple[Unit, ...]:
     """本关待部署区里的关卡装置（单关文件的 tokenCards，含编队时才选的卡）。"""
-    return tuple(
-        Unit(c.token.name, UnitKind.DEVICE, c.token.costs, c.token.directional)
-        for c in resources.stage_level(info).token_cards
-    )
+    return tuple(Unit(c.token.name, UnitKind.DEVICE, c.token.costs, c.token.directional) for c in level.token_cards)
 
 
-def stage_preplaced(resources: Resources, info: StageInfo) -> dict[tuple[int, int], Unit]:
+def stage_preplaced(level: StageLevel) -> dict[tuple[int, int], Unit]:
     """本关预先摆在地图上的关卡装置（单关文件的 tokenInsts）：格子 -> 装置。"""
     return {
-        i.location: Unit(i.token.name, UnitKind.DEVICE, i.token.costs, i.token.directional)
-        for i in resources.stage_level(info).token_insts
+        i.location: Unit(i.token.name, UnitKind.DEVICE, i.token.costs, i.token.directional) for i in level.token_insts
     }
 
 

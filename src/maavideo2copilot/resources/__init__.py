@@ -16,7 +16,7 @@ from maavideo2copilot.resources.data import (
     open_resources,
     range_turns,
 )
-from maavideo2copilot.resources.errors import ResourceError, UnknownOperator
+from maavideo2copilot.resources.errors import MissingResource, ResourceError, UnknownOperator
 from maavideo2copilot.resources.upstream import GAMEDATA, MAA, UPSTREAMS, GitHub, Upstream
 
 __all__ = [
@@ -26,6 +26,7 @@ __all__ = [
     "UPSTREAMS",
     "GitHub",
     "Manifest",
+    "MissingResource",
     "OcrModels",
     "Operator",
     "ResourceCache",
