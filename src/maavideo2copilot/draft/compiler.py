@@ -7,6 +7,7 @@ from typing import Any, TypeVar
 
 from maavideo2copilot.draft.format import (
     ACTION,
+    CAMERA_MOVE,
     CATEGORY,
     DELETE,
     FIELD,
@@ -26,6 +27,7 @@ from maavideo2copilot.draft.format import (
 )
 from maavideo2copilot.draft.usage import release_effect, same_release, usage_for
 from maavideo2copilot.observation import (
+    CameraMove,
     Candidate,
     DeployEvent,
     DeploymentObservation,
@@ -110,6 +112,17 @@ SKILL_ACTIVE_REASON = (
 CUT_REASON = (
     "这里可能剪掉了一段视频，可能少了动作；技能和召唤物爆炸也会这样，工具还分不出来。对照前后画面和视频："
     '没有漏掉动作时选 "none_missing"；漏掉了动作时，把它们按作业里动作的写法依次写进这一项的 actions，再选 "inserted"'
+)
+VIEW_UNKNOWN_REASON = (
+    "这次部署在镜头移动以后，移动后的视角从画面上估不出来：候选是在按朝向选择界面推测的几种视角下换算出的格子，"
+    "对照视频确认"
+)
+VIEW_MOVING_REASON = (
+    "这次部署在镜头移动的过程中，说不准是按移动前还是移动后的视角放下的：候选是在两种视角下换算出的格子，对照视频确认"
+)
+CAMERA_MOVE_HINT = (
+    "工具不写移动镜头动作：定稿以后，在作业的这个位置补一个移动镜头动作（MoveCamera），否则 MAA 仍按移动前的视角"
+    "点格子，之后按格子写的动作都会点错位置。"
 )
 
 
@@ -302,7 +315,17 @@ def compile_draft(
         if kind == UnitKind.OPERATOR and name in unit_names:
             # 同名冲突：干员一边写职业 role，MAA 选卡时按职业排除同名的召唤物和装置。
             action["role"] = b.field(f"{where}/role", event.role, event.evidence, thresholds.other)
-        action["location"] = b.field(f"{where}/location", event.location, event.evidence, thresholds.location)
+        action["location"] = b.field(
+            f"{where}/location",
+            event.location,
+            event.evidence,
+            thresholds.location,
+            extra_reasons=tuple(
+                reason
+                for flag, reason in ((Flag.VIEW_UNKNOWN, VIEW_UNKNOWN_REASON), (Flag.VIEW_MOVING, VIEW_MOVING_REASON))
+                if flag in event.flags
+            ),
+        )
         named = Flag.NOT_IN_ROSTER not in event.flags and not uncertainty(event.name, thresholds.name)
         if event.direction_free and named and not unsure:
             # 朝向不影响执行的干员（Identifier.direction_free）：写最可能的朝向，不列待确认项。名字或类别还要确认时，换成别的单位
@@ -448,8 +471,46 @@ def compile_draft(
         "generated_opers": list(first_deploy),
         "evidence": evidence,
         "unit_kinds": unit_kinds,
-        "hints": _hints(timeline, actions, unit_kinds, unsure_at, obs.roster),
+        "hints": _all_hints(timeline, actions, unit_kinds, unsure_at, obs),
         "unit_events": _unit_events(obs, timeline, position, actions),
+    }
+
+
+def _all_hints(
+    timeline: list[tuple[float, int, dict[str, Any], tuple[Evidence, ...], DeployEvent | None]],
+    actions: list[dict[str, Any]],
+    unit_kinds: list[str | None],
+    unsure_at: set[int],
+    obs: DeploymentObservation,
+) -> list[HintJSON]:
+    """全部提示，按涉及的位置排列、依次编号：镜头移动（排在它之后的第一个动作之前）和同名冲突。"""
+    placed: list[tuple[int, int, HintJSON]] = []
+    for move in obs.camera_moves:
+        position = sum(1 for item in timeline if item[0] <= move.start)
+        deploys_after = any(item[4] is not None for item in timeline[position:])
+        placed.append((position, 0, _camera_hint(position, move, deploys_after)))
+    for hint in _hints(timeline, actions, unit_kinds, unsure_at, obs.roster):
+        placed.append((int(hint["pointer"].rsplit("/", 1)[1]), 1, hint))
+    placed.sort(key=lambda item: item[:2])
+    return [{**hint, "id": f"h{n}"} for n, (_, _, hint) in enumerate(placed, 1)]
+
+
+def _camera_hint(position: int, move: CameraMove, deploys_after: bool) -> HintJSON:
+    """镜头移动的提示：pointer 指向一个位置（/actions/N 是第 N 个动作之前），要在这里补移动镜头动作。deploys_after：
+    这以后还有部署。"""
+    kills = f"（移动前击杀数 {move.kills}）" if move.kills is not None else ""
+    if not deploys_after:
+        after = "这以后草稿里没有部署；作业里之后还有按格子写的动作（例如技能、撤退）时，同样要先补上这个动作。"
+    elif move.estimated:
+        after = "移动后的视角从画面上估出来了，之后部署的格子按移动后的视角写。"
+    else:
+        after = "移动后的视角从画面上估不出来，之后部署的格子都列为待确认项。"
+    return {
+        "id": "",
+        "pointer": f"/actions/{position}",
+        "kind": CAMERA_MOVE,
+        "message": f"这里镜头移动了{kills}。{CAMERA_MOVE_HINT}{after}",
+        "evidence": _evidence(move.evidence),
     }
 
 
