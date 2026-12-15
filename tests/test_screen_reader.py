@@ -1,14 +1,17 @@
-"""画面状态与 HUD 读数：用按裁图尺寸作答的假文字识别，测试击杀数读不成“数字/数字”时的补读、费用的读取位置、开战前画面的
-按钮、拖卡界面的页签、剩余可放置角色；用合成的职业图标模板测试待部署区卡片和信息面板上的召唤物图标；用合成的识别概率
-测试只认数字的解码。"""
+"""画面状态与 HUD 读数：用按裁图尺寸作答的假文字识别，测试击杀数读不成“数字/数字”时的补读、费用的读取位置（扫描
+合成的画面序列，按对局选位置）、开战前画面的按钮、拖卡界面的页签、剩余可放置角色；用合成的职业图标模板测试待部署区
+卡片和信息面板上的召唤物图标；用合成的识别概率测试只认数字的解码。"""
 
 import cv2
 import numpy as np
 import pytest
 
 from maavideo2copilot.analyze import screen
+from maavideo2copilot.analyze.admission import split_battles
+from maavideo2copilot.analyze.deploy import Sample, find_cost_drops
 from maavideo2copilot.analyze.ocr import Text, decode
-from maavideo2copilot.analyze.screen import DRONE, Card, RoleIcons, Screen, ScreenReader
+from maavideo2copilot.analyze.pipeline import admission_frames, scan
+from maavideo2copilot.analyze.screen import BATTLE_SCREENS, DRONE, Card, RoleIcons, Screen, ScreenReader
 
 
 class NoIcons:
@@ -138,41 +141,81 @@ class ScriptOcr:
         return Text("", 0.0)
 
 
-def costs(reader, ocr, script):
-    readings = []
-    for now in script:
-        ocr.now = now
-        readings.append(reader.read(rows_frame(), want_title=True).cost)
-    return readings
+class ScriptVideo:
+    """5 帧/秒的扫描帧，每一帧先把剧本交给假识别，再交出画面。"""
+
+    fps = 5.0
+
+    def __init__(self, ocr, script):
+        self.ocr, self.script = ocr, script
+        self.frame_count = len(script)
+
+    def time(self, index):
+        return round(index / self.fps, 3)
+
+    def scan(self, step):
+        for i, now in enumerate(self.script):
+            self.ocr.now = now
+            yield i, rows_frame(), 1.0
 
 
-# 前一局费用在低一些的位置：常见位置把“11”读成“1”
-LOW_LAYOUT = [{UPPER: ("1", 0.90), LOWER: ("11", 0.99), "kills": "3/7"}] * 6
-# 后一局：开场转场上的标题，然后是费用在常见位置的战斗画面；低一些的位置裁掉数字上半截，“8”读成“87”“89”
-HIGH_LAYOUT = [
-    {"title": "1-7"},
+def scanned(script):
+    """扫描剧本：(扫描结果, 切出的对局)。"""
+    ocr = ScriptOcr()
+    samples = scan(ScriptVideo(ocr, script), ScreenReader(ocr, elite_icons=None, role_icons=NO_ICONS))
+    return samples, split_battles(admission_frames(samples))
+
+
+def battle_costs(samples, battle):
+    return [s.reading.cost for s in samples[battle.first : battle.end + 1]]
+
+
+def cost_drops(samples, battle):
+    part = [
+        Sample(s.index, s.time, s.reading.screen, s.reading.cost)
+        for s in samples[battle.first : battle.end + 1]
+        if s.reading.screen in BATTLE_SCREENS
+    ]
+    return [(d.before.cost, d.after.cost) for d in find_cost_drops(part)]
+
+
+OPENING = [{"title": "1-7"}] * 2  # 开场转场上的关卡标题
+# 前一局：费用在低一些的位置，常见位置把“11”读成“1”；20 帧（4 秒），超过开场标题叠在战斗画面上的时长
+LOW = {UPPER: ("1", 0.90), LOWER: ("11", 0.99)}
+FIRST = [{**LOW, "kills": "0/7"}] + [{**LOW, "kills": "3/7"}] * 19
+# 后一局：费用在常见位置，开头真实的费用是 11 → 8（一次部署）；低一些的位置裁掉数字上半截，读成 8、87
+SECOND = [
+    {UPPER: ("11", 0.97), LOWER: ("8", 0.95), "kills": "0/7"},
+    {UPPER: ("8", 0.99), LOWER: ("8", 0.96), "kills": "0/7"},
+    {UPPER: ("8", 0.99), LOWER: ("8", 0.96), "kills": "0/7"},
     {"title": "1-7", UPPER: ("8", 0.99), LOWER: ("87", 0.94), "kills": "0/7"},
-    {UPPER: ("8", 0.97), LOWER: ("87", 0.95), "kills": "0/7"},
-    {UPPER: ("8", 0.40), LOWER: ("89", 0.94), "kills": "0/7"},
-    {UPPER: ("9", 0.98), LOWER: ("89", 0.90), "kills": "0/7"},
-]
+] + [{UPPER: ("8", 0.98), LOWER: ("87", 0.93), "kills": "0/7"}] * 6
 
 
-def test_cost_position_votes_start_over_at_the_next_battle_opening():
-    # 一个文件里拼着两种录屏布局的对局：后一局按自己的票读费用，和单独读后一局一样
-    alone = costs(ScreenReader(ocr := ScriptOcr(), elite_icons=None, role_icons=NO_ICONS), ocr, HIGH_LAYOUT)
-    assert alone == [None, 8, 8, None, 9]
-    reader = ScreenReader(ocr := ScriptOcr(), elite_icons=None, role_icons=NO_ICONS)
-    assert costs(reader, ocr, LOW_LAYOUT) == [11] * 6
-    assert costs(reader, ocr, HIGH_LAYOUT) == alone
+@pytest.mark.parametrize("between", [OPENING, []], ids=["after-a-transition", "title-after-the-first-battle-frames"])
+def test_each_battle_reads_cost_where_it_shows_it(between):
+    # 一个文件里拼着两种录屏布局的对局，后一局的读数和单独分析后一局一样。两局之间可能隔着开场转场，也可能直接剪在
+    # 一起、后一局的战斗画面比标题早几帧（准入把后一局的起点回溯到这些帧），开头的费用骤降不能读丢
+    alone, (only,) = scanned(SECOND)
+    assert battle_costs(alone, only)[:3] == [11, 8, 8]
+    assert cost_drops(alone, only) == [(11, 8)]
+    samples, (_, second) = scanned(OPENING + FIRST + between + SECOND)
+    assert samples[second.first].index == len(OPENING + FIRST + between)
+    assert battle_costs(samples, second) == battle_costs(alone, only)
+    assert cost_drops(samples, second) == [(11, 8)]
 
 
-def test_a_title_read_in_mid_battle_keeps_the_votes():
-    # 战斗中途（击杀数不是 0）偶尔把画面上的字读成关卡代号，不算新对局的开场
-    reader = ScreenReader(ocr := ScriptOcr(), elite_icons=None, role_icons=NO_ICONS)
-    costs(reader, ocr, LOW_LAYOUT)
-    mid = [{"title": "1-7", UPPER: ("1", 0.95), LOWER: ("11", 0.94), "kills": "3/7"}]
-    assert costs(reader, ocr, mid) == [11]
+@pytest.mark.parametrize("kills", ["0/7", ""], ids=["kills-zero", "kills-unread"])
+def test_a_title_read_in_mid_battle_keeps_the_cost_position(kills):
+    # 对局中途在画面中央误读出一个关卡代号，那一帧击杀数是 0（还没打倒敌人）或读不出；之后两帧常见位置的把握略高。
+    # 仍是同一个对局，费用仍按这一局一直更有把握的位置读
+    battle_kills = "0/7" if kills else "3/7"
+    battle = [{**LOW, "kills": "0/7"}] + [{**LOW, "kills": battle_kills}] * 19
+    stray = {"title": "1-7", UPPER: ("1", 0.90), LOWER: ("11", 0.94), "kills": kills}
+    after = [{UPPER: ("1", 0.95), LOWER: ("11", 0.94), "kills": battle_kills}] * 2
+    samples, battles = scanned(OPENING + battle + [stray] + after)
+    assert len(battles) == 1
+    assert [s.reading.cost for s in samples[-2:]] == [11, 11]
 
 
 def test_digit_only_decoding_reads_a_lone_zero_but_not_noise():

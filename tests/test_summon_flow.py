@@ -604,8 +604,6 @@ class AnalyzedVideo:
 class AnalyzedReader:
     """按帧号给出读数。placed 是放下后待部署区那张障碍物卡的样子。"""
 
-    cost_votes = ()  # 费用位置的票数：假读数直接给出费用，用不到
-
     def __init__(self, placed: Card):
         self.placed = placed
 
