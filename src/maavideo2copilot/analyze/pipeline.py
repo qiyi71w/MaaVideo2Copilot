@@ -8,7 +8,7 @@ import re
 import sys
 from collections import Counter
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 import numpy as np
@@ -21,6 +21,7 @@ from maavideo2copilot.analyze.admission import (
     admit,
     opening_titles,
     seconds,
+    split_battles,
 )
 from maavideo2copilot.analyze.deploy import DeployFinder, Sample, StageGeometry
 from maavideo2copilot.analyze.detector import OperatorDetector
@@ -30,6 +31,7 @@ from maavideo2copilot.analyze.projection import tile_centers
 from maavideo2copilot.analyze.report import write_report
 from maavideo2copilot.analyze.screen import (
     BATTLE_SCREENS,
+    COST_REGIONS,
     KILLS_REGION,
     RAID_BUTTON,
     SPEED_BUTTON_REGION,
@@ -40,6 +42,8 @@ from maavideo2copilot.analyze.screen import (
     RoleIcons,
     Screen,
     ScreenReader,
+    leading,
+    vote,
 )
 from maavideo2copilot.analyze.skills import (
     SkillReadyClassifier,
@@ -91,6 +95,7 @@ class Scanned:
     time: float
     reading: Reading
     change: float = 0.0  # 整体差异分数（见 Video.scan）
+    cost_votes: tuple[int, ...] = ()  # 读完这一帧时各费用位置在这个对局里的票数（见 by_battle_cost_position）
 
     @property
     def title(self) -> str | None:
@@ -102,8 +107,8 @@ def _progress(message: str) -> None:
 
 
 def scan(video: Video, reader: ScreenReader) -> list[Scanned]:
-    """低帧率扫描全片，判定每帧的画面状态并读出 HUD 和关卡标题。战斗画面上也读标题：连续几关剪在一起时，
-    下一关的开场标题会直接叠在战斗画面上（见 admission.split_battles）。"""
+    """低帧率扫描全片，判定每帧的画面状态并读出 HUD 和关卡标题，费用的读取位置按对局选（见 by_battle_cost_position）。
+    战斗画面上也读标题：连续几关剪在一起时，下一关的开场标题会直接叠在战斗画面上（见 admission.split_battles）。"""
     step = max(1, round(video.fps / SCAN_FPS))
     result = []
     total = video.frame_count // step
@@ -111,6 +116,24 @@ def scan(video: Video, reader: ScreenReader) -> list[Scanned]:
         result.append(Scanned(index, video.time(index), reader.read(frame, want_title=True), change))
         if n % 100 == 0:
             _progress(f"扫描画面 {n}/{total}")
+    return by_battle_cost_position(result)
+
+
+def by_battle_cost_position(samples: Sequence[Scanned]) -> list[Scanned]:
+    """按准入切出的对局分别选费用的读取位置。扫描时的读数按整个文件计票，后一局开头会沿用前一局的位置；这里先按
+    “至少一个位置读得出费用、击杀数也读得出”切出对局（切分不依赖选了哪个位置），第二个及以后的对局从自己的第一帧
+    （包括开场标题出现之前、准入回溯进来的战斗帧）重新计票，每一帧按到这一帧为止票数最多的位置读费用（见 Reading.at），
+    票数记进 cost_votes。第一个对局沿用从文件开头起的票数，单个对局的视频读数和扫描时相同。对局中途读到像关卡代号的
+    文字不影响票数。"""
+    hud = [replace(s, reading=s.reading.hud.battle) if s.reading.hud else s for s in samples]
+    starts = {b.first for b in split_battles(admission_frames(hud))[1:]}
+    votes = [0] * len(COST_REGIONS)
+    result = []
+    for k, s in enumerate(samples):
+        if k in starts:
+            votes = [0] * len(COST_REGIONS)
+        vote(votes, s.reading.cost_reads)
+        result.append(replace(s, reading=s.reading.at(leading(votes)), cost_votes=tuple(votes)))
     return result
 
 
@@ -304,6 +327,8 @@ def analyze(
     # 对局的画面和准入的口径一样：Battle.end 是结算画面时不算进对局，没有结算画面时它是最后一个战斗帧，算进对局
     stop = chosen.end if end.reading.screen == Screen.SETTLEMENT else chosen.end + 1
     battle_samples = samples[chosen.first : stop]
+    # 部署前后逐帧读费用时，按选中的对局读费用的位置，不用扫描到文件末尾时（可能是后面别的对局）的票数
+    reader.cost_votes = list(battle_samples[-1].cost_votes)
 
     guess = guess_stage(samples, start, resources)
     title_image = evidence.mark_region(video.frame(guess.title.index), TITLE_REGION)

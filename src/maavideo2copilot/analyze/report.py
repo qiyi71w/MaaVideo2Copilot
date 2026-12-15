@@ -139,20 +139,26 @@ def _gap(count: int, i: int) -> str:
     return f"第 {i} 个动作和第 {i + 1} 个动作之间"
 
 
+def _field(key: str, kind: Any) -> str:
+    """动作字段的说法。召唤物和关卡装置的部署，name 是“名字”；干员的部署（类别未定时按干员写）是“干员”。"""
+    if key == "name" and kind not in (None, "operator"):
+        return "名字"
+    return _FIELDS.get(key, key)
+
+
 def _target(copilot: dict[str, Any], kinds: list[Any], item: PendingJSON) -> str:
     """待确认项指向哪里，用户能看懂的说法。"""
     tokens = _tokens(item["pointer"])
     if tokens == ["stage_name"]:
         return "关卡"
-    field = _FIELDS.get(tokens[2], tokens[2]) if len(tokens) == 3 else None
     i = _index(tokens, "actions")
+    kind = kinds[i] if i is not None and i < len(kinds) else None
+    field = _field(tokens[2], kind) if len(tokens) == 3 else None
     if item["kind"] == REVIEW and i is not None:
         return f"{_gap(len(copilot.get('actions', [])), i)}：可能剪掉了一段，有没有少了动作"
     if i is not None and len(tokens) in (2, 3):
         label = _action_label(copilot.get("actions", []), kinds, i)
         if field:
-            if tokens[2] == "name" and i < len(kinds) and kinds[i] not in (None, "operator"):
-                field = "名字"
             return f"{label}的{field}"
         if item["kind"] == CATEGORY:
             options = "还是".join(_KINDS.get(c["value"], str(c["value"])) for c in item["candidates"])
@@ -245,12 +251,13 @@ def _deploy_fields(action: dict[str, Any]) -> str:
     return f'<dl class="fields">{"".join(rows)}</dl>' if rows else ""
 
 
-def _pending_links(items: list[tuple[PendingJSON, list[str]]]) -> str:
+def _pending_links(items: list[tuple[PendingJSON, list[str]]], kind: Any) -> str:
+    """时间线里一个动作的待确认项链接；kind 是这个动作部署的单位类别。"""
     if not items:
         return ""
     links = []
     for item, tokens in items:
-        what = {ACTION: "保留还是删除", CATEGORY: "类别"}.get(item["kind"]) or _FIELDS.get(tokens[-1], tokens[-1])
+        what = {ACTION: "保留还是删除", CATEGORY: "类别"}.get(item["kind"]) or _field(tokens[-1], kind)
         links.append(f'<a href="#{_e(item["id"])}">{_e(item["id"])} {_e(what)}</a>')
     return f'<p class="flags">待确认：{"、".join(links)}</p>'
 
@@ -334,8 +341,9 @@ def _timeline(draft: DraftJSON) -> str:
         # 视频时间，写在每张证据图下面。
         items = evidence[i] if i < len(evidence) else []
         fields = _deploy_fields(action) if isinstance(action, dict) and action.get("type") == "Deploy" else ""
-        title = _action_title(action, kinds[i] if i < len(kinds) else None)
-        flags = _pending_links([(item, _tokens(item["pointer"])) for item in pending.get(i, [])])
+        kind = kinds[i] if i < len(kinds) else None
+        title = _action_title(action, kind)
+        flags = _pending_links([(item, _tokens(item["pointer"])) for item in pending.get(i, [])], kind)
         rows.append(
             f'<li class="action" id="a{i + 1}"><div class="n">动作 {i + 1}</div>'
             f'<div class="body"><h3>{_e(title)}</h3>{fields}'
