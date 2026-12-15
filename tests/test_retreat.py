@@ -609,3 +609,19 @@ def test_redeploy_is_explained_only_by_the_same_operator_leaving(res):
 
     assert asked(2)  # 只撤了召唤物 Mon3tr：干员 Mon3tr 还在，再部署要问
     assert not asked(1)  # 撤了干员：再部署有解释
+
+
+def test_a_retreat_claims_only_one_remaining_rise(res, tmp_path):
+    # 撤下冻河的同时能天使被击倒：剩余可放置角色先后加了两次 1，撤退只认领离它最近的一次，另一次仍是能天使离场的依据
+    both = (TILE, (2, 0))
+    frames = g_frames(
+        (100, normal(remaining=7)),
+        (10, normal(white=(TILE,), boxes=(TILE,), remaining=6)),
+        (90, normal(white=both, boxes=both, remaining=5)),
+        (6, g_side(10, "冻河", remaining=5)),
+        (5, normal(white=((2, 0),), boxes=((2, 0),), remaining=6)),
+        (200, normal(remaining=7)),
+    )
+    events = [tocka(), deploy(11.0, "能天使", location=(2, 0))]
+    *_, retreats, departures = followed(res, frames, tmp_path, events)
+    assert [r.deploy for r in retreats] == [0] and [x.deploy for x in departures] == [1]

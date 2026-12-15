@@ -200,14 +200,37 @@ class LeaveFinder:
         e = self.events[d]
         return operator_deploy(e) or e.signals.remaining_change == -1
 
-    def _remaining_up(self, start: float, end: float, retreats: Sequence[float] = ()) -> bool | None:
-        """start 到 end 之间“剩余可放置角色”的稳定读数加过 1，而且附近没有撤退（retreats 是撤退的时刻：那次加 1 归
-        撤退）；读不出时为 None。"""
+    def _remaining_steps(self, start: float, end: float) -> list[tuple[Sample, Sample]] | None:
+        """start 到 end 之间“剩余可放置角色”的稳定读数加 1 的前后两次读数；稳定读数不到两次（读不出）时为 None。"""
         reads = [s for s in self.battle if start <= s.time <= end and s.remaining is not None]
         stable = [a for a, b in itertools.pairwise(reads) if a.remaining == b.remaining]
         if len(stable) < 2:
             return None
-        return any(b.remaining - a.remaining == 1 and not _near(a, b, retreats) for a, b in itertools.pairwise(stable))
+        return [(a, b) for a, b in itertools.pairwise(stable) if b.remaining - a.remaining == 1]
+
+    def _claimed(self, retreats: Sequence[Retreat]) -> list[float]:
+        """撤退占用部署位的单位时“剩余可放置角色”加的那次 1：每次撤退认领前后 _REMAINING_NEAR 秒内离它最近、还没有
+        被认领的一次加 1，返回这些加 1 之后第一次稳定读数的时刻。认领了的加 1 不再算别的单位离场的依据。"""
+        steps = self._remaining_steps(-math.inf, math.inf) or []
+        claimed: list[float] = []
+        for r in sorted(retreats, key=lambda r: r.video_time):
+            if r.preplaced is not None or (r.deploy is not None and not self.occupies(r.deploy)):
+                continue
+            near = [
+                (abs(r.video_time - b.time), b.time)
+                for a, b in steps
+                if a.time - _REMAINING_NEAR <= r.video_time <= b.time + _REMAINING_NEAR and b.time not in claimed
+            ]
+            if near:
+                claimed.append(min(near)[1])
+        return claimed
+
+    def _remaining_up(self, start: float, end: float, claimed: Sequence[float] = ()) -> bool | None:
+        """start 到 end 之间“剩余可放置角色”的稳定读数有过一次没有被撤退认领（见 _claimed）的加 1；读不出时为 None。"""
+        steps = self._remaining_steps(start, end)
+        if steps is None:
+            return None
+        return any(not _claimed_step(a, b, claimed) for a, b in steps)
 
     def _refund(self, select: UnitSelect, until: float | None) -> tuple[int | None, int]:
         """撤退时费用的跳升，以及这次跳升里可能含有的自然回费。跳升取点开以后到面板消失后 _REFUND_WITHIN 秒内（紧接着
@@ -393,9 +416,9 @@ class LeaveFinder:
         stops = [r.video_time for r in retreats if r.deploy == d]
         return min([*stops, *([self.events[later].video_time] if later is not None else []), self.end])
 
-    def _probe(self, d: int, stop: float, retreats: Sequence[float]) -> _Seen | None:
-        """第 d 次部署的单位放下以后到 stop 之间第一次连续看出不在的时刻；看不出时为 None。retreats 是已经认出的撤退的
-        时刻：那时“剩余可放置角色”加的 1 归撤退，不算这个单位离场的依据。"""
+    def _probe(self, d: int, stop: float, claimed: Sequence[float]) -> _Seen | None:
+        """第 d 次部署的单位放下以后到 stop 之间第一次连续看出不在的时刻；看不出时为 None。claimed 是撤退认领的
+        “剩余可放置角色”加 1（见 _claimed），不算这个单位离场的依据。"""
         tile = self.tiles.get(d)
         absent = self._absent(d)
         start = self.events[d].video_time + _LANDED
@@ -424,7 +447,7 @@ class LeaveFinder:
                 continue
             if (
                 self.occupies(d)
-                and self._remaining_up(last.time - _REMAINING_NEAR, run[0].time + _REMAINING_NEAR, retreats) is False
+                and self._remaining_up(last.time - _REMAINING_NEAR, run[0].time + _REMAINING_NEAR, claimed) is False
             ):
                 run, last = [], s  # 剩余可放置角色没有加 1：格子上是别的东西挡住了
                 continue
@@ -480,15 +503,15 @@ class LeaveFinder:
             if r is not None:
                 retreats.append(r)
         seen: dict[int, _Seen] = {}
-        withdrawn = [r.video_time for r in retreats]
+        claimed = self._claimed(retreats)
         for d in range(len(self.events)):
             if not any(r.deploy == d for r in retreats):
-                found = self._probe(d, self._window(d, retreats), withdrawn)
+                found = self._probe(d, self._window(d, retreats), claimed)
                 if found is not None:
                     seen[d] = found
         for d in range(len(self.events)):
             if d not in seen and not any(r.deploy == d for r in retreats):
-                found = self._infer(d, retreats)
+                found = self._infer(d, claimed)
                 if found is not None:
                     seen[d] = found
         used = {r.select for r in retreats if r.select is not None}
@@ -519,10 +542,10 @@ class LeaveFinder:
         departures = [self._departure(d, s, reasons[d]) for d, s in sorted(seen.items(), key=lambda x: x[1].gone)]
         return sorted(retreats, key=lambda r: r.video_time), departures
 
-    def _infer(self, d: int, retreats: Sequence[Retreat]) -> _Seen | None:
+    def _infer(self, d: int, claimed: Sequence[float]) -> _Seen | None:
         """同一格（同名干员）后来又确定部署了（见 _next）、第 d 次部署的单位没有撤退也没有看出离场时补记离场：不占
         部署位的单位要新部署拖卡前最后一张常规机位画面上这一格确实空了（和刚放下时比较，见 _gone）；占用部署位的单位要
-        在这段时间里看到撤退以外的“剩余可放置角色”加 1。"""
+        在这段时间里看到没有被撤退认领（见 _claimed）的“剩余可放置角色”加 1。"""
         later = self._next(d)
         if later is None:
             return None
@@ -531,7 +554,7 @@ class LeaveFinder:
         if free is None or free.time <= start:
             return None
         if self.occupies(d):
-            return self._remaining_step(start, free.time, [r.video_time for r in retreats])
+            return self._remaining_step(start, free.time, claimed)
         present = next((s for s in self.battle if start + _LANDED <= s.time < free.time), None)
         absent, tile = self._absent(d), self.tiles.get(d)
         if present is None or tile is None:
@@ -542,12 +565,10 @@ class LeaveFinder:
         last = self._before(free.time, free.time - start)
         return _Seen((last.index, last.time) if last else None, (free.index, free.time), probed=False)
 
-    def _remaining_step(self, start: float, end: float, retreats: Sequence[float]) -> _Seen | None:
-        """start 到 end 之间“剩余可放置角色”的稳定读数最后一次加 1、附近又没有撤退的前后两张扫描帧。"""
-        reads = [s for s in self.battle if start < s.time <= end and s.remaining is not None]
-        stable = [a for a, b in itertools.pairwise(reads) if a.remaining == b.remaining]
-        for a, b in reversed(list(itertools.pairwise(stable))):
-            if b.remaining - a.remaining == 1 and not _near(a, b, retreats):
+    def _remaining_step(self, start: float, end: float, claimed: Sequence[float]) -> _Seen | None:
+        """start 到 end 之间最后一次没有被撤退认领的“剩余可放置角色”加 1 的前后两张扫描帧。"""
+        for a, b in reversed(self._remaining_steps(start + 1e-9, end) or []):
+            if not _claimed_step(a, b, claimed):
                 return _Seen((a.index, a.time), (b.index, b.time))
         return None
 
@@ -574,6 +595,6 @@ class LeaveFinder:
         return reasons
 
 
-def _near(a: Sample, b: Sample, times: Sequence[float]) -> bool:
-    """a、b 两次读数之间的变化附近（前后 _REMAINING_NEAR 秒内）有 times 里的时刻。"""
-    return any(a.time - _REMAINING_NEAR <= t <= b.time + _REMAINING_NEAR for t in times)
+def _claimed_step(a: Sample, b: Sample, claimed: Sequence[float]) -> bool:
+    """a、b 两次稳定读数之间的那次加 1 被撤退认领了（claimed 里有落在 a 之后、b 及以前的时刻）。"""
+    return any(a.time < t <= b.time for t in claimed)
