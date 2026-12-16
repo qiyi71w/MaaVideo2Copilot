@@ -620,6 +620,7 @@ def analyze(
         kills,
         end.time,
         base.at,
+        stage.level.cost_devices,
     )
     # 点开以后又暂停、面板关上时还在暂停的点选，记下恢复运行的时刻（子弹时间按它判断）。暂停按画面中央的“PAUSE / 暂停中”
     # 字样认，不按常规机位变暗：暗色地图上变暗会误判成暂停
@@ -738,6 +739,7 @@ def follow_up(
     kills: Sequence[tuple[float, int]] = (),
     end: float | None = None,
     game: Callable[[float], float] = lambda t: t,
+    cost_devices: frozenset[str] = frozenset(),
 ) -> FollowUp:
     """部署识别之后的后续证据、撤退与离场和技能（见 skills.py、leave.py）：
     1. 扫描帧里的点选场上单位，对到场上的部署；
@@ -745,7 +747,7 @@ def follow_up(
     3. 在修正后的格子上读头顶的技能就绪标记；标记状态变化处（就绪变成消失或深色、深色开始）附近又没有扫描到点选时，
        逐帧补看没扫描到的点选（见 skills.lookback_windows；点开就放技能的面板常常整段落在两张扫描帧之间）；
     4. 撤退和离场列表（kills 是 (视频时间, 击杀数) 读数，end 是对局结束的视频时间，默认最后一张扫描帧），以及点开预置
-       装置放的技能；
+       装置放的技能（cost_devices 是技能或天赋说明提到费用的关卡装置，点开以后费用降了也算按了技能）；
     5. 出现过就绪标记的干员去掉自动触发和被动的几技能候选，再给出技能就绪和释放的事件（撤退的那次点选不算释放，
        技能机制按 game 换算的游戏秒比较）和提前结束技能。"""
     events = list(deployments)
@@ -775,7 +777,7 @@ def follow_up(
 
     tiles = {d: e.location[0].value for d, e in enumerate(events) if e.location}
     stop = end if end is not None else samples[-1].time
-    leaves = LeaveFinder(finder, samples, events, selects, kills, stop, classify)
+    leaves = LeaveFinder(finder, samples, events, selects, kills, stop, classify, cost_devices)
     retreats, departures = leaves.find()
     withdrawn = {r.select for r in retreats if r.select is not None}
 

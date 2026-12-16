@@ -19,7 +19,7 @@ from maavideo2copilot.draft.compiler import (
     RETREAT_PREPLACED_REASON,
     SAME_UNIT_REASON,
 )
-from maavideo2copilot.draft.format import ACTION, CATEGORY, FIELD
+from maavideo2copilot.draft.format import ACTION, CATEGORY, DELETE, FIELD
 from maavideo2copilot.observation import (
     Candidate,
     Departure,
@@ -160,6 +160,26 @@ def test_retreat_among_same_name_units_that_cannot_be_told_apart_asks_the_tile(r
     assert item["kind"] == FIELD and {tuple(c["value"]) for c in item["candidates"]} == {(1, 0), TILE}
 
 
+def test_second_open_of_a_same_name_device_whose_tile_was_misread_is_a_retreat(res, tmp_path):
+    # 两个路障：(1, 0) 的格子认得准；另一个其实放在 (0, 1)，部署时记成拿不准的 (2, 1)。20 秒点开路障撤下 (1, 0)，
+    # 25.6 秒又点开路障撤下了 (0, 1)：这时场上只剩一个路障，记下的格子没变，全图只有 (0, 1) 回到了部署以前的样子
+    unsure = (Candidate(TILE, 0.5), Candidate((1, 1), 0.3))
+    events = [
+        deploy_event("路障", (1, 0), UnitKind.DEVICE, None, t=5.0),
+        replace(deploy_event("路障", TILE, UnitKind.DEVICE, None, t=8.0), location=unsure),
+    ]
+    frames = g_frames(
+        (100, normal()),
+        (100, normal(white=((1, 0), (0, 1)))),
+        (6, g_side(10, "路障")),
+        (50, normal(white=((0, 1),))),
+        (6, g_side(10, "路障")),
+        (100, normal()),
+    )
+    *_, retreats, _ = followed(res, frames, tmp_path, events)
+    assert [(r.select, r.deploy) for r in retreats] == [(0, 0), (1, 1)]
+
+
 def test_opened_same_name_unit_that_left_later_is_one_retreat_not_departures(res, tmp_path):
     # 两个占用部署位的路障，30 秒点开其中一个，紧接着切到别的画面；回来时两格都看着空了，“剩余可放置角色”只加了 1
     events = [
@@ -219,6 +239,42 @@ def test_preplaced_device_that_really_vanished_is_still_a_retreat_to_check(res, 
     found = device_follow(res, tmp_path, terminal_opened(normal()))
     assert found.device_skills == []
     assert [(r.preplaced, r.location) for r in found.retreats] == [("指挥终端", (Candidate((1, 1), 1.0),))]
+
+
+def terminal_unread(after_cost):
+    """指挥终端预先摆在 (1, 1)，头顶的标记读不出（例如被顶栏挡住）；20 秒点开它，费用 30 → after_cost，之后格子上
+    的样子变了（终端亮起来，不再是原来的样子）。"""
+    before = G(cost=30, white=((1, 1),), marker=None)
+    return g_frames((200, before), (6, g_side(30, "指挥终端", marker=None)), (100, G(cost=after_cost, marker=None)))
+
+
+def costly_follow(res, tmp_path, frames):
+    """本关的指挥终端技能消耗费用（cost_devices）。"""
+    finder, samples, tl = skill_finder(res, frames, tmp_path, preplaced=PREPLACED)
+    finder.units = list(finder.devices)
+    events = [deploy(5.0, "冻河", location=TILE)]
+    return follow_up(finder, samples, events, tl.classify, cost_devices=frozenset({"指挥终端"}))
+
+
+def test_cost_spent_on_a_preplaced_device_with_an_unread_marker_is_its_skill(res, tmp_path):
+    found = costly_follow(res, tmp_path, terminal_unread(10))
+    assert found.retreats == []
+    assert [(s.select, s.name, s.location) for s in found.device_skills] == [(0, "指挥终端", (1, 1))]
+    draft = compile_(
+        replace(observe(found.deployments), selects=tuple(found.selects), device_skills=tuple(found.device_skills))
+    )
+    assert draft["copilot"]["actions"][1] == {"type": "Skill", "location": [1, 1]}
+
+
+def test_preplaced_device_changed_without_evidence_of_its_skill_is_asked_as_a_possible_skill(res, tmp_path):
+    # 费用没降、标记读不出：看不出按没按技能，按撤下列待确认项，原因里提示也可能是按了技能，候选里有删除
+    found = costly_follow(res, tmp_path, terminal_unread(30))
+    assert found.device_skills == []
+    assert [(r.preplaced, r.location) for r in found.retreats] == [("指挥终端", (Candidate((1, 1), 1.0),))]
+    draft = compile_(replace(observe(found.deployments), selects=tuple(found.selects), retreats=tuple(found.retreats)))
+    [item] = items_at(draft, "/actions/1")
+    assert item["kind"] == ACTION and "也可能是按了这个装置的技能" in item["reason"]
+    assert DELETE in [c["value"] for c in item["candidates"]]
 
 
 def test_operator_gone_without_being_opened_is_a_departure(res, tmp_path):

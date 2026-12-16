@@ -5,11 +5,13 @@
     （DeployFinder.left_after）：“剩余可放置角色”加 1，单位之后也不是确定还在。技能判断用同一份撤退结果，同一次
     点选不会既算撤退又算释放。
   - 不占部署位的召唤物和关卡装置（棋子、障碍物）看格子：点选前后常规机位上这一格的画面变了，而且变得更像部署
-    之前的样子（见 _gone）。
+    之前的样子（见 _gone）。点选只对得上一个这样的单位、它的格子又拿不准时，记下的格子没变就看全图，只有一格这样
+    变了的也算（见 _gone_elsewhere）。
   - 同名的召唤物或关卡装置有几个同时在场时，点选对不上是哪一个：看哪一格的单位不见了；分不清时列出各个格子。
   - 点开的是预先摆在地图上的装置、它又不见了：同样算撤退，撤退的是预置单位（草稿列为待确认项）。点开时按了装置的
-    技能（点开前头顶有就绪标记、点开以后标记消失或换成生效的样子，见 _pressed）的不是撤下：装置外观可能随技能变了，
-    记进 device_skills，草稿按格子写技能动作。
+    技能的不是撤下：装置外观可能随技能变了，记进 device_skills，草稿按格子写技能动作。按了技能的依据：点开前头顶有
+    就绪标记、点开以后标记消失或换成生效的样子（见 _pressed）；或者装置的技能消耗费用（cost_devices），点开以后
+    费用降了（见 _spent），按的是外观随之变了的那一个。
   - 干员撤退返还这次部署实际付出费用的一半（向下取整）：点选前后费用的跳升和部署时的费用降幅对照（见 _refund）。
 - 离场列表：撤退以外的离场（被击倒、到时消失、被触发后消耗），不写成动作。
   - 每次部署从放下以后到同一格的下一次部署（同名干员是下一次部署）、或者对局结束，大约每秒看一次格子：格子的画面
@@ -91,8 +93,9 @@ class _Seen:
 
 class LeaveFinder:
     """撤退和离场列表，见模块说明。samples 是对局内的扫描结果，events 是部署，selects 是点选（按时间排列），
-    kills 是 (视频时间, 击杀数) 读数，end 是对局结束的视频时间；classify 是技能就绪标记的分类器，用来判断点开预置装置
-    时按没按技能（见 _pressed，按了技能的记进 device_skills，不算撤下）。"""
+    kills 是 (视频时间, 击杀数) 读数，end 是对局结束的视频时间；classify 是技能就绪标记的分类器，cost_devices 是技能或
+    天赋说明提到费用的关卡装置的名字，两者用来判断点开预置装置时按没按技能（见 _pressed、_spent，按了技能的记进
+    device_skills，不算撤下）。"""
 
     def __init__(
         self,
@@ -103,6 +106,7 @@ class LeaveFinder:
         kills: Sequence[tuple[float, int]],
         end: float,
         classify: Classify | None = None,
+        cost_devices: frozenset[str] = frozenset(),
     ):
         self.finder = finder
         self.samples = samples
@@ -112,6 +116,7 @@ class LeaveFinder:
         self.kills = kills
         self.end = end
         self.classify = classify
+        self.cost_devices = cost_devices
         self.device_skills: list[DeviceSkill] = []  # 点开预置装置放的技能，按点选的先后
         self.tiles = {d: e.location[0].value for d, e in enumerate(events) if e.location}
         self._images: dict[int, np.ndarray] = {}
@@ -335,6 +340,8 @@ class LeaveFinder:
             ]
             if occupying and change == 1 and not gone:
                 gone = candidates  # 有单位撤下了，分不清是哪一个
+            if not gone and len(candidates) == 1 and not occupying and before is not None:
+                gone = self._gone_elsewhere(candidates[0], before, after)
         if gone:
             tiles = [self.tiles[d] for d in gone]
             deploy, preplaced = (gone[0] if len(gone) == 1 else None), None
@@ -345,6 +352,9 @@ class LeaveFinder:
             if before is None or not spots:
                 return None
             pressed = [t for t in spots if self._pressed(select, t, until)]
+            if not pressed and name in self.cost_devices and self._spent(select, until):
+                # 技能消耗费用的装置：点开以后费用降了，按了技能；按的是外观随之变了的那一个
+                pressed = [t for t in spots if self._gone(t, before, after, None)]
             if len(pressed) == 1 and name is not None:
                 # 按了装置的技能（外观可能随技能变了，装置还在）：写按格子的技能动作，不算撤下
                 self.device_skills.append(DeviceSkill(k, name, pressed[0], select.evidence))
@@ -376,6 +386,33 @@ class LeaveFinder:
         if sum(c == ACTIVE for c in seen) >= _ACTIVE_RUN:
             return True
         return any(c == READY for _, c in before) and bool(seen) and READY not in seen
+
+    def _spent(self, select: UnitSelect, until: float | None) -> bool:
+        """点开以后费用降了：面板消失以后到下一次操作（until）以前第一次稳定的费用读数（相邻两次相同）比点开以前最后
+        一次稳定的读数低。自然回费和撤退返还只会让费用涨，紧接着的部署算下一次操作，所以降下去的只能是这次点开花的。
+        读不出稳定读数时为 False。"""
+
+        def stable(start: float, stop: float) -> list[int]:
+            reads = [s.cost for s in self.samples if s.cost is not None and start < s.time < stop]
+            return [a for a, b in itertools.pairwise(reads) if a == b]
+
+        before = stable(select.start - _LOOK_BEFORE, select.start)
+        after = stable(select.end, math.inf if until is None else until)
+        return bool(before and after) and after[0] < before[-1]
+
+    def _gone_elsewhere(self, d: int, before: Sample, after: Sequence[Sample]) -> list[int]:
+        """不占部署位的单位格子拿不准（部署时的格子要列为待确认项）、在记下的格子上又看不出不见了时，看全图：只有一格
+        在点开前后变了、又回到这个单位部署以前的样子（见 _gone），就是它撤下了，返回 [d]；没有或不止一格时为空。
+        这时场上别的部署记下的格子不算，那里的变化是那个单位的。"""
+        if not uncertainty(self.events[d].location, DEFAULT_THRESHOLDS.location):
+            return []
+        absent, view = self._absent(d), self._view(before.index)
+        if absent is None or view is None:
+            return []
+        others = {t for n, t in self.tiles.items() if n != d and self.events[n].video_time < before.time}
+        spots = [t for t in self.finder.geo.in_map() if t in view and t not in others]
+        hits = [t for t in spots if self._gone(t, before, after, absent, compare=True)]
+        return [d] if len(hits) == 1 else []
 
     def _absent_indices(self, candidates: Sequence[int]) -> set[int]:
         return {s.index for d in candidates if (s := self._absent(d)) is not None}
