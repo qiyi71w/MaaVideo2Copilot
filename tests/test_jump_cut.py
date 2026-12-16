@@ -1,6 +1,7 @@
 """跳剪的弱依据：用合成的事件、费用读数和图像测试连杀的解释和费用跳涨（analyze/jumpcut.py）。"""
 
 import math
+from dataclasses import replace
 
 import cv2
 import numpy as np
@@ -24,6 +25,7 @@ from maavideo2copilot.observation import (
     SkillTrigger,
     UnitKind,
     UnitSelect,
+    UnsureSpan,
 )
 from maavideo2copilot.resources import CostOptions
 
@@ -148,9 +150,12 @@ FRAMES = run(40.0)
 JUMPED = readings(FRAMES, extra=lambda t: 5 if t >= 30.5 else 0)  # 30.6 秒那一帧费用一下子多了 5 点
 
 
-def jumps(costs=JUMPED, deploys=(), selects=(), skills=(), retreats=(), devices=frozenset(), options=OPTIONS):
+def jumps(
+    costs=JUMPED, deploys=(), selects=(), skills=(), retreats=(), devices=frozenset(), options=OPTIONS, game=None
+):
+    game = game or gc.game_clock(FRAMES)
     spans = gc.source_spans(deploys, selects, skills, retreats, (), (), devices, 50.0)
-    return cost_jumps(gc.cost_steps(costs, gc.game_clock(FRAMES), options, spans), FRAMES[0].time)
+    return cost_jumps(gc.cost_steps(costs, game, options, spans), game)
 
 
 def test_cost_jump_nothing_explains_is_a_possible_cut():
@@ -205,6 +210,14 @@ def test_cost_misread_in_the_opening_fade_in_is_not_a_jump():
     assert [(s.start, s.before, s.after) for s in jumps(later)] == [(11.0, 1, 11)]
 
 
+def test_cost_jump_where_the_clock_is_unsure_is_not_judged():
+    # 后期变速分界附近说不准变速的确切时刻：那一段的游戏时钟不可靠，应有的回费也算不准
+    plain = gc.game_clock(FRAMES)
+    unsure = replace(plain, unsure=(UnsureSpan(28.0, 32.0, 2.0),))
+    assert jumps(game=unsure) == []
+    assert len(jumps(game=replace(plain, unsure=(UnsureSpan(32.0, 36.0, 2.0),)))) == 1
+
+
 def battle_frames(change_at_jump: float) -> list[AdmissionFrame]:
     """开场转场 10 帧、战斗 60 帧、结算 5 帧，每 0.2 秒一帧；战斗画面第 40 帧（8.0 秒）起费用从 10 变成 15，这一帧的
     整体差异分数是 change_at_jump，其余是正常战斗画面的水平。"""
@@ -232,5 +245,5 @@ def test_cost_jump_with_a_sudden_change_is_still_rejected():
     inside = seq[battle.first : battle.end]
     costs = [(f.time, f.cost) for f in inside]
     clock = gc.game_clock([ClockFrame(f.time, Pace.RUN, 1) for f in inside])
-    (step,) = cost_jumps(gc.cost_steps(costs, clock, OPTIONS, []), inside[0].time)
+    (step,) = cost_jumps(gc.cost_steps(costs, clock, OPTIONS, []), clock)
     assert (step.start, step.before, step.after) == (7.8, 10, 15)

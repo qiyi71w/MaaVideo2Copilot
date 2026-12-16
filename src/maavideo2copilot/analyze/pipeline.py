@@ -803,7 +803,7 @@ def weak_cuts(
             _progress(f"{clock(a.time)}–{clock(b.time)} 击杀数一下子多了好几个：{why}，不列待确认项")
     position = {s.time: k for k, s in enumerate(samples)}
     jumps = []
-    for step in cost_jumps(steps, game.times[0]):  # 游戏时钟从对局的第一个战斗帧开始
+    for step in cost_jumps(steps, game):
         if any(samples[c.before].time <= step.end and step.start <= samples[c.after].time for c in kept):
             continue
         span = f"{clock(step.start)}–{clock(step.end)} 之间"

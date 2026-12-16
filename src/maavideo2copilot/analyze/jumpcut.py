@@ -13,7 +13,8 @@
 - 费用跳涨（见 cost_jumps）：相邻两次费用读数之间费用一次涨了至少 _COST_JUMP 点，比按游戏时钟应有的自然回费多出 1 点
   以上（回费的时刻可能落在两次读数之间），这一步里又没有自然回费以外的来源（gameclock.source_spans：部署、技能、撤退
   返还、关卡机制）。费用到了上限时自然回费停住，读数也不再涨，这条依据不起作用。对局开头的淡入里费用可能读错（校准集
-  111996 第一个战斗帧把 10 读成 1），和准入一样，第一个战斗帧以后 _OPENING 秒以内开始的一步不看。画面整体突变、费用又
+  111996 第一个战斗帧把 10 读成 1），和准入一样，第一个战斗帧以后 _OPENING 秒以内开始的一步不看。后期变速分界附近说
+  不准的一段时间（GameClock.unsure）里游戏时钟不可靠，应有的自然回费也算不准，这里的一步也不看。画面整体突变、费用又
   一次涨了 2 点以上的地方已经是强依据，准入时就拒收了，到不了这里。
 """
 
@@ -76,13 +77,15 @@ def at_change(changes: Mapping[Tile, float], tile: Tile) -> bool:
     return max(abs(peak[0] - tile[0]), abs(peak[1] - tile[1])) <= _NEAR
 
 
-def cost_jumps(steps: Sequence[CostStep], start: float) -> list[CostStep]:
-    """解释不了的费用跳涨（见模块说明）。steps 是 gameclock.cost_steps 的结果，自然回费应已按后期变速换算；start 是对局
-    第一个战斗帧的视频时间。"""
+def cost_jumps(steps: Sequence[CostStep], game: GameClock) -> list[CostStep]:
+    """解释不了的费用跳涨（见模块说明）。steps 是 gameclock.cost_steps 按游戏时钟 game（已按后期变速换算，从对局第一个
+    战斗帧开始）算出的结果。"""
     return [
         s
         for s in steps
-        if seconds(s.start - start) > _OPENING
+        if seconds(s.start - game.times[0]) > _OPENING
+        and game.error(s.start) is None
+        and game.error(s.end) is None
         and s.after - s.before >= _COST_JUMP
         and s.after - s.before > s.regen + 1
         and not s.sources - {CostSource.REGEN}
