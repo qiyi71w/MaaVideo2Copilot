@@ -108,7 +108,9 @@ class AdmissionFrame:
     change: float = 0.0  # 整体差异分数：与上一个扫描帧之间，相邻两帧逐像素灰度差平均值的最大值
     operators: int | None = None  # 场上检测到的干员数量；只在候选对局的第一个战斗帧上检测
     level: float | None = None  # 常规机位画面战场中央的平均灰度，用来标出暂停
-    paused: bool | None = None  # 侧视机位画面中央有“暂停中”字样（见 screen.Reading.paused）
+    # 画面中央有“暂停中”字样（见 screen.Reading.paused）：侧视机位扫描时就读；常规机位只在画面变暗的帧上补读
+    # （dim_frames），没读的为 None
+    paused: bool | None = None
     title: str | None = None  # 读到的关卡代号
     speed_active: bool | None = None  # 常规机位上倍速按钮可点；对局结束后按钮变暗，读不出按钮时为 None
     remaining: int | None = None  # “剩余可放置角色”
@@ -217,16 +219,35 @@ def _next_stage(frames: Sequence[AdmissionFrame], first: int, k: int) -> int | N
     return start if before is not None and before > 0 else None
 
 
-def mark_pauses(frames: Sequence[AdmissionFrame], battle: Battle, side: bool = True) -> list[AdmissionFrame]:
-    """把对局里的暂停帧标为暂停：常规机位按亮度，明显比本对局常规机位画面暗的算；side 为真时侧视机位（点开单位或拖卡
-    以后又暂停，面板还开着）画面中央读到“暂停中”字样的也算。"""
+def _dim(frames: Sequence[AdmissionFrame], battle: Battle) -> float | None:
     inside = range(battle.first, battle.end + 1)
     levels = [frames[k].level for k in inside if frames[k].screen == Screen.BATTLE and frames[k].level is not None]
-    dim = statistics.median(levels) * _PAUSE_LEVEL if levels else None
+    return statistics.median(levels) * _PAUSE_LEVEL if levels else None
+
+
+def dim_frames(frames: Sequence[AdmissionFrame], battle: Battle) -> list[int]:
+    """对局里明显比本对局常规机位画面暗的常规机位帧（观测序列里的位置）：可能是暂停，要再看画面中央有没有暂停字样。"""
+    dim = _dim(frames, battle)
+    return [
+        k
+        for k in range(battle.first, battle.end + 1)
+        if dim is not None
+        and frames[k].screen == Screen.BATTLE
+        and frames[k].level is not None
+        and frames[k].level < dim
+    ]
+
+
+def mark_pauses(frames: Sequence[AdmissionFrame], battle: Battle, side: bool = True) -> list[AdmissionFrame]:
+    """把对局里的暂停帧标为暂停：常规机位明显比本对局常规机位画面暗的算，补读过暂停字样的（paused 不为 None）还要
+    读到字样才算（暗色地图上画面暗不一定是暂停）；side 为真时侧视机位（点开单位或拖卡以后又暂停，面板还开着）画面
+    中央读到“暂停中”字样的也算。"""
+    inside = range(battle.first, battle.end + 1)
+    dim = _dim(frames, battle)
 
     def paused(f: AdmissionFrame) -> bool:
         if f.screen == Screen.BATTLE:
-            return dim is not None and f.level is not None and f.level < dim
+            return dim is not None and f.level is not None and f.level < dim and f.paused is not False
         return side and f.screen == Screen.BATTLE_SIDE and bool(f.paused)
 
     return [replace(f, screen=Screen.PAUSE) if k in inside and paused(f) else f for k, f in enumerate(frames)]

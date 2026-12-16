@@ -386,6 +386,9 @@ class Timeline:
     def skill_stop(self, img, center):
         return getattr(self.at(img), "stop", False)  # 技能按钮显示 STOP：画面描述里带 stop 的才有
 
+    def skill_ready(self, img, center):
+        return getattr(self.at(img), "ready", False)  # 技能按钮显示 READY：画面描述里带 ready 的才有
+
     def detector(self, img):
         f = self.at(img)
         if f.screen != Screen.BATTLE:

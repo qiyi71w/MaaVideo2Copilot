@@ -127,6 +127,36 @@ def _retreat_units(
     return result, issues
 
 
+def _bullet_times(
+    copilot: dict[str, Any], data: dict[str, Any], protocol: CopilotProtocol
+) -> tuple[dict[int, int], list[str]]:
+    """子弹时间动作紧跟其后的动作（后面那个动作的原始下标 -> 子弹时间动作的原始下标），以及格式不对的问题。旧草稿
+    没有这一项。"""
+    raw = data.get("bullet_times", [])
+    if not isinstance(raw, list):
+        return {}, ["草稿 /bullet_times：必须是数组"]
+    actions = copilot["actions"]
+    result: dict[int, int] = {}
+    issues: list[str] = []
+    for i, item in enumerate(raw):
+        bullet, follower = (item.get(k) if isinstance(item, dict) else None for k in ("pointer", "next"))
+        m = _ACTION_POINTER.fullmatch(bullet) if isinstance(bullet, str) else None
+        n = _ACTION_POINTER.fullmatch(follower) if isinstance(follower, str) else None
+        at = int(m.group(1)) if m else None
+        target = actions[at] if at is not None and at < len(actions) else None
+        if n is None or not isinstance(target, dict) or action_type(target, protocol) != "BulletTime":
+            issues.append(
+                f"草稿 /bullet_times/{i}：pointer 要指向一个子弹时间动作，next 要指向紧跟其后的动作；这一项由工具生成，"
+                "不要改动"
+            )
+            continue
+        if int(n.group(1)) != at + 1:
+            issues.append(f"草稿 /bullet_times/{i}：next 要是紧跟在子弹时间后面的动作；这一项由工具生成，不要改动")
+            continue
+        result[at + 1] = at
+    return result, issues
+
+
 def _follow_categories(copilot: dict[str, Any], pending: list[dict[str, Any]], links: list[tuple[int, int]]) -> None:
     """类别型待确认项定下了部署的类别以后，撤下它的撤退动作跟着改写：干员按名字写（部署动作写了 role 时带上同一个
     role），召唤物和关卡装置按格子写（部署动作的格子，已经写回了格子的选定值）。"""
@@ -756,6 +786,8 @@ def finalize_draft(text: str, open_res: Callable[..., Resources] = open_resource
     issues += problems
     links, problems = _retreat_units(copilot, data, protocol)
     issues += problems
+    bullets, problems = _bullet_times(copilot, data, protocol)
+    issues += problems
     if issues:
         raise DraftRejected(issues)
     _follow_categories(copilot, pending, links)
@@ -764,11 +796,13 @@ def finalize_draft(text: str, open_res: Callable[..., Resources] = open_resource
     actions: list[Any] = copilot["actions"]
     originals = list(actions)
     action_where = [f"/actions/{i}" for i in range(len(actions))]
+    # 后面那个动作选了删除时，写在它前面的子弹时间跟着删除（子弹时间只为它而写）
     doomed = {
         int(item["pointer"].rsplit("/", 1)[1])
         for item in pending
         if item["kind"] == ACTION and item["chosen"] == DELETE
     }
+    doomed |= {bullets[i] for i in doomed if i in bullets}
     for index in sorted(doomed, reverse=True):
         del actions[index]
         del action_where[index]

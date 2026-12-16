@@ -21,6 +21,7 @@ from maavideo2copilot.draft.format import (
     NONE_MISSING,
     REVIEW,
     ActionTimingJSON,
+    BulletTimeJSON,
     DepartureJSON,
     DifficultyBasisJSON,
     DraftJSON,
@@ -44,7 +45,7 @@ _ACTION_TYPES = {
     "SkillDaemon": "摆完挂机（SkillDaemon）",
 }
 # 即时与择时：条件满足的依据（ActionTimingJSON.condition）
-_CONDITIONS = {"available": "卡片可部署", "ready": "技能就绪", "previous": "上一个动作结束"}
+_CONDITIONS = {"available": "卡片可部署", "ready": "技能就绪", "previous": "上一个动作结束", "bullet": "子弹时间开始"}
 _ANCHORS = {"kills": "击杀数达到 {}", "cost_changes": "费用变化 {:+d}"}
 _LEAVE_REASONS = {"defeated": "被击倒", "expired": "到时消失", "consumed": "被触发后消耗"}
 _FIELDS = {
@@ -136,7 +137,7 @@ def _action_title(action: Any, kind: str | None = None, stop: bool = False) -> s
     if kind_of_action == "Deploy":
         unit = _KINDS.get(kind) if kind not in (None, "operator") else None
         title += f"{unit or ''} {action.get('name') or ('（名字未定）' if unit else '（干员未定）')}"
-    elif kind_of_action in ("Retreat", "Skill"):
+    elif kind_of_action in ("Retreat", "Skill", "BulletTime"):
         title += f" {action['name']}" if action.get("name") else "（按格子）"
     elif kind_of_action in ("SkillUsage", "SetUnitLocation") and action.get("name"):
         title += f" {action['name']}"
@@ -265,7 +266,7 @@ def _pending_item(copilot: dict[str, Any], kinds: list[Any], item: PendingJSON) 
 
 
 # 时间线上要列出格子、朝向等字段的动作
-_TARGETED = ("Deploy", "Retreat", "Skill", "SetUnitLocation")
+_TARGETED = ("Deploy", "Retreat", "Skill", "SetUnitLocation", "BulletTime")
 
 
 def _deploy_fields(action: dict[str, Any]) -> str:
@@ -304,6 +305,15 @@ def _timing(timing: ActionTimingJSON | None, action: Any) -> tuple[str, set[str]
     unsure = (
         f'<p class="when unsure">这段时间落在变速分界附近，游戏时钟可能差 ±{error:.1f} 秒</p>' if _number(error) else ""
     )
+    if timing.get("condition") == "bullet":
+        pre_delay = action.get("pre_delay") if isinstance(action, dict) else None
+        then = (
+            f"再等 <code>pre_delay</code> {_e(pre_delay)} 毫秒执行（按慢放约 1/5 速换算）"
+            if _number(pre_delay)
+            else "紧接着执行"
+        )
+        line = f"子弹时间里：从子弹时间开始到执行过了 {_e(waited)}，{then}；时机条件写在子弹时间动作上"
+        return f'<p class="timing-line">{line}</p>{unsure}', set()
     if not timing.get("timed"):
         return f'<p class="timing-line">即时：{_e(condition)}后 {_e(waited)}执行，不加条件</p>{unsure}', set()
     anchor = timing.get("anchor")
@@ -493,6 +503,11 @@ def _timeline(draft: DraftJSON) -> str:
 
     timings = draft.get("action_timing", [])
     stops = {i for p in draft.get("skill_stops", []) if (i := _index(_tokens(p), "actions")) is not None}
+    bullets = {
+        i: item
+        for item in draft.get("bullet_times", [])
+        if (i := _index(_tokens(item["pointer"]), "actions")) is not None
+    }
     rows = []
     for i, action in enumerate(actions):
         rows += [_cut_row(item) for item in cuts.get(i, [])]
@@ -507,18 +522,31 @@ def _timeline(draft: DraftJSON) -> str:
         title = _action_title(action, kind, i in stops)
         flags = _pending_links([(item, _tokens(item["pointer"])) for item in pending.get(i, [])], kind)
         timing, shown = _timing(timings[i] if i < len(timings) else None, action)
+        bullet = _bullet_line(bullets[i], actions, kinds) if i in bullets else ""
         rest = [e for e in items if str(e.get("image")) not in shown]
         # 证据图都已经在即时与择时里显示过时，不再写“没有证据图”
         figures = _evidence(rest) if rest or not shown else ""
         rows.append(
             f'<li class="action" id="a{i + 1}"><div class="n">动作 {i + 1}{_when(times[i] if i < len(times) else None)}</div>'
-            f'<div class="body"><h3>{_e(title)}</h3>{fields}{timing}'
+            f'<div class="body"><h3>{_e(title)}</h3>{fields}{bullet}{timing}'
             f"{flags}{_hint_links(hints.get(i, []))}{_leave_links(left_from.get(i, []))}{figures}</div></li>"
         )
     rows += [_cut_row(item) for i, group in sorted(cuts.items()) if i >= len(actions) for item in group]
     rows += [_camera_row(hint) for i, group in sorted(moves.items()) if i >= len(actions) for hint in group]
     rows += [row for i in sorted(set(events) | set(leaves)) if i >= len(actions) for row in happenings(i)]
     return f'<ol class="timeline">{"".join(rows)}</ol>'
+
+
+def _bullet_line(item: BulletTimeJSON, actions: list[Any], kinds: list[Any]) -> str:
+    """子弹时间动作下面：作者点开干员以后在慢放（或暂停）里做了什么，以及它写在哪个动作前面。"""
+    following = _index(_tokens(item["next"]), "actions")
+    where = (
+        f'写在<a href="#a{following + 1}">{_e(_action_label(actions, kinds, following))}</a>前面，'
+        "删除那个动作时子弹时间跟着删除。"
+        if following is not None and following < len(actions)
+        else ""
+    )
+    return f'<p class="bullet-line">{_e(item["message"])}。{where}</p>'
 
 
 def _hints(draft: DraftJSON) -> str:
@@ -778,7 +806,8 @@ figcaption .time { color: var(--ink); font-weight: 600; margin-right: 4px; }
 .event { display: grid; grid-template-columns: 112px 1fr; gap: 16px; padding: 12px 0 16px;
   border-top: 1px dotted var(--line); scroll-margin-top: 48px; }
 .event .n { font-weight: 600; line-height: 1.45; color: var(--muted); }
-.event-line { margin: 0; max-width: 75ch; }
+.event-line, .bullet-line { margin: 0; max-width: 75ch; }
+.bullet-line { margin-top: 8px; }
 .event-unit .time { color: var(--ink); font-weight: 600; margin-right: 4px; }
 .event-unit { margin: 4px 0 0; color: var(--muted); }
 .event .evidence, .leave .evidence { margin-top: 10px; }

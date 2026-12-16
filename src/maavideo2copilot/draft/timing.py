@@ -21,6 +21,9 @@ from maavideo2copilot.observation import GameClock
 # 按即时写、工具判成择时的动作很多（作者常常不是卡着时机操作，只是慢了几秒）；4 游戏秒时两边不一致的最少。
 BOUNDARY = 4.0
 SLOW_RATE = 0.2  # 子弹时间（点开场上单位以后的慢放）里游戏时钟相对现实时间的比例：MAA 写的约 1/5 速
+# 点开同一名干员后马上按她自己的技能、撤退的界线（现实秒）：点开到按下不超过它，算这个动作本身的操作，不写子弹时间。
+# 在校准集上定（见 docs/draft.md）
+QUICK_PRESS = 1.5
 MAX_ANCHOR_COST = 99  # MAA 只在费用是两位数时读得准，更高的费用不拿来当锚点
 
 KILLS = "kills"
@@ -32,11 +35,13 @@ PRE_DELAY = "pre_delay"
 class Step:
     """动作序列里的一步。start、end 是执行（作者开始操作）和结束的视频时间；condition 是条件满足的视频时间，撤退这类
     “上一个动作结束”的条件给 PREVIOUS。condition 为 None 时不量延迟，按即时处理：倍速、设置单位坐标这类动作，以及
-    看不出条件满足时刻的部署、技能。每一步的结束都是下一步的“上一个动作结束”。"""
+    看不出条件满足时刻的部署、技能。每一步的结束都是下一步的“上一个动作结束”。slow 为真：前一步是子弹时间，这一步
+    只带慢放中的 pre_delay（从子弹时间到执行），不量延迟、不加条件；等待写在子弹时间那一步上。"""
 
     start: float
     end: float
     condition: float | None
+    slow: bool = False
 
 
 PREVIOUS = float("-inf")  # Step.condition 的取值：条件就是上一个动作结束
@@ -154,6 +159,14 @@ def plan(
     result: list[Timing | None] = []
     previous = battle_start
     for step, rate in zip(steps, rates, strict=True):
+        if step.slow:
+            # 子弹时间后面的动作：慢放（或暂停）里等的游戏秒数按 MAA 慢放的比例折成现实毫秒
+            waited = round(_game(clock, step.start) - _game(clock, previous), 3)
+            pre_delay = round(waited / rate * 1000) if waited > 0 else None
+            error = _error(clock, previous, step.start)
+            result.append(Timing(previous, previous, waited, bool(pre_delay), None, pre_delay or None, error))
+            previous = max(previous, step.end)
+            continue
         if step.condition is None:
             result.append(None)
             previous = max(previous, step.end)

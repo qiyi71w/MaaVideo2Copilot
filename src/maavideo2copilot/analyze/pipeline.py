@@ -20,6 +20,7 @@ from maavideo2copilot.analyze.admission import (
     SuspectedCut,
     admit,
     clock,
+    dim_frames,
     mark_pauses,
     opening_titles,
     seconds,
@@ -76,7 +77,7 @@ from maavideo2copilot.analyze.skills import (
 )
 from maavideo2copilot.analyze.video import FRAME_HEIGHT, FRAME_WIDTH, UnsupportedVideo, Video
 from maavideo2copilot.draft import DEFAULT_THRESHOLDS, compile_draft, load_protocol
-from maavideo2copilot.draft.compiler import uncertainty
+from maavideo2copilot.draft.compiler import JOIN, uncertainty
 from maavideo2copilot.observation import (
     CameraMove,
     Candidate,
@@ -600,7 +601,11 @@ def analyze(
     kills = [(s.time, s.reading.kills) for s in battle_samples if s.reading.kills is not None]
     # 游戏时钟：按画面状态重建，再在只有自然回费的区间里核对；比例中途变了时分段换算，有一段测不出比例的不受支持
     # （见 gameclock.py）。技能机制按游戏秒比较，先用没核对过的时钟
-    marked = mark_pauses(admission_frames(samples), chosen)[chosen.first : stop]
+    # 常规机位变暗的帧再看画面中央有没有暂停字样：暗色地图上的正常画面也会比中位数暗得多，不能只按亮度算暂停
+    observed = admission_frames(samples)
+    for k in dim_frames(observed, chosen):
+        observed[k] = replace(observed[k], paused=reader.pause_text(video.frame(observed[k].index)))
+    marked = mark_pauses(observed, chosen)[chosen.first : stop]
     states = [
         (s.time, f.screen, s.reading.speed.active if s.reading.speed else None)
         for s, f in zip(battle_samples, marked, strict=True)
@@ -616,6 +621,10 @@ def analyze(
         end.time,
         base.at,
     )
+    # 点开以后又暂停、面板关上时还在暂停的点选，记下恢复运行的时刻（子弹时间按它判断）。暂停按画面中央的“PAUSE / 暂停中”
+    # 字样认，不按常规机位变暗：暗色地图上变暗会误判成暂停
+    paused = functools.cache(lambda i: reader.pause_text(video.frame(i)))
+    found = replace(found, selects=pause_holds(found.selects, [(s.index, s.time) for s in battle_samples], paused))
     deployments, selects, skill_events = found.deployments, found.selects, found.skill_events
     unread, retreats, departures = found.unread, found.retreats, found.departures
     if level is None:
@@ -826,6 +835,18 @@ def unit_positions(
     for r in found.retreats:
         if r.deploy in moving:
             starts.append((r.deploy, found.selects[r.select].start if r.select is not None else r.video_time))
+    # 点开以后没按她自己的按钮、接着部署的点选（在慢放里紧接着拿起卡，或者在暂停里部署，条件同 draft 的子弹时间）：
+    # 子弹时间按名字写在那次部署前面，也要按当前格子
+    used = {e.select for e in found.skill_events} | {s.select for s in found.skill_stops}
+    used |= {r.select for r in found.retreats}
+    drags = [e.drag_start if e.drag_start is not None else e.video_time for e in found.deployments]
+    starts += [
+        (s.deploy, s.start)
+        for k, s in enumerate(found.selects)
+        if s.deploy in moving
+        and k not in used
+        and (s.hold is not None or any(s.start <= t < s.end + JOIN for t in drags))
+    ]
     result = []
     for n, (d, when) in enumerate(sorted(starts, key=lambda item: item[1]), 1):
         seen = finder.position(samples, found.deployments, d, when, f"position-{n:02d}.jpg")
@@ -836,6 +857,26 @@ def unit_positions(
 
 def _unit(token: Token, kind: UnitKind) -> Unit:
     return Unit(token.name, kind, token.costs, token.directional, token.leave_damage)
+
+
+_HOLD_LIMIT = 300  # 一段暂停最多往后看几张扫描帧（5 fps 下 60 秒）；还没恢复时按看到的最后一帧算
+
+
+def pause_holds(
+    selects: Sequence[UnitSelect], frames: Sequence[tuple[int, float]], paused: Callable[[int], bool]
+) -> list[UnitSelect]:
+    """给点开以后又暂停、面板关上时还在暂停的点选记下恢复运行的时刻（UnitSelect.hold）。frames 是对局内各扫描帧的
+    (帧号, 视频时间)，paused 看这一帧画面中央有没有“PAUSE / 暂停中”字样（暂停中的拖卡、点选也有）。面板最后一张
+    扫描画面或紧接着的下一张有这行字，就算面板关上时还在暂停；恢复运行是这以后第一张没有这行字的画面。"""
+    result = []
+    for s in selects:
+        inside = [i for i, t in frames if s.start <= t <= s.end]
+        after = [(i, t) for i, t in frames if t > s.end][:_HOLD_LIMIT]
+        hold = None
+        if after and ((inside and paused(inside[-1])) or paused(after[0][0])):
+            hold = next((t for i, t in after if not paused(i)), after[-1][1])
+        result.append(replace(s, hold=hold))
+    return result
 
 
 def stage_devices(level: StageLevel) -> tuple[Unit, ...]:

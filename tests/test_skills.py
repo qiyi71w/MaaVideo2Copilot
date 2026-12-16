@@ -312,6 +312,7 @@ class G(F):
     marker: str = IDLE  # 常规机位上在场单位头顶的就绪标记
     skill: str | None = None  # 侧视机位面板上的技能名
     stop: bool = False  # 侧视机位面板上的技能按钮显示 STOP（技能正在持续）
+    ready: bool = False  # 侧视机位面板上的技能按钮显示 READY（技力满了）
 
 
 def normal(**kw):
@@ -893,6 +894,22 @@ def test_stop_shown_on_the_panel_is_read_into_the_select(res, tmp_path):
     )
     _, selects, *_ = follow(res, frames, tmp_path, [deploy(10.0, "冻河", location=(0, 0))])
     assert [s.stop for s in selects] == [True]
+
+
+def test_when_the_panel_starts_showing_ready_is_read_into_the_select(res, tmp_path):
+    """面板开了 4 秒，后 1.2 秒技能按钮显示 READY：记下开始显示的时刻；点开时就显示的记点开时刻；没显示过的为 None。"""
+    charge = g_side(10, "冻河")
+    shown = replace(charge, ready=True)
+    cases = [((28, charge), (12, shown)), ((40, shown),), ((40, charge),)]
+    got = []
+    for k, panel in enumerate(cases):
+        frames = g_frames((300, normal(boxes=((0, 0),))), *panel, (100, normal(boxes=((0, 0),))))
+        _, selects, *_ = follow(res, frames, tmp_path / str(k), [deploy(10.0, "冻河", location=(0, 0))])
+        got.append((selects[0].start, selects[0].ready))
+    (start, ready), (start_shown, ready_shown), (_, never) = got
+    assert start == 30.0 and 32.7 <= ready <= 32.9
+    assert ready_shown == start_shown
+    assert never is None
 
 
 def test_unit_that_flew_to_another_tile_is_found_by_the_detector(res, tmp_path):

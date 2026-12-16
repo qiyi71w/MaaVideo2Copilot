@@ -226,6 +226,24 @@ def check_copilot(
             issues.append(f"/groups/{g}：群组里至少要有一名干员")
         for j, oper in enumerate(group["opers"]):
             issues += _check_oper(f"/groups/{g}/opers/{j}", oper)
-    for where, action in zip(action_where, copilot["actions"]):
+    actions = copilot["actions"]
+    for where, action in zip(action_where, actions):
         issues += _check_action(where, action, protocol)
+    for where, action, following in zip(action_where, actions, actions[1:]):
+        issues += _check_bullet(where, action, following, protocol)
     return issues
+
+
+def _check_bullet(where: str, action: Any, following: Any, protocol: CopilotProtocol) -> list[str]:
+    """子弹时间后面紧接着技能或撤退时，要填和那个动作相同的 name 或 location（协议文档的写法）。"""
+    if not (isinstance(action, dict) and isinstance(following, dict)) or action_type(action, protocol) != "BulletTime":
+        return []
+    kind = action_type(following, protocol)
+    if kind not in ("Skill", "Retreat"):
+        return []
+    same = any(action.get(key) is not None and action.get(key) == following.get(key) for key in ("name", "location"))
+    if same:
+        return []
+    return [
+        f"{where}：子弹时间后面紧接着{'技能' if kind == 'Skill' else '撤退'}，要填和那个动作相同的 name 或 location"
+    ]

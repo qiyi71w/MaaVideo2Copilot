@@ -140,6 +140,19 @@ def test_unreadable_frames_after_a_pause_carry_the_pause():
     assert game.at(seq[45].time) - game.at(seq[35].time) == pytest.approx(10 * STEP)
 
 
+def test_dark_scene_without_the_pause_text_keeps_the_clock_running():
+    """暗色地图上一段正常运行的常规机位画面比中位数暗得多，补读过画面中央、没有暂停字样：照常走，不算暂停；
+    读到字样的那段才停。"""
+    seq, game = marked_clock(
+        [(Screen.BATTLE, 100.0, None)] * 20
+        + [(Screen.BATTLE, 50.0, False)] * 10
+        + [(Screen.BATTLE, 50.0, True)] * 10
+        + [(Screen.BATTLE, 100.0, None)] * 10
+    )
+    assert game.at(seq[29].time) - game.at(seq[20].time) == pytest.approx(9 * STEP)
+    assert game.at(seq[39].time) == game.at(seq[31].time)
+
+
 def test_post_edit_scale_multiplies_the_clock():
     run = frames((10.0, Pace.RUN, 1))
     sped = gc.game_clock(run, gc.ClockCheck(1.5, 100, 100.0))
