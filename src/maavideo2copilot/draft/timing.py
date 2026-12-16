@@ -109,7 +109,10 @@ def kills_anchor(kills: Sequence[tuple[float, int]], previous: float, start: flo
 
 def cost_anchor(costs: Sequence[tuple[float, int]], previous: float, start: float) -> Anchor | None:
     """上一个动作结束以后、执行以前，费用相对 previous 时的费用（基准：previous 以后第一次读数，没有时取之前最后一次）
-    最后一次涨到新高或跌到新低的时刻：cost_changes 写这个变化量（可以是负数）。读数要稳定；两位数以上的费用不用。"""
+    最后一次涨到新高或跌到新低的时刻：cost_changes 写这个变化量（可以是负数）。读数要稳定；两位数以上的费用不用。
+    MAA 按目标值（基准 + cost_changes）的正负定方向：目标值小于 0 时等费用不高于它，否则等费用不低于它（7fa69f1
+    BattleProcessTask::wait_condition）。所以只写方向对得上的：往上涨且目标值至少 1，或往下跌且目标值至多 -2（基准差 1
+    时方向也不变）；其他的一看就满足，不用。"""
     after = [(t, c) for t, c in costs if t >= previous]
     before = [c for t, c in costs if t < previous]
     if after:
@@ -127,10 +130,12 @@ def cost_anchor(costs: Sequence[tuple[float, int]], previous: float, start: floa
             continue
         if change > high and _stable(window, n, True):
             high = change
-            anchor = Anchor(COST_CHANGES, change, t)
+            if c >= 1:
+                anchor = Anchor(COST_CHANGES, change, t)
         elif change < low and _stable(window, n, False):
             low = change
-            anchor = Anchor(COST_CHANGES, change, t)
+            if c <= -2:
+                anchor = Anchor(COST_CHANGES, change, t)
     return anchor
 
 

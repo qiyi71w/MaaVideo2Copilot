@@ -5,7 +5,7 @@ from dataclasses import replace
 import pytest
 from test_draft_compiler import cands, compile_, deploy, evidence, items_at, observe
 
-from maavideo2copilot.draft.timing import PREVIOUS, Step, plan, step_rates
+from maavideo2copilot.draft.timing import PREVIOUS, Step, cost_anchor, plan, step_rates
 from maavideo2copilot.observation import (
     DeviceSkill,
     Retreat,
@@ -87,6 +87,25 @@ def test_slow_motion_after_a_bullet_time_stretches_pre_delay():
     (_, timing) = plan(steps, 0.0, None, (), (), [2.0, 0.2])
     # 条件是上一个动作结束（10.5 秒），5 游戏秒在约 1/5 速的慢放里是 25 现实秒
     assert (timing.timed, timing.delay, timing.pre_delay) == (True, 5.0, 25000)
+
+
+@pytest.mark.parametrize(
+    "costs",
+    [
+        [(0.0, 25), (1.0, 20), (2.0, 12), (3.0, 6), (3.5, 6), (4.0, 6)],
+        [(0.0, -10), (1.0, -8), (2.0, -5), (2.5, -5), (3.0, -5)],
+        [(0.0, -1), (1.0, 0), (1.5, 0), (2.0, 0)],
+    ],
+    ids=["跌到目标值不小于0", "负费用里涨", "目标值贴着0"],
+)
+def test_cost_anchor_that_maa_would_meet_at_once_is_not_written(costs):
+    # MAA 按目标值（基准 + cost_changes）的正负定方向：方向对不上的锚点一看就满足，不能写
+    assert cost_anchor(costs, 0.0, 5.0) is None
+
+
+def test_cost_anchor_in_the_direction_maa_waits_for_is_kept():
+    assert cost_anchor([(0.0, 5), (1.0, 8), (1.5, 8), (2.0, 8)], 0.0, 5.0).value == 3
+    assert cost_anchor([(0.0, 2), (1.0, -3), (1.5, -3), (2.0, -3)], 0.0, 5.0).value == -5
 
 
 def test_anchor_reached_before_the_previous_action_ended_is_not_used():
