@@ -20,6 +20,7 @@ from maavideo2copilot.analyze.admission import (
     SuspectedCut,
     admit,
     clock,
+    dim_frames,
     mark_pauses,
     opening_titles,
     seconds,
@@ -583,7 +584,11 @@ def analyze(
     kills = [(s.time, s.reading.kills) for s in battle_samples if s.reading.kills is not None]
     # 游戏时钟：按画面状态重建，再在只有自然回费的区间里核对；比例中途变了时分段换算，有一段测不出比例的不受支持
     # （见 gameclock.py）。技能机制按游戏秒比较，先用没核对过的时钟
-    marked = mark_pauses(admission_frames(samples), chosen)[chosen.first : stop]
+    # 常规机位变暗的帧再看画面中央有没有暂停字样：暗色地图上的正常画面也会比中位数暗得多，不能只按亮度算暂停
+    observed = admission_frames(samples)
+    for k in dim_frames(observed, chosen):
+        observed[k] = replace(observed[k], paused=reader.pause_text(video.frame(observed[k].index)))
+    marked = mark_pauses(observed, chosen)[chosen.first : stop]
     states = [
         (s.time, f.screen, s.reading.speed.active if s.reading.speed else None)
         for s, f in zip(battle_samples, marked, strict=True)
