@@ -178,6 +178,18 @@ class LeaveFinder:
                 return s.time
         return None
 
+    def _previous_side(self, when: float) -> float | None:
+        """when 以前上一段侧视机位（上一次点选或拖卡，中间隔着常规机位画面）结束的时刻；没有时为 None。"""
+        battle = False
+        for s in reversed(self.samples):
+            if s.time >= when:
+                continue
+            if s.screen == Screen.BATTLE:
+                battle = True
+            elif s.screen == Screen.BATTLE_SIDE and battle:
+                return s.time
+        return None
+
     def _absent(self, d: int) -> Sample | None:
         """第 d 次部署拖卡以前最后一张常规机位扫描帧：格子上还没有这个单位时的样子。"""
         drags = self.finder.drags
@@ -388,22 +400,24 @@ class LeaveFinder:
         return any(c == READY for _, c in before) and bool(seen) and READY not in seen
 
     def _spent(self, select: UnitSelect, until: float | None) -> bool:
-        """点开以后费用降了：面板消失以后到下一次操作（until）以前第一次稳定的费用读数（相邻两次相同）比点开以前最后
-        一次稳定的读数低。自然回费和撤退返还只会让费用涨，紧接着的部署算下一次操作，所以降下去的只能是这次点开花的。
-        读不出稳定读数时为 False。"""
+        """点开以后费用降了：面板消失以后到下一次操作（until）以前第一次稳定的费用读数（相邻两次相同）比点开以前、
+        上一次操作结束以后最后一次稳定的读数低。自然回费和撤退返还只会让费用涨，前后紧挨着的部署都算别的操作、扣的
+        费用不在这两段读数之间，所以降下去的只能是这次点开花的。读不出稳定读数时为 False。"""
 
         def stable(start: float, stop: float) -> list[int]:
             reads = [s.cost for s in self.samples if s.cost is not None and start < s.time < stop]
             return [a for a, b in itertools.pairwise(reads) if a == b]
 
-        before = stable(select.start - _LOOK_BEFORE, select.start)
+        since = self._previous_side(select.start)
+        start = select.start - _LOOK_BEFORE if since is None else max(select.start - _LOOK_BEFORE, since)
+        before = stable(start, select.start)
         after = stable(select.end, math.inf if until is None else until)
         return bool(before and after) and after[0] < before[-1]
 
     def _gone_elsewhere(self, d: int, before: Sample, after: Sequence[Sample]) -> list[int]:
         """不占部署位的单位格子拿不准（部署时的格子要列为待确认项）、在记下的格子上又看不出不见了时，看全图：只有一格
         在点开前后变了、又回到这个单位部署以前的样子（见 _gone），就是它撤下了，返回 [d]；没有或不止一格时为空。
-        这时场上别的部署记下的格子不算，那里的变化是那个单位的。"""
+        这时之前部署记下的格子都不算，那里的变化可能是那个单位的。"""
         if not uncertainty(self.events[d].location, DEFAULT_THRESHOLDS.location):
             return []
         absent, view = self._absent(d), self._view(before.index)

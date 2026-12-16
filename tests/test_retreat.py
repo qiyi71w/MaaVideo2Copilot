@@ -160,24 +160,45 @@ def test_retreat_among_same_name_units_that_cannot_be_told_apart_asks_the_tile(r
     assert item["kind"] == FIELD and {tuple(c["value"]) for c in item["candidates"]} == {(1, 0), TILE}
 
 
-def test_second_open_of_a_same_name_device_whose_tile_was_misread_is_a_retreat(res, tmp_path):
-    # 两个路障：(1, 0) 的格子认得准；另一个其实放在 (0, 1)，部署时记成拿不准的 (2, 1)。20 秒点开路障撤下 (1, 0)，
-    # 25.6 秒又点开路障撤下了 (0, 1)：这时场上只剩一个路障，记下的格子没变，全图只有 (0, 1) 回到了部署以前的样子
+def misread_barricades(*extra):
+    """两个路障：(1, 0) 的格子认得准；另一个其实放在 (0, 1)，部署时记成拿不准的 (2, 1)。extra 是另外的部署。"""
     unsure = (Candidate(TILE, 0.5), Candidate((1, 1), 0.3))
-    events = [
+    return [
         deploy_event("路障", (1, 0), UnitKind.DEVICE, None, t=5.0),
         replace(deploy_event("路障", TILE, UnitKind.DEVICE, None, t=8.0), location=unsure),
+        *extra,
     ]
-    frames = g_frames(
+
+
+def opened_twice(also=()):
+    """20 秒点开路障撤下 (1, 0)，25.6 秒又点开路障撤下 (0, 1)；also 里的格子在第一次点开前白着、第二次点开后空了。"""
+    return g_frames(
         (100, normal()),
-        (100, normal(white=((1, 0), (0, 1)))),
+        (100, normal(white=((1, 0), (0, 1), *also))),
         (6, g_side(10, "路障")),
-        (50, normal(white=((0, 1),))),
+        (50, normal(white=((0, 1), *also))),
         (6, g_side(10, "路障")),
         (100, normal()),
     )
-    *_, retreats, _ = followed(res, frames, tmp_path, events)
+
+
+def test_second_open_of_a_same_name_device_whose_tile_was_misread_is_a_retreat(res, tmp_path):
+    # 第二次点开时场上只剩一个路障，记下的格子没变，全图只有 (0, 1) 回到了部署以前的样子
+    *_, retreats, _ = followed(res, opened_twice(), tmp_path, misread_barricades())
     assert [(r.select, r.deploy) for r in retreats] == [(0, 0), (1, 1)]
+
+
+def test_tile_recorded_by_an_earlier_deploy_does_not_count_as_another_change(res, tmp_path):
+    # 冻河记在 (1, 1)，第二次点开路障的同时它也离场了：那一格的变化归冻河，全图仍只有 (0, 1) 一格
+    events = misread_barricades(deploy_event("冻河", (1, 1), UnitKind.OPERATOR, t=9.0))
+    *_, retreats, _ = followed(res, opened_twice(also=((1, 1),)), tmp_path, events)
+    assert [(r.select, r.deploy) for r in retreats] == [(0, 0), (1, 1)]
+
+
+def test_two_unrecorded_tiles_changed_is_not_taken_as_the_retreat(res, tmp_path):
+    # (0, 1) 和没有记下部署的 (1, 1) 都回到了部署以前的样子：不止一格，认不出撤下的是哪一格
+    *_, retreats, _ = followed(res, opened_twice(also=((1, 1),)), tmp_path, misread_barricades())
+    assert [(r.select, r.deploy) for r in retreats] == [(0, 0)]
 
 
 def test_opened_same_name_unit_that_left_later_is_one_retreat_not_departures(res, tmp_path):
@@ -275,6 +296,21 @@ def test_preplaced_device_changed_without_evidence_of_its_skill_is_asked_as_a_po
     [item] = items_at(draft, "/actions/1")
     assert item["kind"] == ACTION and "也可能是按了这个装置的技能" in item["reason"]
     assert DELETE in [c["value"] for c in item["candidates"]]
+
+
+def test_cost_dropped_by_a_deploy_just_before_opening_is_not_the_device_skill(res, tmp_path):
+    # 19 秒拖卡部署，放下后费用 30 → 10，只读到一次就点开了终端；终端没按技能，之后它的格子空了。费用降是那次部署
+    # 扣的，不算按了技能：仍按撤下预置单位列待确认项
+    frames = g_frames(
+        (190, G(cost=30, white=((1, 1),), marker=None)),
+        (8, G(Screen.BATTLE_SIDE, 30, name="冻河", icon=True, marker=None)),
+        (2, G(cost=10, white=((1, 1),), marker=None)),
+        (6, g_side(10, "指挥终端", marker=None)),
+        (100, G(cost=10, marker=None)),
+    )
+    found = costly_follow(res, tmp_path, frames)
+    assert found.device_skills == []
+    assert [(r.preplaced, r.location) for r in found.retreats] == [("指挥终端", (Candidate((1, 1), 1.0),))]
 
 
 def test_operator_gone_without_being_opened_is_a_departure(res, tmp_path):
