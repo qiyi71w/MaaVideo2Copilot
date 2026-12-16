@@ -195,6 +195,32 @@ def test_unit_still_on_its_registered_tile_needs_no_set_location():
     assert [a["type"] for a in actions(draft)] == ["Deploy", "Retreat", "SkillDaemon"]
 
 
+def test_unit_back_on_its_tile_is_registered_again_before_an_auto_release():
+    # 予愿安洁莉娜飞到 (4, 2) 时按 STOP（先登记到 (4, 2)），之后回到部署格 (1, 1)，60 秒靠技能用法自动放技能：
+    # MAA 自动释放也按登记的格子看就绪标记，所以那次释放之前要把登记改回 (1, 1)
+    name = "予愿安洁莉娜"
+    obs = observe([timed_deploy(14.0, name, drag=13.5, available=None)])
+    obs = replace(
+        obs,
+        selects=(select(40.0, 40.4, name=name), select(60.0, 60.5, name=name)),
+        skill_stops=(SkillStop(0, 0, evidence(40.0, "技能按钮显示 STOP")),),
+        skill_events=(release(0, 60.0, 1, 60.5),),
+        unit_moves=(
+            UnitMove(0, 40.0, cands(((4, 2), 0.99)), evidence(40.0, "飞到的格子")),
+            UnitMove(0, 60.0, cands(((1, 1), 0.99)), evidence(60.0, "回到部署格")),
+        ),
+    )
+    draft = compile_(obs)
+    assert [(a["type"], a.get("location")) for a in actions(draft)] == [
+        ("Deploy", [1, 1]),
+        ("SetUnitLocation", [4, 2]),
+        ("Skill", None),
+        ("SetUnitLocation", [1, 1]),
+        ("SkillDaemon", None),
+    ]
+    assert draft["copilot"]["opers"][0]["skill_usage"] != 0
+
+
 @pytest.mark.parametrize("seen", [cands(((4, 2), 0.6), ((4, 3), 0.3)), cands(((1, 1), 0.6), ((4, 2), 0.35))])
 def test_unsure_current_tile_is_pending_with_the_registered_tile_among_candidates(seen):
     draft = compile_(kaltsit_retreat(seen=seen))

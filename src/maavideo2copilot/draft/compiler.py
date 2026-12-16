@@ -54,6 +54,7 @@ from maavideo2copilot.observation import (
     SkillTrigger,
     Source,
     UnitKind,
+    UnitMove,
 )
 
 T = TypeVar("T")
@@ -333,7 +334,8 @@ def compile_draft(
     probe = _sequence(opening, [*base, *(r for rs in candidates.values() for r in rs)], {}, {})
     releases, usages, plans = _skill_plan(candidates, probe, _timings(probe, obs))
     unplaced = _sequence(opening, [*base, *releases], {}, usages)
-    timeline = _sequence(opening, [*base, *releases], _unit_moves(obs, unplaced, thresholds.location), usages)
+    ahead, loose = _unit_moves(obs, unplaced, thresholds.location)
+    timeline = _sequence(opening, [*base, *releases, *loose], ahead, usages)
 
     actions: list[dict[str, Any]] = []
     evidence: list[list[EvidenceJSON]] = []
@@ -751,30 +753,48 @@ def _timings(timeline: list[_Item], obs: DeploymentObservation) -> list[Timing |
     return plan(steps, obs.battle.start, obs.game_clock, obs.kills, obs.costs, rates)
 
 
-def _unit_moves(obs: DeploymentObservation, timeline: list[_Item], threshold: Threshold) -> dict[int, _Item]:
-    """自己移动的单位在按名字的动作（技能、提前结束技能、撤退）以前要写的设置单位坐标动作：对象（id）-> 动作。
-    当前格子（UnitMove）和 MAA 登记的格子相同、又拿得准（threshold 是格子的待确认阈值）时不写。"""
+def _unit_moves(
+    obs: DeploymentObservation, timeline: list[_Item], threshold: Threshold
+) -> tuple[dict[int, _Item], list[_Item]]:
+    """自己移动的单位要写的设置单位坐标动作。MAA 按名字的技能、撤退，以及按技能用法自动释放（逐个看登记格子上的
+    就绪标记），都按它登记的格子找这个单位，所以当前格子（UnitMove）和登记的对不上时要改：按名字的动作（技能、提前
+    结束技能、撤退）紧前的，返回 对象（id）-> 动作；没有写成动作的释放（即时释放，靠技能用法自动放）之前的，按那次
+    释放的时刻单独排进动作序列。当前格子和登记的相同、又拿得准（threshold 是格子的待确认阈值）时不写。"""
+    keys = {(item[4].deploy, _step(item, obs).start) for item in timeline if _named(item[4])}
+    loose = [(m.before, 1, None, (), m) for m in obs.unit_moves if (m.deploy, m.before) not in keys]
     seen = {(m.deploy, m.before): m for m in obs.unit_moves}
     registered: dict[int, tuple[int, int] | None] = {}
     result: dict[int, _Item] = {}
-    for item in timeline:
+    extra: list[_Item] = []
+    for item in sorted([*timeline, *loose], key=lambda i: i[:2]):
         event = item[4]
         if isinstance(event, DeployEvent):
             registered[id(event)] = _ranked(event.location)[0].value if event.location else None
             continue
-        if not isinstance(event, SkillEvent | SkillStop | Retreat) or event.deploy is None:
+        if isinstance(event, UnitMove):
+            move = event
+        elif _named(event):
+            move = seen.get((event.deploy, _step(item, obs).start))
+        else:
             continue
-        move = seen.get((event.deploy, _step(item, obs).start))
         if move is None or not move.location:
             continue
-        key = id(obs.deployments[event.deploy])
+        key = id(obs.deployments[move.deploy])
         top = _ranked(move.location)[0].value
         if top == registered.get(key) and not uncertainty(move.location, threshold):
             continue
-        action = _Move(event.deploy, move.location, registered.get(key), move.evidence)
-        result[id(event)] = (item[0], item[1], {"type": "SetUnitLocation"}, move.evidence, action)
+        action = _Move(move.deploy, move.location, registered.get(key), move.evidence)
+        if isinstance(event, UnitMove):
+            extra.append((move.before, 1, {"type": "SetUnitLocation"}, move.evidence, action))
+        else:
+            result[id(event)] = (item[0], item[1], {"type": "SetUnitLocation"}, move.evidence, action)
         registered[key] = top
-    return result
+    return result, extra
+
+
+def _named(event: Any) -> bool:
+    """按名字找单位的动作：技能、提前结束技能、撤退（有部署下标的）。"""
+    return isinstance(event, SkillEvent | SkillStop | Retreat) and event.deploy is not None
 
 
 def _timing_json(
