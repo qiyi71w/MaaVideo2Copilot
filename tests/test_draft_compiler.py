@@ -14,6 +14,7 @@ from maavideo2copilot.draft.compiler import (
 from maavideo2copilot.observation import (
     CameraMove,
     Candidate,
+    CardCost,
     ClockSegment,
     DeployEvent,
     DeploymentObservation,
@@ -357,17 +358,74 @@ def test_doc_names_stage_operators_source_and_tool():
             "拍到了普通的开战前画面",
             1,
         ),
-        (DifficultyDecision(Difficulty.NORMAL, DifficultyBasis.NO_PRE_BATTLE), 1, "没有拍到开战前画面，按普通", 0),
         (DifficultyDecision(Difficulty.BOTH, DifficultyBasis.ARGUMENT), 3, "由参数 --difficulty 指定", 0),
     ],
-    ids=["raid-button", "normal-screen", "no-screen", "argument-both"],
+    ids=["raid-button", "normal-screen", "argument-both"],
 )
-def test_difficulty_is_written_with_its_basis_and_never_pending(decision, value, note, images):
+def test_decided_difficulty_is_written_with_its_basis_and_not_pending(decision, value, note, images):
     draft = compile_(observe([deploy(18.0, "塔露拉")], difficulty=decision))
     assert draft["copilot"]["difficulty"] == value
     assert draft["difficulty_basis"]["note"] == note
     assert len(draft["difficulty_basis"]["evidence"]) == images
     assert not items_at(draft, "/difficulty")
+
+
+def card(name, seen, data, normal, raid, *, elite=2, potential=2) -> CardCost:
+    return CardCost(
+        name,
+        seen,
+        data,
+        elite,
+        potential,
+        frozenset(normal),
+        frozenset(raid),
+        Evidence(f"{name}-cards.jpg", "卡片", 20.0),
+    )
+
+
+TALULAH_RAID = card("塔露拉", 46, (23,), range(21, 24), (42, 44, 46))
+ANGELINA = card("予愿安洁莉娜", 18, (18,), range(17, 19), range(17, 19), potential=1)
+
+
+def unseen(*order, cards=()) -> DifficultyDecision:
+    return DifficultyDecision(order[0], DifficultyBasis.NO_PRE_BATTLE, (), order, tuple(cards))
+
+
+def test_unseen_difficulty_is_pending_with_raid_first_when_cards_say_so():
+    decision = unseen(Difficulty.RAID, Difficulty.NORMAL, cards=(ANGELINA, TALULAH_RAID))
+    draft = compile_(observe([deploy(18.0, "塔露拉")], difficulty=decision))
+    [item] = items_at(draft, "/difficulty")
+    assert draft["copilot"]["difficulty"] == 2
+    assert [c["value"] for c in item["candidates"]] == [2, 1]
+    assert all(c["confidence"] is None for c in item["candidates"])
+    assert "没有拍到本关的开战前画面" in item["reason"] and "另一种模式下打" in item["reason"]
+    assert "突袭排在前面" in item["reason"]
+    assert (
+        "塔露拉的卡 46 费，数据里 23 费（精二，潜能最多减 2 费），普通下应是 21–23 费，差 23 费，"
+        "突袭下应是 42、44、46 费，对得上" in item["reason"]
+    )
+    assert "予愿安洁莉娜" not in item["reason"]  # 两种难度下都对得上的卡不提
+    assert [e["image"] for e in item["evidence"]] == ["塔露拉-cards.jpg"]
+    assert draft["difficulty_basis"] == {"note": "没有拍到本关的开战前画面，难度列为待确认项", "evidence": []}
+
+
+@pytest.mark.parametrize(
+    ("cards", "lead"),
+    [
+        ((), "没有读到能和游戏数据比较的卡片费用，普通排在前面"),
+        ((ANGELINA,), "读到的卡片费用在普通和突袭下都一样，看不出难度，普通排在前面"),
+        ((card("塔露拉", 22, (23,), range(21, 24), (42, 44, 46)),), "待部署区的卡片费用更像普通，普通排在前面"),
+    ],
+    ids=["no-cards", "same-both", "fits-normal"],
+)
+def test_unseen_difficulty_keeps_normal_first_and_says_why(cards, lead):
+    draft = compile_(
+        observe([deploy(18.0, "塔露拉")], difficulty=unseen(Difficulty.NORMAL, Difficulty.RAID, cards=cards))
+    )
+    [item] = items_at(draft, "/difficulty")
+    assert draft["copilot"]["difficulty"] == 1
+    assert [c["value"] for c in item["candidates"]] == [1, 2]
+    assert lead in item["reason"]
 
 
 def test_every_action_has_evidence():

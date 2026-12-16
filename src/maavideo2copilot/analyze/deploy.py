@@ -77,6 +77,7 @@ from maavideo2copilot.draft import DEFAULT_THRESHOLDS
 from maavideo2copilot.draft.compiler import uncertainty
 from maavideo2copilot.observation import (
     Candidate,
+    CardRead,
     DeployEvent,
     DeploySignals,
     Direction,
@@ -1165,8 +1166,12 @@ class DeployFinder:
         if direction_evidence is not None:
             items.append(direction_evidence)
         cards_before, cards_after = seen.readings.cards_before, seen.readings.cards_after
+        card_read = None
         if cards_before is not None and cards_after is not None:
-            items.append(self._card_evidence(cards_before, cards_after, change, number))
+            card_evidence = self._card_evidence(cards_before, cards_after, change, number)
+            items.append(card_evidence)
+            if change is not None and change.before.cost is not None:
+                card_read = CardRead(change.before.cost, card_evidence)
         if dropped:
             landed = (seen.landed or seen.early)[0]
             items.append(self._drop_evidence(geo, w.base, landed, dropped, top, number, grid_note))
@@ -1196,6 +1201,7 @@ class DeployFinder:
             direction_free=free,
             skills=self.identifier.skill_infos(identity),
             doubts=frozenset(doubts),
+            card=card_read,
         )
         name = identity.name[0].value if identity.name else "未定"
         what = "/".join(_KIND_NAMES[c.value] for c in identity.kind)

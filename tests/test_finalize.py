@@ -13,6 +13,7 @@ from test_draft_compiler import deploy, observe
 
 from maavideo2copilot.cli import main
 from maavideo2copilot.draft import compile_draft
+from maavideo2copilot.observation import Difficulty, DifficultyBasis, DifficultyDecision
 from maavideo2copilot.resources import MAA
 from maavideo2copilot.resources import upstream as up
 
@@ -541,6 +542,20 @@ def test_compiled_draft_finalizes_once_items_are_chosen(tmp_path, shas):
         "SpeedUp",
         "SkillDaemon",
     ]
+
+
+@pytest.mark.parametrize("chosen", [2, 1], ids=["raid", "normal"])
+def test_pending_difficulty_is_written_as_chosen(tmp_path, shas, chosen):
+    unseen = DifficultyDecision(
+        Difficulty.RAID, DifficultyBasis.NO_PRE_BATTLE, (), (Difficulty.RAID, Difficulty.NORMAL)
+    )
+    obs = observe([deploy(18.0, "塔露拉", location=(1, 0))], difficulty=unseen)
+    draft = compile_draft(obs, {"maa": shas[0], "gamedata": shas[1]}, "v6.7.0")
+    for item in draft["pending"]:
+        item["chosen"] = chosen if item["pointer"] == "/difficulty" else 0
+    proc, out = finalize(tmp_path, draft)
+    assert proc.returncode == 0, proc.stdout
+    assert json.loads(out.read_text("utf-8"))["difficulty"] == chosen
 
 
 def test_review_item_answered_nothing_missing_finalizes_unchanged(tmp_path, draft):

@@ -188,9 +188,9 @@ def test_normal_pre_battle_screen_means_normal():
     )
 
 
-def test_without_pre_battle_screen_difficulty_is_normal():
+def test_without_pre_battle_screen_difficulty_is_left_to_the_user():
     samples = screens((Screen.FORMATION, None, 5), (Screen.TRANSITION, None, 3), (Screen.BATTLE, None, 10))
-    assert judge_difficulty(samples, samples[8], EX4) == (Difficulty.NORMAL, DifficultyBasis.NO_PRE_BATTLE, None)
+    assert judge_difficulty(samples, samples[8], EX4) == (None, DifficultyBasis.NO_PRE_BATTLE, None)
 
 
 def test_raid_button_before_an_earlier_battle_does_not_count():
@@ -201,7 +201,7 @@ def test_raid_button_before_an_earlier_battle_does_not_count():
         (Screen.TRANSITION, None, 3),
         (Screen.BATTLE, None, 10),
     )
-    assert judge_difficulty(samples, samples[18], EX4) == (Difficulty.NORMAL, DifficultyBasis.NO_PRE_BATTLE, None)
+    assert judge_difficulty(samples, samples[18], EX4) == (None, DifficultyBasis.NO_PRE_BATTLE, None)
     assert judge_difficulty(samples, samples[2], EX4)[0] == Difficulty.RAID
 
 
@@ -222,7 +222,7 @@ def test_pre_battle_screen_of_another_or_unknown_stage_does_not_count(header):
         (Screen.FORMATION, None, 5),
         (Screen.BATTLE, None, 10),
     )
-    assert judge_difficulty(samples, samples[8], EX4) == (Difficulty.NORMAL, DifficultyBasis.NO_PRE_BATTLE, None)
+    assert judge_difficulty(samples, samples[8], EX4) == (None, DifficultyBasis.NO_PRE_BATTLE, None)
 
 
 def test_only_pre_battle_frames_of_this_stage_decide():
