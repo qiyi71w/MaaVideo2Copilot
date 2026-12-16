@@ -188,21 +188,10 @@ def unready_release(select_at: float):
     return replace(obs, skill_events=(event,), kills=kills, costs=costs)
 
 
-def test_release_without_a_ready_time_is_timed_from_the_previous_action():
-    # 读不到就绪时刻：条件按撤退的口径取上一个动作结束（14 秒的部署）。26 游戏秒后才点开，超过界线，写成择时：
-    # 击杀数和费用变化都写，pre_delay 从较晚的费用锚点（38 秒）补到 40 秒，宁可多等也不提前放
+def test_release_without_a_ready_time_stays_instant_even_long_after_the_previous_action():
+    # 读不到就绪时刻多半是作者一好就按、标记还没来得及读到：离 14 秒的部署 26 游戏秒才点开，也按即时写，
+    # 不按上一个动作结束量成择时（那样会把作者一好就放的技能系统性地写成等时机）
     draft = compile_(unready_release(40.0))
-    assert actions(draft)[1:] == [
-        {"type": "Skill", "name": "塔露拉", "kills": 6, "cost_changes": 15, "pre_delay": 2000},
-        {"type": "SkillDaemon"},
-    ]
-    assert draft["action_timing"][1]["condition"] == "previous"
-    assert draft["copilot"]["opers"][0]["skill_usage"] == 0
-    assert items_at(draft, "/actions/1")  # 拿不准放没放，仍列为待确认
-
-
-def test_release_without_a_ready_time_soon_after_the_previous_action_stays_instant():
-    draft = compile_(unready_release(16.0))  # 离部署 2 游戏秒，不超过界线
     assert [a["type"] for a in actions(draft)] == ["Deploy", "SkillDaemon"]
     assert draft["copilot"]["opers"][0]["skill_usage"] != 0
 
