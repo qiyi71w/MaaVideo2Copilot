@@ -149,7 +149,9 @@ def scan(video: Video, reader: ScreenReader) -> list[Scanned]:
     total = video.frame_count // step
     for n, (index, frame, change) in enumerate(video.scan(step)):
         reading = reader.read(frame, want_title=True)
-        thumb = camera.thumbnail(frame) if reading.screen == Screen.BATTLE else None
+        # 按某个费用位置读得出的帧（hud）分局重算位置以后可能成为战斗画面，也先留下缩略图，重算后不是的再去掉
+        battle = reading.screen == Screen.BATTLE or reading.hud is not None
+        thumb = camera.thumbnail(frame) if battle else None
         result.append(Scanned(index, video.time(index), reading, change, thumb))
         if n % 100 == 0:
             _progress(f"扫描画面 {n}/{total}")
@@ -166,7 +168,7 @@ def by_battle_cost_position(samples: Sequence[Scanned]) -> list[Scanned]:
     “至少一个位置读得出费用、击杀数也读得出”切出对局（切分不依赖选了哪个位置），第二个及以后的对局从自己的第一帧
     （包括开场标题出现之前、准入回溯进来的战斗帧）重新计票，每一帧按到这一帧为止票数最多的位置读费用（见 Reading.at），
     票数记进 cost_votes。第一个对局沿用从文件开头起的票数，单个对局的视频读数和扫描时相同。对局中途读到像关卡代号的
-    文字不影响票数。"""
+    文字不影响票数。重算以后不是战斗画面的帧去掉缩略图。"""
     hud = [replace(s, reading=s.reading.hud.battle) if s.reading.hud else s for s in samples]
     starts = {b.first for b in split_battles(admission_frames(hud))[1:]}
     votes = [0] * len(COST_REGIONS)
@@ -175,7 +177,9 @@ def by_battle_cost_position(samples: Sequence[Scanned]) -> list[Scanned]:
         if k in starts:
             votes = [0] * len(COST_REGIONS)
         vote(votes, s.reading.cost_reads)
-        result.append(replace(s, reading=s.reading.at(leading(votes)), cost_votes=tuple(votes)))
+        reading = s.reading.at(leading(votes))
+        thumb = s.thumb if reading.screen == Screen.BATTLE else None
+        result.append(replace(s, reading=reading, cost_votes=tuple(votes), thumb=thumb))
     return result
 
 

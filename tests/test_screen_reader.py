@@ -216,6 +216,18 @@ def test_each_battle_reads_cost_where_it_shows_it(between):
     assert cost_drops(samples, second) == [(11, 8)]
 
 
+def test_frames_that_become_battle_after_the_cost_revote_have_view_thumbs():
+    # 前一局费用只在低一些的位置读得出、票数多；后一局只在常见位置读得出。扫描时后一局按前一局的位置读不出费用，
+    # 分局重算后才是战斗画面：这些帧也要有比较视角用的缩略图，其他画面没有
+    first = [{LOWER: ("11", 0.99), "kills": "0/7"}] + [{LOWER: ("11", 0.99), "kills": "3/7"}] * 19
+    second = [{UPPER: ("8", 0.99), "kills": "0/7"}] * 10
+    samples, (_, battle) = scanned(OPENING + first + OPENING + second)
+    part = samples[battle.first : battle.end + 1]
+    assert [s.reading.screen for s in part] == [Screen.BATTLE] * len(second)
+    assert all(s.thumb is not None for s in part)
+    assert all(s.thumb is None for s in samples if s.reading.screen != Screen.BATTLE)
+
+
 @pytest.mark.parametrize("kills", ["0/7", ""], ids=["kills-zero", "kills-unread"])
 def test_a_title_read_in_mid_battle_keeps_the_cost_position(kills):
     # 对局中途在画面中央误读出一个关卡代号，那一帧击杀数是 0（还没打倒敌人）或读不出；之后两帧常见位置的把握略高。
