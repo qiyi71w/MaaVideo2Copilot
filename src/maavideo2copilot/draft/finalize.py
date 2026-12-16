@@ -5,7 +5,8 @@
 2. 待确认项：都已选定，指向的位置存在；干员表里生成的条目没有被插入、删除、挪动或改名；离场列表指向部署动作；
 3. 作业：先按原始位置应用选定值（含类别型待确认项）、删除选了删除的动作，再把核对型待确认项里补上的动作插到
    它指向的位置，清理干员表，最后按作业协议和资源做检查。格子占用按撤退动作和离场列表释放：离场记录跟着它指向的
-   那个部署动作走，部署被删掉时离场记录也不再释放格子。
+   那个部署动作走，部署被删掉时离场记录也不再释放格子。部署或设置单位坐标落到召唤物、关卡装置占着的格子上时，
+   推定它已经离场（离场识别跟不上放下就爆、被触发后消耗的单位）；占着格子的是干员时报占用。
 """
 
 import json
@@ -162,7 +163,8 @@ def _frees(
 
 @dataclass
 class _Held:
-    """占着格子的单位：部署动作的位置（报告用）、名字、部署动作的 id、是不是按干员部署的、部署的先后。"""
+    """占着格子的单位：部署动作的位置（报告用）、名字、部署动作的 id、是不是按干员部署的（不是干员的是召唤物或
+    关卡装置，别的单位落到它的格子上时推定它已经离场）、部署的先后。"""
 
     where: str
     name: str | None
@@ -493,7 +495,8 @@ def skill_less_operators(res: Resources, copilot: Any) -> set[str]:
 
 class _Semantics:
     """按资源做的语义检查。同名干员有多种形态时，用 role 筛选；没写 role 时，任一形态同时满足格子类型和几技能即可。
-    部署的召唤物和关卡装置只检查格子在地图内，不检查格子类型。格子占用对全部场上单位检查（见 check）。"""
+    部署的召唤物和关卡装置只检查格子在地图内，不检查格子类型。格子占用对全部场上单位检查，召唤物和关卡装置推定离场
+    （见 check）。"""
 
     def __init__(self, res: Resources, protocol: CopilotProtocol, copilot: dict[str, Any]):
         self.res = res
@@ -585,7 +588,8 @@ class _Semantics:
 
         entries = _entries(copilot)
         units = self.units(entries)
-        # 格子占用：从部署起被占用，到撤退这个单位的动作、或者离场列表里它离场为止；设置单位坐标动作把它挪到别的格子
+        # 格子占用：从部署起被占用，到撤退这个单位的动作、或者离场列表里它离场为止；设置单位坐标动作把它挪到别的格子。
+        # 部署到召唤物或关卡装置占着的格子上时，推定它在这之前已经离场，这一格换成新部署的单位
         occupied: dict[tuple[int, int], _Held] = {}
         for n, (where, action) in enumerate(zip(action_where, copilot["actions"])):
             for gone in frees.get(n, ()):
@@ -650,10 +654,11 @@ class _Semantics:
                 ):
                     self.issues.append(f"{where}：干员 {name} 没有职业为 {action['role']} 的形态")
                 self.check_tile(where, name, (x, y), candidates)
-            if (x, y) in occupied:
-                self.issues.append(_occupied_issue(where, (x, y), occupied[(x, y)]))
+            cell = (x, y)
+            if cell in occupied and occupied[cell].operator:
+                self.issues.append(_occupied_issue(where, cell, occupied[cell]))
             else:
-                occupied[(x, y)] = _Held(where, name, id(action), operator, n)
+                occupied[cell] = _Held(where, name, id(action), operator, n)
         return self.issues
 
     def check_retreat_role(self, where: str, action: dict[str, Any]) -> None:
@@ -664,14 +669,15 @@ class _Semantics:
             self.issues.append(f"{where}：撤退写了职业 role {role}，但干员 {name} 没有这个职业的形态")
 
     def move(self, where: str, occupied: dict[tuple[int, int], _Held], action: dict[str, Any]) -> None:
-        """设置单位坐标：按名字找到的场上单位（见 _holder）挪到 location 那一格。那一格已经有单位时报占用。"""
+        """设置单位坐标：按名字找到的场上单位（见 _holder）挪到 location 那一格。那一格有干员时报占用；有召唤物或
+        关卡装置时推定它已经离场，这一格换成挪过来的单位。"""
         cell = _holder(occupied, action, by_name=True)
         if cell is None or not is_location(action.get("location")):
             return
         target = (action["location"][0], action["location"][1])
         if target == cell:
             return
-        if target in occupied:
+        if target in occupied and occupied[target].operator:
             self.issues.append(_occupied_issue(where, target, occupied[target]))
         else:
             occupied[target] = occupied.pop(cell)
