@@ -58,8 +58,9 @@ def res(fake):
 
 
 def test_summons_costs_and_stage_level_come_from_the_pinned_data(res):
+    # Mon3tr 被击倒后会伤害周围的敌人：写在凯尔希的天赋里
     assert res.summons("char_9108_kalts") == [
-        Token("token_9201_kalts_mon3tr", "Mon3tr", (10, 10, 10), directional=True)
+        Token("token_9201_kalts_mon3tr", "Mon3tr", (10, 10, 10), directional=True, leave_damage=True)
     ]
     assert res.costs("char_9109_monstr") == (16, 18, 18)
     level = res.stage_level(res.find_stages("act56side_ex04#f#")[0])
