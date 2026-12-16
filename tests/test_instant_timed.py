@@ -83,10 +83,10 @@ def test_without_any_anchor_the_wait_is_all_pre_delay_from_the_previous_action()
 
 def test_slow_motion_after_a_bullet_time_stretches_pre_delay():
     assert step_rates(["SpeedUp", "BulletTime", "Skill", "Deploy"]) == [1.0, 2.0, 0.2, 2.0]
-    steps = [Step(10.0, 10.5, None), Step(12.0, 12.5, PREVIOUS)]
+    steps = [Step(10.0, 10.5, None), Step(15.5, 16.0, PREVIOUS)]
     (_, timing) = plan(steps, 0.0, None, (), (), [2.0, 0.2])
-    # 条件是上一个动作结束（10.5 秒），1.5 游戏秒在约 1/5 速的慢放里是 7.5 现实秒
-    assert (timing.timed, timing.delay, timing.pre_delay) == (True, 1.5, 7500)
+    # 条件是上一个动作结束（10.5 秒），5 游戏秒在约 1/5 速的慢放里是 25 现实秒
+    assert (timing.timed, timing.delay, timing.pre_delay) == (True, 5.0, 25000)
 
 
 def test_anchor_reached_before_the_previous_action_ended_is_not_used():

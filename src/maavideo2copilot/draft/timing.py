@@ -17,8 +17,9 @@ from dataclasses import dataclass
 
 from maavideo2copilot.observation import GameClock
 
-# 即时和择时的界线（游戏秒）：延迟不超过它的是即时动作。在校准集上定（见 docs/draft.md）。
-BOUNDARY = 1.0
+# 即时和择时的界线（游戏秒）：延迟不超过它的是即时动作。在校准集上定（见 docs/draft.md）：初值 1 游戏秒时，人写作业
+# 按即时写、工具判成择时的动作很多（作者常常不是卡着时机操作，只是慢了几秒）；4 游戏秒时两边不一致的最少。
+BOUNDARY = 4.0
 SLOW_RATE = 0.2  # 子弹时间（点开场上单位以后的慢放）里游戏时钟相对现实时间的比例：MAA 写的约 1/5 速
 MAX_ANCHOR_COST = 99  # MAA 只在费用是两位数时读得准，更高的费用不拿来当锚点
 

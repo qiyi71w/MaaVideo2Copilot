@@ -430,8 +430,8 @@ def test_synthetic_readings_to_draft_finalize_and_evaluate(res, tmp_path):
 
     # 召唤物 Mon3tr：不进干员表、不写 role；跨类别分不开的第二个 Mon3tr 列为类别型待确认项
     assert draft["unit_kinds"] == ["operator", "summon", "device", "operator", None]
-    # 卡片早就可部署，作者过了一阵才拖：择时部署，没有击杀数和费用读数可当锚点，全部用前置延时
-    mon3tr = {"type": "Deploy", "name": "Mon3tr", "location": [1, 0], "direction": "Up", "pre_delay": 6000}
+    # 卡片可部署以后不到界线就拖了：即时部署，不加条件
+    mon3tr = {"type": "Deploy", "name": "Mon3tr", "location": [1, 0], "direction": "Up"}
     assert actions[1] == mon3tr
     assert actions[2]["direction"] == "None"
     assert draft["generated_opers"] == ["凯尔希", "Mon3tr"]

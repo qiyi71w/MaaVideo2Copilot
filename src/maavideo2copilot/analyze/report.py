@@ -506,10 +506,12 @@ def _timeline(draft: DraftJSON) -> str:
         flags = _pending_links([(item, _tokens(item["pointer"])) for item in pending.get(i, [])], kind)
         timing, shown = _timing(timings[i] if i < len(timings) else None, action)
         rest = [e for e in items if str(e.get("image")) not in shown]
+        # 证据图都已经在即时与择时里显示过时，不再写“没有证据图”
+        figures = _evidence(rest) if rest or not shown else ""
         rows.append(
             f'<li class="action" id="a{i + 1}"><div class="n">动作 {i + 1}{_when(times[i] if i < len(times) else None)}</div>'
             f'<div class="body"><h3>{_e(title)}</h3>{fields}{timing}'
-            f"{flags}{_hint_links(hints.get(i, []))}{_leave_links(left_from.get(i, []))}{_evidence(rest)}</div></li>"
+            f"{flags}{_hint_links(hints.get(i, []))}{_leave_links(left_from.get(i, []))}{figures}</div></li>"
         )
     rows += [_cut_row(item) for i, group in sorted(cuts.items()) if i >= len(actions) for item in group]
     rows += [_camera_row(hint) for i, group in sorted(moves.items()) if i >= len(actions) for hint in group]
