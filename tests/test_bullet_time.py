@@ -377,3 +377,60 @@ def test_review_for_a_possible_cut_never_splits_the_bullet_time_from_its_action(
         assert kinds(draft)[size - 1 : size + 1] == [("BulletTime", "塔露拉"), ("Deploy", "德克萨斯")]
         (review,) = [p for p in draft["pending"] if p["kind"] == "review"]
         assert int(review["pointer"].rsplit("/", 1)[1]) not in range(2, size + 1), start
+
+
+def released_at(ready, start, end, k):
+    return SkillEvent(0, SkillTrigger.MANUAL, ready, end, end, False, select=k, evidence=evidence(ready, "就绪"))
+
+
+@pytest.mark.parametrize("case", ["skill", "bullet-skill", "set-location", "skill-usage"])
+def test_named_actions_follow_the_name_chosen_for_the_deploy(res, case):
+    """凯尔希的部署名拿不准（能天使也像）。之后按名字指向她的动作（技能、子弹时间、设置单位坐标、技能用法）的名字都列为
+    待确认项、和那次部署填同一个值：用户给部署选了能天使，定稿通过，这些动作都跟着变。"""
+    unsure = replace(deploy_event("凯尔希", (2, 0)), name=(Candidate("凯尔希", 0.55), Candidate("能天使", 0.45)))
+    extra = {}
+    if case == "bullet-skill":  # 25 秒就绪，30 秒点开、等到 33 秒才放
+        selects, events = (opened(30.0, 33.0, name="凯尔希"),), (released_at(25.0, 30.0, 33.0, 0),)
+    elif case == "skill-usage":  # 30.4 秒的择时释放之后还有两次即时释放：技能动作后面改回好了就用
+        spans = ((25.0, 30.0), (50.0, 50.2), (70.0, 70.2))
+        selects = tuple(opened(s, s + 0.4, name="凯尔希") for _, s in spans)
+        events = tuple(released_at(r, s, s + 0.4, k) for k, (r, s) in enumerate(spans))
+    else:  # 25 秒就绪、30 秒点开马上放：等了 5 秒，择时，写技能动作
+        selects, events = (opened(30.0, 30.4, name="凯尔希"),), (released_at(25.0, 30.0, 30.4, 0),)
+        if case == "set-location":
+            extra["unit_moves"] = (UnitMove(0, 30.0, cands(((2, 1), 0.99)), evidence(30.0, "位置")),)
+    draft = draft_of(res, [unsure], selects=selects, skill_events=events, **extra)
+    expected = {
+        "skill": ["Deploy", "Skill"],
+        "bullet-skill": ["Deploy", "BulletTime", "Skill"],
+        "set-location": ["Deploy", "SetUnitLocation", "Skill"],
+        "skill-usage": ["Deploy", "Skill", "SkillUsage"],
+    }[case]
+    named = [k for k, (kind, _) in enumerate(kinds(draft)) if kind in expected]
+    assert [kinds(draft)[k][0] for k in named] == expected
+    asked = {p["pointer"] for p in draft["pending"]}
+    assert {f"/actions/{k}/name" for k in named} <= asked
+    draft = choose(draft)
+    for item in draft["pending"]:
+        if item["pointer"] in {f"/actions/{k}/name" for k in named}:
+            item["chosen"] = "能天使"
+    draft["copilot"]["opers"].append({"name": "能天使", "skill": 1, "skill_usage": 0})
+    copilot = finalize(draft)
+    assert [a.get("name") for a in copilot["actions"] if a["type"] in expected] == ["能天使"] * len(expected)
+
+
+def test_role_of_named_actions_follows_the_role_asked_for_the_deploy(res):
+    """同名的干员和召唤物（Mon3tr）部署时带职业 role；role 拿不准、列了待确认项时，按名字的技能动作的 role 也列为
+    待确认项，和那次部署填同一个值。"""
+    kaltsit = deploy_event("凯尔希", (2, 0))
+    mon3tr = deploy_event("Mon3tr", (2, 1), t=30.0, role=(Candidate("medic", 0.55), Candidate("caster", 0.45)))
+    draft = draft_of(
+        res,
+        [kaltsit, mon3tr],
+        selects=(opened(40.0, 40.4, d=1, name="Mon3tr"),),
+        skill_events=(replace(released_at(35.0, 40.0, 40.4, 0), deploy=1),),
+    )
+    skill = next(k for k, (kind, _) in enumerate(kinds(draft)) if kind == "Skill")
+    (item,) = items_at(draft, f"/actions/{skill}/role")
+    assert "/actions/1/role" in {p["pointer"] for p in draft["pending"]}
+    assert "和那次部署填同一个值" in item["reason"]

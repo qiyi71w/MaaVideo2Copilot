@@ -101,7 +101,7 @@ REDEPLOY_REASON = (
 )
 OCCUPIED_REASON = "这一格上 {} 部署的单位还没有看到撤退或离场，同一格不能再部署：对照视频确认格子"
 SAME_UNIT_REASON = "撤下的是 {} 部署的单位，和那次部署填同一个值"
-BULLET_UNIT_REASON = "子弹时间点开的是 {} 部署的单位，和那次部署填同一个值"
+NAMED_UNIT_REASON = "按名字指向的是 {} 部署的单位，和那次部署填同一个值"
 RETREAT_WHICH_REASON = "同名的单位有几个同时在场，看不出撤下的是哪一格的：按视频选格子"
 RETREAT_PREPLACED_REASON = (
     "撤下的是本关预先摆在地图上的单位 {}；工具不专门支持撤下预置单位，对照证据图和视频决定保留还是删除"
@@ -378,21 +378,11 @@ def compile_draft(
                 retreat_units.append({"retreat": where, "unit": f"/actions/{at}"})
             continue
         if not isinstance(event, DeployEvent):
-            # 按名字写的技能、提前结束技能、技能用法、设置单位坐标：名字（同名冲突时连同职业 role）跟着这名干员的部署动作
+            # 按名字写的技能、提前结束技能、技能用法、设置单位坐标、子弹时间：名字（同名冲突时连同职业 role）跟着这名
+            # 干员的部署动作；部署的名字或 role 待确认时，这里的同一项也要确认，和那次部署填同一个值
             at = position[id(obs.deployments[event.deploy])]
-            target = actions[at]
-            action["name"] = target.get("name")
-            if isinstance(event, _Bullet) and any(p["pointer"] == f"/actions/{at}/name" for p in b.pending):
-                # 部署的名字待确认时，子弹时间点开的也是那次部署的单位，名字和它填同一个值（同撤退）
-                action["name"] = b.field(
-                    f"{where}/name",
-                    obs.deployments[event.deploy].name,
-                    event.evidence,
-                    thresholds.name,
-                    extra_reasons=(BULLET_UNIT_REASON.format(f"/actions/{at}"),),
-                )
-            if "role" in target:
-                action["role"] = target["role"]
+            proof = event.after.evidence if isinstance(event, _Usage) else event.evidence
+            _follow_unit(b, where, action, at, actions[at], obs.deployments[event.deploy], proof, thresholds)
             if isinstance(event, SkillStop):
                 stops.append(where)
             elif isinstance(event, _Bullet):
@@ -1041,6 +1031,50 @@ def _unconfirmed_reason(event: DeployEvent) -> str:
     return "；".join([*doubts, UNCONFIRMED_TAIL])
 
 
+def _asked(b: _Builder, pointer: str) -> bool:
+    return any(p["pointer"] == pointer for p in b.pending)
+
+
+def _follow_unit(
+    b: _Builder,
+    where: str,
+    action: dict[str, Any],
+    at: int,
+    target: dict[str, Any],
+    deploy: DeployEvent,
+    evidence: tuple[Evidence, ...],
+    thresholds: Thresholds,
+) -> None:
+    """按名字指向第 at 个动作部署的干员：名字和 role 照部署动作写；部署的名字或 role 列了待确认项时，这里的同一项也
+    列为待确认项，和那次部署填同一个值（用户换了名字，按名字的后续动作跟着换）。"""
+    same = (NAMED_UNIT_REASON.format(f"/actions/{at}"),)
+    if _asked(b, f"/actions/{at}/name"):
+        action["name"] = b.field(f"{where}/name", deploy.name, evidence, thresholds.name, extra_reasons=same)
+    else:
+        action["name"] = target.get("name")
+    _follow_role(b, where, action, at, target, deploy, evidence, thresholds, same)
+
+
+def _follow_role(
+    b: _Builder,
+    where: str,
+    action: dict[str, Any],
+    at: int,
+    target: dict[str, Any],
+    deploy: DeployEvent,
+    evidence: tuple[Evidence, ...],
+    thresholds: Thresholds,
+    same: tuple[str, ...],
+) -> None:
+    """同名冲突时带上部署动作的职业 role；部署的 role 待确认时，这里的 role 也要确认，和那次部署填同一个值。"""
+    if "role" not in target:
+        return
+    if _asked(b, f"/actions/{at}/role"):
+        action["role"] = b.field(f"{where}/role", deploy.role, evidence, thresholds.other, extra_reasons=same)
+    else:
+        action["role"] = target["role"]
+
+
 @dataclass(frozen=True)
 class _Placed:
     """已经写下的动作：部署事件（id）-> 动作下标，动作，各动作部署的单位类别，类别未定的部署动作的下标。"""
@@ -1078,8 +1112,8 @@ def _retreat_action(
             thresholds.name if field == "name" else thresholds.location,
             extra_reasons=same if asked else (),
         )
-        if field == "name" and "role" in placed.actions[at]:
-            action["role"] = placed.actions[at]["role"]
+        if field == "name":
+            _follow_role(b, where, action, at, placed.actions[at], deploy, retreat.evidence, thresholds, same)
     else:
         which = (RETREAT_WHICH_REASON,) if len(retreat.location) > 1 else ()
         action["location"] = b.field(
