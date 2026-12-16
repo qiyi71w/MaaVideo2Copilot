@@ -16,6 +16,7 @@ from test_summon_identity import UP, event
 from maavideo2copilot.analyze import pipeline
 from maavideo2copilot.analyze.deploy import DeployFinder, Sample, StageGeometry
 from maavideo2copilot.analyze.detector import Box
+from maavideo2copilot.analyze.gameclock import ClockCheck
 from maavideo2copilot.analyze.identity import Identifier
 from maavideo2copilot.analyze.ocr import Text
 from maavideo2copilot.analyze.pipeline import stage_devices, summons_of
@@ -753,3 +754,35 @@ def test_last_battle_frame_of_a_battle_reaches_deploy_detection(res, tmp_path, m
     draft = pipeline.analyze(TwoBattleVideo(), tmp_path, Source("two.mp4"), res, battle)
     assert [a["name"] for a in draft["copilot"]["actions"] if a["type"] == "Deploy"] == deploys
     assert Screen.SETTLEMENT not in seen  # 有结算画面的对局，结算画面不传给部署识别
+
+
+@pytest.mark.parametrize("ratio", [2.0, 1.0], ids=["post-sped-up", "no-speed-change"])
+def test_final_skill_events_are_judged_by_the_corrected_game_clock(res, tmp_path, monkeypatch, ratio):
+    # 核对出后期加速 2 倍：最终观测里的技能事件按校正后的时钟判定；没有后期变速时只判一次
+    calls = []
+    judge = pipeline.skill_events
+
+    def recording(*args):
+        result = judge(*args)
+        calls.append((args[7], result))
+        return result
+
+    observed = []
+    compile_ = pipeline.compile_draft
+
+    def capture(obs, *args):
+        observed.append(obs)
+        return compile_(obs, *args)
+
+    fake_models(res, monkeypatch, AnalyzedReader(Card("drone", 5, 2, False)))
+    monkeypatch.setattr(pipeline, "skill_events", recording)
+    monkeypatch.setattr(pipeline, "compile_draft", capture)
+    monkeypatch.setattr(pipeline, "check_clock", lambda *a, **k: ClockCheck(ratio, 100, 100.0))
+    tmp_path.mkdir(exist_ok=True)
+    pipeline.analyze(AnalyzedVideo(), tmp_path, Source("device.mp4"), res)
+    (obs,) = observed
+    game, result = calls[-1]
+    assert tuple(result) == obs.skill_events
+    t = obs.battle.end
+    assert game(t) == pytest.approx(obs.game_clock.at(t))
+    assert len(calls) == (2 if ratio != 1 else 1)

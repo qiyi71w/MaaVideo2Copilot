@@ -604,7 +604,7 @@ def analyze(
     deployments = finder.find(scanned)
     kills = [(s.time, s.reading.kills) for s in battle_samples if s.reading.kills is not None]
     # 游戏时钟：按画面状态重建，再在只有自然回费的区间里核对；比例中途变了时分段换算，有一段测不出比例的不受支持
-    # （见 gameclock.py）。技能机制按游戏秒比较，先用没核对过的时钟
+    # （见 gameclock.py）。技能机制按游戏秒比较，先用没核对过的时钟，核对出后期变速以后再按校正后的时钟判定一次
     # 常规机位变暗的帧再看画面中央有没有暂停字样：暗色地图上的正常画面也会比中位数暗得多，不能只按亮度算暂停
     observed = admission_frames(samples)
     for k in dim_frames(observed, chosen):
@@ -670,6 +670,14 @@ def analyze(
         scale = clock_result.scale
         how = f"按 {scale:.2f} 倍换算" if scale != 1 else "看作没有后期变速"
         _progress(f"游戏时钟：只有自然回费的区间里 {check.increments} 次回费，比例 {check.ratio:.3f}，{how}")
+    if clock_result.scale != 1 and found.judge is not None:
+        # 核对只拿第一遍技能事件里的给费来源排除费用跳升。按校正后的时钟重新判定，第二遍留下的给费释放可能和第一遍
+        # 不同，但只判这一次、不回头再核对时钟：核对只数只有自然回费的区间里的回费，多排除或少排除一段只改变参与
+        # 计数的回费次数，来回迭代反而可能在两个比例之间摆动、不收敛
+        found = replace(found, skill_events=found.judge(clock_result.at))
+        skill_events = found.skill_events
+        _progress("技能：按校正后的游戏时钟重新判定")
+        report_skill_events(skill_events)
     by_index = {s.index: s for s in samples}
     camera_moves = tuple(
         _camera_move(video, out_dir, by_index, n, move, segment.shift is not None)
@@ -723,7 +731,7 @@ def analyze(
 @dataclass(frozen=True)
 class FollowUp:
     """follow_up 的结果：修正后的部署、点选（按时间排列）、技能事件、就绪标记大半时间读不到的部署下标、撤退、离场列表、
-    提前结束技能和点开预置装置放的技能。"""
+    提前结束技能和点开预置装置放的技能。judge(game) 用同一批读数按另一个游戏时钟重新判定技能事件（就绪的证据图沿用）。"""
 
     deployments: list[DeployEvent]
     selects: list[UnitSelect]
@@ -733,6 +741,9 @@ class FollowUp:
     departures: list[Departure]
     skill_stops: list[SkillStop]
     device_skills: list[DeviceSkill]
+    judge: Callable[[Callable[[float], float]], list[SkillEvent]] | None = field(
+        default=None, compare=False, repr=False
+    )
 
 
 def follow_up(
@@ -790,6 +801,7 @@ def follow_up(
 
     count = itertools.count(1)
 
+    @functools.cache
     def ready_evidence(d: int, span: Span) -> tuple[Evidence, ...]:
         return finder.ready_evidence(tiles[d], span.start, f"skill-{next(count):02d}-ready.jpg") if d in tiles else ()
 
@@ -797,19 +809,27 @@ def follow_up(
         return finder.stays(samples, tiles[d], t) if d in tiles else None
 
     costs = [(s.time, s.cost) for s in samples if s.cost is not None]
-    events_out = skill_events(events, selects, readings, left, ready_evidence, present, costs, game)
-    for e in events_out:
+
+    def judge(clock_at: Callable[[float], float]) -> list[SkillEvent]:
+        return skill_events(events, selects, readings, left, ready_evidence, present, costs, clock_at)
+
+    events_out = judge(game)
+    report_skill_events(events_out)
+    stops = skill_stops(events, selects, readings, left)
+    for s in stops:
+        _progress(f"技能：第 {s.deploy + 1} 次部署的单位 {selects[s.select].start:.1f} 秒提前结束技能（STOP）")
+    unread = [d for d, rs in readings.items() if not readable(rs)]
+    return FollowUp(events, selects, events_out, unread, retreats, departures, stops, leaves.device_skills, judge)
+
+
+def report_skill_events(events: Sequence[SkillEvent]) -> None:
+    for e in events:
         if e.trigger == SkillTrigger.MANUAL:
             what = f"{e.released:.1f} 秒释放" if e.released is not None else "没有释放"
             if e.unsure:
                 what += "（看不出放没放，要核对）"
             ready = f"{e.ready_start:.1f} 秒就绪" if e.ready_start is not None else "没读到就绪标记"
             _progress(f"技能：第 {e.deploy + 1} 次部署的单位 {ready}，{what}")
-    stops = skill_stops(events, selects, readings, left)
-    for s in stops:
-        _progress(f"技能：第 {s.deploy + 1} 次部署的单位 {selects[s.select].start:.1f} 秒提前结束技能（STOP）")
-    unread = [d for d, rs in readings.items() if not readable(rs)]
-    return FollowUp(events, selects, events_out, unread, retreats, departures, stops, leaves.device_skills)
 
 
 def moving_deploys(resources: Resources, deployments: Sequence[DeployEvent]) -> set[int]:
