@@ -778,7 +778,9 @@ def moving_deploys(resources: Resources, deployments: Sequence[DeployEvent]) -> 
     return result
 
 
-_RETURN_STEP = 2.0  # 单位不在部署格以后，每隔这么多秒（视频时间）看一次它回没回到部署格
+# 单位不在部署格以后，每隔这么多秒（视频时间）看一次它回没回到部署格：和 DeployFinder.position 往前看的时长相同，
+# 前后两次看的画面不重叠
+_RETURN_STEP = 4.0
 
 
 def unit_positions(
@@ -787,16 +789,20 @@ def unit_positions(
     """自己移动的干员在每个按名字写的动作（点开放技能、提前结束技能、撤退）开始以前所在的格子（见
     DeployFinder.position），看不出时不记。草稿按 MAA 登记的格子决定要不要写设置单位坐标。
     那时不在部署格的（例如予愿安洁莉娜飞起时按 STOP），之后每隔 _RETURN_STEP 秒看一次，第一次看到它回到部署格时
-    再记一次：草稿在能确定它回去的最早位置把登记改回部署格，之后靠技能用法自动释放时 MAA 才找得到它。只看到这名
-    单位的下一个按名字的动作（或对局结束）为止，那个动作之前照常看。"""
+    再记一次：草稿在能确定它回去的最早位置把登记改回部署格，之后靠技能用法自动释放时 MAA 才找得到它。看到这几个里
+    最早的为止：这名单位的下一个按名字的动作（那个动作之前照常看）、它撤退或离场、部署格上的下一次部署（之后格子上
+    框到的是别的单位）。那个按名字的动作本身就是撤退时不往后看。"""
     starts: list[tuple[int, float]] = []
     for e in found.skill_events:
         if e.deploy in moving and e.select is not None and e.released is not None and not e.unsure:
             starts.append((e.deploy, found.selects[e.select].start))
     starts += [(s.deploy, found.selects[s.select].start) for s in found.skill_stops if s.deploy in moving]
-    for r in found.retreats:
-        if r.deploy in moving:
-            starts.append((r.deploy, found.selects[r.select].start if r.select is not None else r.video_time))
+    retreats = [
+        (r.deploy, found.selects[r.select].start if r.select is not None else r.video_time)
+        for r in found.retreats
+        if r.deploy in moving
+    ]
+    starts += retreats
     starts.sort(key=lambda item: item[1])
     end = samples[-1].time if samples else 0.0
     result = []
@@ -806,14 +812,28 @@ def unit_positions(
             continue
         result.append(UnitMove(d, when, *seen))
         home = found.deployments[d].location[0].value
-        if seen[0][0].value == home:
+        if seen[0][0].value == home or (d, when) in retreats:
             continue
-        until = min([t for k, t in starts if k == d and t > when], default=end)
+        until = min(
+            [
+                end,
+                *(t for k, t in starts if k == d and t > when),
+                *(x.video_time for x in found.departures if x.deploy == d and x.video_time > when),
+                *(
+                    min(e.video_time, e.drag_start if e.drag_start is not None else e.video_time)
+                    for e in found.deployments
+                    if e.video_time > when and e.location and e.location[0].value == home
+                ),
+            ]
+        )
         t = when + _RETURN_STEP
-        while t < until:
-            back = finder.position(samples, found.deployments, d, t, f"position-{n:02d}-back.jpg")
+        while t <= until:
+            # 轮询时不存证据图，确定回到部署格以后再看一次同样的画面存图
+            back = finder.position(samples, found.deployments, d, t, None)
             if back is not None and len(back[0]) == 1 and back[0][0].value == home:
-                result.append(UnitMove(d, t, *back))
+                seen = finder.position(samples, found.deployments, d, t, f"position-{n:02d}-back.jpg")
+                if seen is not None:
+                    result.append(UnitMove(d, t, *seen))
                 break
             t += _RETURN_STEP
     return sorted(result, key=lambda m: m.before)

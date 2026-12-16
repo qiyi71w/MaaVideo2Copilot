@@ -10,6 +10,7 @@ from maavideo2copilot.analyze.pipeline import FollowUp, unit_positions
 from maavideo2copilot.draft.timing import PREVIOUS, Step, cost_anchor, plan, step_rates
 from maavideo2copilot.observation import (
     DeviceSkill,
+    ReleaseBasis,
     Retreat,
     SkillEvent,
     SkillStop,
@@ -178,6 +179,34 @@ def test_instant_releases_only_keep_the_usage_and_write_no_skill_actions():
     assert [a["type"] for a in actions(draft)] == ["Deploy", "SkillDaemon"]
 
 
+def unready_release(select_at: float):
+    """塔露拉 14 秒部署，select_at 秒点开、0.5 秒后面板消失；读不到就绪时刻（标记没画出来），这次是拿不准的释放。"""
+    obs = tallulah_releases((select_at, select_at))
+    event = replace(obs.skill_events[0], ready_start=None, ready_end=None, unsure=True, basis=ReleaseBasis.UNSEEN)
+    kills = ((20.0, 3), (35.0, 6), (36.0, 6))
+    costs = ((14.5, 5), (38.0, 20), (39.0, 20))
+    return replace(obs, skill_events=(event,), kills=kills, costs=costs)
+
+
+def test_release_without_a_ready_time_is_timed_from_the_previous_action():
+    # 读不到就绪时刻：条件按撤退的口径取上一个动作结束（14 秒的部署）。26 游戏秒后才点开，超过界线，写成择时：
+    # 击杀数和费用变化都写，pre_delay 从较晚的费用锚点（38 秒）补到 40 秒，宁可多等也不提前放
+    draft = compile_(unready_release(40.0))
+    assert actions(draft)[1:] == [
+        {"type": "Skill", "name": "塔露拉", "kills": 6, "cost_changes": 15, "pre_delay": 2000},
+        {"type": "SkillDaemon"},
+    ]
+    assert draft["action_timing"][1]["condition"] == "previous"
+    assert draft["copilot"]["opers"][0]["skill_usage"] == 0
+    assert items_at(draft, "/actions/1")  # 拿不准放没放，仍列为待确认
+
+
+def test_release_without_a_ready_time_soon_after_the_previous_action_stays_instant():
+    draft = compile_(unready_release(16.0))  # 离部署 2 游戏秒，不超过界线
+    assert [a["type"] for a in actions(draft)] == ["Deploy", "SkillDaemon"]
+    assert draft["copilot"]["opers"][0]["skill_usage"] != 0
+
+
 def test_stopping_a_skill_early_is_a_skill_action_that_is_not_a_release():
     obs = tallulah_releases((20.0, 20.3))
     obs = replace(
@@ -262,14 +291,15 @@ def test_unit_back_on_its_tile_is_registered_again_before_an_auto_release():
 
 
 class _Flying:
-    """假的 DeployFinder.position：予愿安洁莉娜 back 秒以前飞在 (4, 2)，之后回到部署格 (1, 1)。"""
+    """假的 DeployFinder.position：予愿安洁莉娜 back 秒以前飞在 (4, 2)，之后部署格 (1, 1) 上框到单位。记下每次问的
+    时刻和证据图名（None 是不存图）。"""
 
     def __init__(self, back: float):
         self.back = back
-        self.asked: list[float] = []
+        self.asked: list[tuple[float, str | None]] = []
 
     def position(self, samples, events, d, when, name):
-        self.asked.append(when)
+        self.asked.append((when, name))
         tile = (4, 2) if when <= self.back else (1, 1)
         return cands((tile, 0.99)), evidence(when, "检测框")
 
@@ -287,8 +317,11 @@ def test_unit_back_on_its_tile_after_a_stop_is_registered_again_at_the_earliest_
     stops = (SkillStop(0, 0, evidence(40.0, "技能按钮显示 STOP")),)
     found = FollowUp(deploys, list(selects), [release(0, 89.0, 1, 90.5)], [], [], [], list(stops), [])
     samples = [SimpleNamespace(time=t) for t in range(10, 120)]
-    moves = unit_positions(_Flying(back=41.0), samples, found, {0})
-    assert [(m.before, m.location[0].value) for m in moves] == [(40.0, (4, 2)), (42.0, (1, 1)), (90.0, (1, 1))]
+    finder = _Flying(back=41.0)
+    moves = unit_positions(finder, samples, found, {0})
+    assert [(m.before, m.location[0].value) for m in moves] == [(40.0, (4, 2)), (44.0, (1, 1)), (90.0, (1, 1))]
+    # 每 4 秒看一次（和往前看的 4 秒不重叠），只给确定回去的那一次存证据图
+    assert [n for _, n in finder.asked if n and "back" in n] == ["position-01-back.jpg"]
     obs = replace(
         observe(deploys),
         selects=selects,
@@ -304,9 +337,62 @@ def test_unit_back_on_its_tile_after_a_stop_is_registered_again_at_the_earliest_
         ("Deploy", "冻河", [3, 3]),
         ("SkillDaemon", None, None),
     ]
-    # 一直没回去：不记改回的那条，下一个按名字的动作之前照常看
-    moves = unit_positions(_Flying(back=200.0), samples, found, {0})
+    # 一直没回去：不记改回的那条，也不存图；下一个按名字的动作之前照常看
+    finder = _Flying(back=200.0)
+    moves = unit_positions(finder, samples, found, {0})
     assert [(m.before, m.location[0].value) for m in moves] == [(40.0, (4, 2)), (90.0, (4, 2))]
+    assert not [n for _, n in finder.asked if n and "back" in n]
+    assert [t for t, _ in finder.asked if 40.0 < t < 90.0] == [
+        44.0,
+        48.0,
+        52.0,
+        56.0,
+        60.0,
+        64.0,
+        68.0,
+        72.0,
+        76.0,
+        80.0,
+        84.0,
+        88.0,
+    ]
+
+
+def test_unit_retreated_away_from_its_tile_is_not_registered_back_after_the_retreat():
+    # 凯尔希·思衡托 14 秒部署在 (1, 1)，移动到 (4, 2)；60 秒点开撤下。80 秒冻河部署在空出来的 (1, 1)，之后 (1, 1)
+    # 上框到的是冻河。撤退以后不再看她回没回去：设置单位坐标会把冻河的登记挤掉，之后按名字找冻河就找不到
+    name = "凯尔希·思衡托"
+    deploys = [
+        timed_deploy(14.0, name, drag=13.5, available=None),
+        timed_deploy(80.0, "冻河", drag=79.5, available=None, location=(1, 1)),
+    ]
+    selects = [select(60.0, 60.4, name=name)]
+    retreat = Retreat(60.4, 0, 0, cands(((4, 2), 0.99)), None, None, evidence(60.4, "撤退"))
+    found = FollowUp(deploys, selects, [], [], [retreat], [], [], [])
+    samples = [SimpleNamespace(time=float(t)) for t in range(10, 120)]
+    moves = unit_positions(_Flying(back=81.0), samples, found, {0})
+    assert [(m.before, m.location[0].value) for m in moves] == [(60.0, (4, 2))]
+    obs = replace(observe(deploys), selects=tuple(selects), retreats=(retreat,), unit_moves=tuple(moves))
+    kinds = [(a["type"], a.get("name")) for a in actions(compile_(obs))]
+    assert ("SetUnitLocation", name) not in kinds[kinds.index(("Retreat", name)) + 1 :]
+
+
+def test_another_unit_put_on_the_vacated_tile_is_not_taken_for_the_return():
+    # 予愿安洁莉娜 40 秒飞起时按 STOP 后一直没回到部署格 (1, 1)；60 秒冻河部署到 (1, 1)，之后那一格上框到的是冻河。
+    # 部署格上的下一次部署以后不再看：框到的可能是别的单位
+    name = "予愿安洁莉娜"
+    deploys = [
+        timed_deploy(14.0, name, drag=13.5, available=None),
+        timed_deploy(60.0, "冻河", drag=59.5, available=None),
+    ]
+    selects = [select(40.0, 40.4, name=name), select(90.0, 90.5, name=name)]
+    stops = [SkillStop(0, 0, evidence(40.0, "技能按钮显示 STOP"))]
+    found = FollowUp(deploys, selects, [release(0, 89.0, 1, 90.5)], [], [], [], stops, [])
+    samples = [SimpleNamespace(time=float(t)) for t in range(10, 120)]
+    finder = _Flying(back=61.0)
+    moves = unit_positions(finder, samples, found, {0})
+    assert [m.before for m in moves] == [40.0, 90.0]
+    assert max(t for t, n in finder.asked if n is None) <= 59.5
 
 
 @pytest.mark.parametrize("seen", [cands(((4, 2), 0.6), ((4, 3), 0.3)), cands(((1, 1), 0.6), ((4, 2), 0.35))])

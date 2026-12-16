@@ -596,8 +596,10 @@ def test_cost_skill_followed_by_a_cost_jump_is_a_release_even_without_a_marker()
     rs = idle(20.0, 26.0)
     (event,) = skill_events([costly_], [select_at(22.1, 22.3)], {0: rs}, costs=COSTS)
     assert (event.ready_start, event.released, event.select, event.unsure) == (None, 22.3, 0, False)
-    oper = compiled([costly_], [select_at(22.1, 22.3)], [event])["copilot"]["opers"][0]
-    assert (oper["skill_usage"], oper["skill_times"]) == (2, 1)
+    # 读不到就绪时刻：条件取上一个动作结束（18 秒的部署），4.1 游戏秒后才放，超过界线，写成择时的技能动作
+    draft = compiled([costly_], [select_at(22.1, 22.3)], [event])
+    assert draft["copilot"]["actions"][1] == {"type": "Skill", "name": "塔露拉", "pre_delay": 4100}
+    assert draft["copilot"]["opers"][0]["skill_usage"] == 0
     # 接连点开两次、一次跳升：只算一次
     twice = [select_at(21.9, 22.0), select_at(22.1, 22.3)]
     assert [e.released for e in skill_events([costly_], twice, {0: rs}, costs=COSTS)] == [22.3]
@@ -692,10 +694,11 @@ def test_each_run_of_the_skill_effect_is_one_release_even_with_no_marker_or_sele
     again = readings(idle(100.2, 103.8), steady(104.0, 117.0, ACTIVE))
     events = skill_events([operator(), operator()], [], {0: first, 1: again})
     draft = compiled([operator(), operator()], [], events)
-    assert draft["copilot"]["opers"][0]["skill_usage"] == 1  # 按两次生效各放了一次填：好了就用
-    # 两次都没看到点开，也可能是技能自己生效：要核对，候选是放了 0、1、2 次分别写出的用法
-    (item,) = items_at(draft, "/opers/0/skill_usage")
-    assert [c["value"] for c in item["candidates"]] == [1, 0, 2]
+    # 两次都读不到就绪时刻，离上一个动作都超过界线：写成择时的技能动作。两次都没看到点开，也可能是技能自己生效：
+    # 每一次都要核对（保留就是放了，删除就是没放）
+    assert [a["type"] for a in draft["copilot"]["actions"]] == ["Deploy", "Deploy", "Skill", "Skill", "SkillDaemon"]
+    assert items_at(draft, "/actions/2") and items_at(draft, "/actions/3")
+    assert draft["copilot"]["opers"][0]["skill_usage"] == 0
 
 
 def test_one_release_is_not_counted_for_two_ready_spans():
@@ -807,7 +810,7 @@ def test_unsure_release_is_not_asked_when_every_possible_count_writes_the_same_u
     assert not items_at(draft, "/opers/0/skill_usage")
 
 
-def test_select_then_effect_after_a_sure_release_is_asked_with_once_and_every_time():
+def test_select_then_effect_after_a_sure_release_is_asked():
     # 点开放过一次（就绪 0.8 秒后点开，即时；标记随即消失）；之后点开一次，头顶开始一段深色标记，但之前没读到就绪：
     # 第二次要核对
     rs = readings(idle(18.0, 20.4), steady(20.4, 21.2), [(21.2, None), (21.4, None)], idle(21.6, 40.0))
@@ -819,8 +822,10 @@ def test_select_then_effect_after_a_sure_release_is_asked_with_once_and_every_ti
         (40.2, True, ReleaseBasis.ACTIVE),
     ]
     draft = compiled([operator()], selects, events)
-    (item,) = items_at(draft, "/opers/0/skill_usage")
-    assert [c["value"] for c in item["candidates"]] == [1, 2]  # 好了就用（放了两次）或 1 次
+    # 第二次读不到就绪时刻，离第一次超过界线：写成择时的技能动作，要核对
+    assert [a["type"] for a in draft["copilot"]["actions"]] == ["Deploy", "Skill", "Skill", "SkillDaemon"]
+    (item,) = items_at(draft, "/actions/2")
+    assert [c["value"] for c in item["candidates"]] == ["keep", "delete"]
     second = next(e for e in draft["unit_events"] if e["kind"] == "skill" and e.get("released") == 40.2)
     assert second["message"].startswith("可能放了技能：点开这名单位以后")
 
@@ -852,7 +857,7 @@ def test_active_span_as_long_as_the_skill_lasts_is_a_release():
     timed = operator((SkillInfo(1, SkillTrigger.MANUAL), SkillInfo(2, SkillTrigger.MANUAL, duration=(10, 10))))
     events = skill_events([timed], [], {0: rs})
     assert [(e.released, e.unsure) for e in events] == [(28.0, True), (80.0, True)]
-    assert items_at(compiled([timed], [], events), "/opers/0/skill_usage")
+    assert items_at(compiled([timed], [], events), "/actions/2")
 
 
 def test_skill_that_cannot_have_recharged_is_not_released_again():
@@ -886,7 +891,7 @@ def test_select_long_after_the_skill_must_have_recharged_without_a_marker_is_ask
         (120.4, 2, True, ReleaseBasis.UNSEEN),
     ]
     draft = compiled([operator(lasting)], selects, events)
-    (item,) = items_at(draft, "/opers/0/skill_usage")
+    (item,) = items_at(draft, "/actions/2")  # 离上一次释放很久，按择时写成技能动作，要核对
     assert "很久没读到" in item["reason"]
     # 按游戏秒量：同样的视频时间、2 倍速时只过了一半，还不够久
     halved = skill_events([operator(lasting)], selects, {0: rs}, game=lambda t: t / 2)
@@ -894,6 +899,24 @@ def test_select_long_after_the_skill_must_have_recharged_without_a_marker_is_ask
     # 技能机制说不准（持续时间不定、例如弹药技能）时不推断
     ammo = (SkillInfo(2, SkillTrigger.MANUAL, recharge=(12.5, 40.0)),)
     assert [e.released for e in skill_events([operator(ammo)], selects, {0: rs})] == [28.0]
+
+
+def test_skill_seen_running_without_a_marker_restarts_the_wait_for_the_next_ready():
+    # 标记一直没画出来的干员：30–55 秒头顶是深色标记（放过一次，拿不准），62 秒点开看了看。离那次释放 32 游戏秒，
+    # 按机制最快要 25+12.5 秒才能又好：不算“早该又好了”，起点不退回 18 秒的部署
+    lasting = (SkillInfo(2, SkillTrigger.MANUAL, duration=(25.0, 25.0), recharge=(12.5, 40.0)),)
+    rs = readings(idle(20.0, 30.0), steady(30.0, 55.0, ACTIVE), idle(55.2, 80.0))
+    events = skill_events([operator(lasting)], [select_at(62.0, 62.4)], {0: rs})
+    assert [(e.released, e.basis) for e in events] == [(30.0, ReleaseBasis.ACTIVE)]
+    # 电弧那样：20–22 秒读到过就绪，之后标记没画出来，50 秒只误读了两下深色标记（算成一次拿不准的释放），100 秒点开。
+    # 只闪两下看不出技能真的生效过，不拿来当起点：从 22 秒的就绪算已经超过 25+40+2，看不出放没放
+    flash = readings(idle(18.0, 20.0), steady(20.0, 22.0), idle(22.2, 50.0), [(50.0, ACTIVE), (51.0, ACTIVE)])
+    flash += idle(51.2, 120.0)
+    later = skill_events([operator(lasting)], [select_at(100.0, 100.4)], {0: flash})
+    assert [(e.released, e.basis) for e in later if e.released is not None] == [
+        (50.0, ReleaseBasis.ACTIVE),
+        (100.4, ReleaseBasis.UNSEEN),
+    ]
 
 
 def test_pressing_stop_while_the_skill_lasts_is_an_early_stop_not_a_release():

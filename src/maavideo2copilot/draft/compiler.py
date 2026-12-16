@@ -744,6 +744,10 @@ def _step(item: _Item, obs: DeploymentObservation) -> Step:
     if isinstance(event, SkillStop):
         select = obs.selects[event.select]
         return Step(select.start, select.end, PREVIOUS)
+    if isinstance(event, SkillEvent) and event.ready_start is None:
+        # 读不到就绪时刻的释放（拿不准的释放、标记没画出来）：条件按撤退的口径取上一个动作结束。宁可写成择时、带上
+        # 执行那一刻的击杀数和费用变化，也不要写成即时、在作者之前提前放出去
+        return Step(obs.selects[event.select].start if event.select is not None else t, t, PREVIOUS)
     if isinstance(event, SkillEvent) and event.select is not None:
         return Step(obs.selects[event.select].start, t, event.ready_start)
     if isinstance(event, DeviceSkill):
@@ -826,7 +830,7 @@ def _timing_json(
         "condition": "available"
         if isinstance(event, DeployEvent)
         else "ready"
-        if isinstance(event, SkillEvent)
+        if isinstance(event, SkillEvent) and event.ready_start is not None
         else "previous",
         "condition_time": _time(clock, t.condition),
         "execute": _time(clock, start),
