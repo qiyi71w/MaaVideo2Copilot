@@ -599,8 +599,10 @@ def analyze(
         end.time,
         base.at,
     )
-    # 点开以后又暂停、面板关上时还在暂停的点选，记下恢复运行的时刻（子弹时间按它判断）
-    found = replace(found, selects=pause_holds(found.selects, [(t, screen) for t, screen, _ in states]))
+    # 点开以后又暂停、面板关上时还在暂停的点选，记下恢复运行的时刻（子弹时间按它判断）。暂停按画面中央的“PAUSE / 暂停中”
+    # 字样认，不按常规机位变暗：暗色地图上变暗会误判成暂停
+    paused = functools.cache(lambda i: reader.pause_text(video.frame(i)))
+    found = replace(found, selects=pause_holds(found.selects, [(s.index, s.time) for s in battle_samples], paused))
     deployments, selects, skill_events = found.deployments, found.selects, found.skill_events
     unread, retreats, departures = found.unread, found.retreats, found.departures
     unsettled = moves.unsettled
@@ -809,17 +811,22 @@ def unit_positions(
     return result
 
 
-def pause_holds(selects: Sequence[UnitSelect], states: Sequence[tuple[float, Screen]]) -> list[UnitSelect]:
-    """给点开以后又暂停、面板关上时还在暂停的点选记下恢复运行的时刻（UnitSelect.hold）。states 是对局内各扫描帧的
-    (视频时间, 画面状态)，暂停已标出（admission.mark_pauses：常规机位变暗、侧视机位读到“暂停中”）。面板最后一张
-    画面或紧接着的下一张是暂停，就算面板关上时还在暂停；恢复运行是这以后第一张常规机位画面（暂停中的拖卡、点选等
-    侧视机位画面不算恢复）。"""
+_HOLD_LIMIT = 300  # 一段暂停最多往后看几张扫描帧（5 fps 下 60 秒）；还没恢复时按看到的最后一帧算
+
+
+def pause_holds(
+    selects: Sequence[UnitSelect], frames: Sequence[tuple[int, float]], paused: Callable[[int], bool]
+) -> list[UnitSelect]:
+    """给点开以后又暂停、面板关上时还在暂停的点选记下恢复运行的时刻（UnitSelect.hold）。frames 是对局内各扫描帧的
+    (帧号, 视频时间)，paused 看这一帧画面中央有没有“PAUSE / 暂停中”字样（暂停中的拖卡、点选也有）。面板最后一张
+    扫描画面或紧接着的下一张有这行字，就算面板关上时还在暂停；恢复运行是这以后第一张没有这行字的画面。"""
     result = []
     for s in selects:
-        inside = [screen for t, screen in states if s.start <= t <= s.end]
-        after = [(t, screen) for t, screen in states if t > s.end]
-        paused = (inside and inside[-1] == Screen.PAUSE) or (after and after[0][1] == Screen.PAUSE)
-        hold = next((t for t, screen in after if screen == Screen.BATTLE), None) if paused else None
+        inside = [i for i, t in frames if s.start <= t <= s.end]
+        after = [(i, t) for i, t in frames if t > s.end][:_HOLD_LIMIT]
+        hold = None
+        if after and ((inside and paused(inside[-1])) or paused(after[0][0])):
+            hold = next((t for i, t in after if not paused(i)), after[-1][1])
         result.append(replace(s, hold=hold))
     return result
 

@@ -9,7 +9,6 @@ from test_summon_flow import choose, deploy_event, draft_of, finalize, rejected
 
 from maavideo2copilot.analyze.pipeline import pause_holds
 from maavideo2copilot.analyze.report import render_report
-from maavideo2copilot.analyze.screen import Screen
 from maavideo2copilot.draft.format import ACTION
 from maavideo2copilot.observation import (
     GameClock,
@@ -174,11 +173,16 @@ def test_report_shows_why_and_where_the_bullet_time_is_written():
     assert 'href="#a3"' in page and "子弹时间里" in page
 
 
-def test_pause_hold_is_the_first_running_frame_after_the_panel_closes_in_a_pause():
-    states = [(30.0, Screen.BATTLE_SIDE), (30.2, Screen.PAUSE), (30.4, Screen.PAUSE), (30.6, Screen.BATTLE_SIDE)]
-    states += [(30.8, Screen.PAUSE), (31.0, Screen.BATTLE), (31.2, Screen.BATTLE)]
-    paused, quick = pause_holds([opened(30.0, 30.2), opened(31.0, 31.0)], states)
-    assert paused.hold == 31.0 and quick.hold is None
+def test_pause_hold_runs_until_the_pause_text_is_gone():
+    # 帧号 0–9 对应 30.0–31.8 秒；1–4 帧有“暂停中”字样（4 帧是暂停中的拖卡），5 帧起恢复运行
+    frames = [(k, round(30.0 + 0.2 * k, 1)) for k in range(10)]
+    shown = {1, 2, 3, 4, 8}
+    selects = [opened(30.0, 30.2), opened(31.0, 31.2), opened(31.4, 31.4)]
+    held, running, later = pause_holds(selects, frames, lambda i: i in shown)
+    assert held.hold == 31.0
+    # 面板关上以后、下一次暂停以前恢复运行过的点选，不算还在暂停；后来又暂停的那一次另算
+    assert running.hold is None
+    assert later.hold == 31.8
 
 
 # ---- 定稿 ----
