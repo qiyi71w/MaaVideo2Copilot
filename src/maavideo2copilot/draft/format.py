@@ -128,6 +128,30 @@ class TimeJSON(TypedDict):
     game_time_error: float | None  # 同 UnitEventJSON
 
 
+class AnchorJSON(TypedDict):
+    """择时动作的时机条件：kills 或 cost_changes 写进作业的值，以及画面上达成它的时刻。"""
+
+    field: Literal["kills", "cost_changes"]
+    value: int
+    time: TimeJSON
+
+
+class ActionTimingJSON(TypedDict):
+    """部署、技能和撤退动作的即时与择时判断，供报告显示（时机条件本身写在动作里）。"""
+
+    # 条件满足的依据：available 待部署区那张卡变为可部署，ready 头顶出现技能就绪标记，previous 上一个动作结束
+    condition: Literal["available", "ready", "previous"]
+    condition_time: TimeJSON  # 条件满足的时刻：早于上一个动作结束时取上一个动作结束
+    execute: TimeJSON  # 执行的时刻：拿起卡、点开单位
+    previous: TimeJSON  # 上一个动作结束的时刻
+    delay: float  # 条件满足到执行的游戏秒数
+    timed: bool  # 择时动作：延迟超过界线
+    anchor: AnchorJSON | None  # 择时动作的击杀数或费用变化条件；没有可用的锚点时为 null
+    pre_delay: int | None  # 择时动作的前置延时（毫秒）
+    clock_error: float | None  # 这段时间落在变速分界附近时游戏时钟可能差的秒数，其余为 null
+    evidence: list[EvidenceJSON]  # 条件满足时刻和执行时刻的画面
+
+
 class ClockSegmentJSON(TypedDict):
     """视频剪辑时中途变过速、分段换算时的一段。"""
 
@@ -172,5 +196,7 @@ class DraftJSON(TypedDict):
     unit_events: list[UnitEventJSON]  # 点选和技能事件
     departures: list[DepartureJSON]  # 离场列表
     retreat_units: list[RetreatUnitJSON]  # 撤退动作撤下的部署
+    skill_stops: list[str]  # 提前结束技能的技能动作（/actions/N）：不算一次释放
+    action_timing: list[ActionTimingJSON | None]  # 每个动作的即时与择时判断，下标同 evidence；不判断的动作为 None
     action_times: list[TimeJSON]  # 每个动作的时刻，下标同 evidence
     game_clock: GameClockJSON | None  # 游戏时钟的核对结果；没有游戏时钟时为 None

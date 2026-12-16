@@ -415,3 +415,34 @@ def test_camera_move_hint_shows_its_position_and_frames(tmp_path):
     assert hid not in page.anchors["a2"]
     # 提示区的导语不再说提示不用处理：镜头移动的提示要在作业里补动作
     assert "提示不用处理" not in html and "要在定稿后的作业里补上移动镜头动作" in html
+
+
+def test_timed_action_shows_its_wait_condition_and_both_frames(tmp_path):
+    from dataclasses import replace
+
+    from test_draft_compiler import compile_, evidence, observe
+    from test_instant_timed import select, timed_deploy
+
+    from maavideo2copilot.observation import SkillStop
+
+    deploy = timed_deploy(30.0, "塔露拉", drag=29.5, available=20.0)
+    deploy = replace(deploy, evidence=(*evidence(20.0, "卡片可部署"), *evidence(29.5, "开始拖卡"), *evidence(30.0)))
+    later = timed_deploy(40.0, "冻河", drag=39.8, available=39.5, location=(2, 2))
+    obs = replace(
+        observe([deploy, later]),
+        kills=((12.0, 0), (28.8, 4)),
+        selects=(select(50.0, 50.4),),
+        skill_stops=(SkillStop(0, 0, evidence(50.0, "技能按钮显示 STOP")),),
+    )
+    page = render(tmp_path, compile_(obs))
+    timed = page.text["a1"]
+    assert "择时" in timed and "卡片可部署以后等了 9.5 游戏秒" in timed
+    assert "击杀数达到 4" in timed and "pre_delay 700 毫秒" in timed
+    # 条件满足和执行两个时刻的画面放在择时说明里，动作的证据图不再重复
+    assert [unquote(src) for src in page.images["a1"]] == [
+        "evidence/0020.0.png",
+        "evidence/0029.5.png",
+        "evidence/0030.0.png",
+    ]
+    assert "即时：卡片可部署后 0.3 游戏秒执行" in page.text["a2"]
+    assert "提前结束技能 塔露拉" in page.text["a3"]

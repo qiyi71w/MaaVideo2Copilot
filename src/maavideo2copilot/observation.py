@@ -73,7 +73,8 @@ class SkillTrigger(StrEnum):
 
 @dataclass(frozen=True)
 class SkillInfo:
-    """干员的一个技能：几技能、触发方式、会不会直接给部署费用、最多充能几次。"""
+    """干员的一个技能：几技能、触发方式、会不会直接给部署费用、最多充能几次，以及技能机制（见 resources.Skill）：
+    持续的游戏秒数、技力回满要的游戏秒数（都是区间，说不准时为 None）、放过以后会不会自己再次生效。"""
 
     number: int
     trigger: SkillTrigger
@@ -82,6 +83,9 @@ class SkillInfo:
     passive_effect: bool = (
         False  # 手动技能也带着不开技能就生效的效果（说明里的“被动：”、换召唤物），带哪个技能会影响执行
     )
+    duration: tuple[float, float] | None = None
+    recharge: tuple[float, float] | None = None
+    reactivates: bool = False
 
 
 class UnitKind(StrEnum):
@@ -176,6 +180,12 @@ class DeployEvent:
     # 部署识别出的干员（各形态）可能带的技能，按几技能排列；召唤物、关卡装置和没读出名字的部署为空
     skills: tuple[SkillInfo, ...] = ()
     doubts: frozenset[Doubt] = field(default_factory=frozenset)  # 有 UNCONFIRMED 标记时：没有确认的原因
+    # 作者拿起卡的时刻：这次拖卡的侧视机位第一次出现的视频时间（找不到拖卡开头时取骤降前最后一次读数）。择时动作的
+    # 执行时刻
+    drag_start: float | None = None
+    # 待部署区里这张卡在画面上变为可部署（费用读数够、卡片不在冷却）的视频时间：择时判断里部署的“条件满足”时刻。
+    # 看不出来（例如再部署时读不出卡片冷却）时为 None
+    available: float | None = None
 
     def __post_init__(self):
         if not self.evidence:
@@ -339,6 +349,8 @@ class UnitSelect:
     skill: tuple[Candidate[int], ...]  # 面板上读到的几技能（只对干员有意义）
     direction: Direction | None  # 攻击范围高亮给出的朝向；分不出或没有可比的范围时为 None
     evidence: tuple[Evidence, ...]
+    # 面板上技能按钮显示 STOP：技能正在持续、按下就提前结束（见 screen.ScreenReader.skill_stop）
+    stop: bool = False
 
 
 class ReleaseBasis(StrEnum):
@@ -429,6 +441,39 @@ class Departure:
 
 
 @dataclass(frozen=True)
+class SkillStop:
+    """提前结束技能：技能持续期间作者点开这名单位，面板上技能按钮显示 STOP，按下以后技能结束。写一个技能动作，
+    不算一次释放，不改变技能用法。"""
+
+    deploy: int  # 这名单位的部署（deployments 的下标）
+    select: int  # 那次点选（selects 的下标）；执行时刻是点选开始，结束时刻是面板消失
+    evidence: tuple[Evidence, ...]
+
+
+@dataclass(frozen=True)
+class UnitMove:
+    """自己移动的单位（技能、天赋说明里写着移动至别处，例如凯尔希·思衡托、予愿安洁莉娜）在按名字写的技能或撤退之前
+    已经不在部署的格子上：草稿在那个动作之前写一个设置单位坐标动作，把 MAA 登记的格子改成当前格子。
+    location 是常规机位检测框给出的当前格子；拿不准时有几个候选（含部署格），草稿列为待确认项。"""
+
+    deploy: int
+    before: float  # 紧接着的按名字的动作的执行时刻（视频时间）：设置单位坐标写在它前面
+    location: tuple[Candidate[tuple[int, int]], ...]
+    evidence: tuple[Evidence, ...]
+
+
+@dataclass(frozen=True)
+class DeviceSkill:
+    """点开预先摆在地图上的关卡装置放了技能（MAA 只能按格子操作预置装置）：草稿写一个按格子的技能动作。依据是
+    点开前装置头顶有技能就绪标记、点开以后标记消失或换成技能生效的标记。"""
+
+    select: int  # 那次点选（selects 的下标）
+    name: str  # 装置的名字
+    location: tuple[int, int]
+    evidence: tuple[Evidence, ...]
+
+
+@dataclass(frozen=True)
 class DeploymentObservation:
     source: Source
     battle: TimeSpan  # 对局的视频时间段
@@ -450,3 +495,9 @@ class DeploymentObservation:
     departures: tuple[Departure, ...] = ()  # 离场列表：撤退以外的离场，按时间排列
     # 游戏时钟（只进草稿的证据和报告，不写进作业）；没有时报告只显示视频时间
     game_clock: GameClock | None = None
+    skill_stops: tuple[SkillStop, ...] = ()  # 提前结束技能，按时间排列
+    unit_moves: tuple[UnitMove, ...] = ()  # 自己移动的单位在按名字的动作之前的当前格子
+    device_skills: tuple[DeviceSkill, ...] = ()  # 点开预置装置放的技能
+    # 对局里扫描帧上的击杀数和费用读数（视频时间, 读数），按时间排列：择时动作的时机条件按它们选锚点
+    kills: tuple[tuple[float, int], ...] = ()
+    costs: tuple[tuple[float, int], ...] = ()

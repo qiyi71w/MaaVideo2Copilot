@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from maavideo2copilot.draft.finalize import locate
-from maavideo2copilot.draft.protocol import CopilotProtocol, is_int
+from maavideo2copilot.draft.protocol import CopilotProtocol, action_type, is_int
 from maavideo2copilot.evaluate.compare import InvalidReference, check_reference, operator_entries
 from maavideo2copilot.resources import Resources, UnknownOperator
 
@@ -35,6 +35,14 @@ class Correction:
 
 
 @dataclass(frozen=True)
+class StopNote:
+    """提前结束技能的标注：人写作业（应用标签更正后）第 action 个动作是按 STOP 提前结束技能的技能动作，不是一次释放。"""
+
+    action: int
+    reason: str
+
+
+@dataclass(frozen=True)
 class Sample:
     id: str
     video: str  # 视频根目录下的相对路径，或者绝对路径
@@ -44,11 +52,17 @@ class Sample:
     part: int
     notes: str
     corrections: tuple[Correction, ...]
+    stops: tuple[StopNote, ...] = ()
 
     @property
     def unverifiable(self) -> frozenset[str]:
         """标签更正写了 null 的位置：部署的格子或朝向在画面上无法唯一认定，评估不比较（见 compare.reference_deploys）。"""
         return frozenset(c.pointer for c in self.corrections if c.value is None)
+
+    @property
+    def skill_stops(self) -> frozenset[int]:
+        """人写作业里表示提前结束技能的技能动作的下标（见 compare.compare 的 stops）。"""
+        return frozenset(s.action for s in self.stops)
 
 
 @dataclass(frozen=True)
@@ -95,6 +109,19 @@ def _corrections(item: dict[str, Any], where: str) -> tuple[Correction, ...]:
     return tuple(result)
 
 
+def _stops(item: dict[str, Any], where: str) -> tuple[StopNote, ...]:
+    raw = item.get("skill_stops", [])
+    if not isinstance(raw, list):
+        raise ManifestError(f"{where} 的 skill_stops 必须是列表")
+    result = []
+    for n, s in enumerate(raw, 1):
+        at = f"{where} 的第 {n} 条提前结束技能标注"
+        if not isinstance(s, dict) or not is_int(s.get("action")) or s["action"] < 0:
+            raise ManifestError(f"{at} 必须是含 action（人写作业动作的下标，从 0 数）和 reason 的对象")
+        result.append(StopNote(s["action"], _text(s, "reason", at)))
+    return tuple(result)
+
+
 def _sample(item: Any, n: int) -> Sample:
     where = f"第 {n} 个样本"
     if not isinstance(item, dict):
@@ -115,6 +142,7 @@ def _sample(item: Any, n: int) -> Sample:
         part=_positive(item, "part", where),
         notes=_text(item, "notes", where),
         corrections=_corrections(item, where),
+        stops=_stops(item, where),
     )
 
 
@@ -228,6 +256,10 @@ def prepare(
             check_reference(reference, protocol, names, no_skills, sample.unverifiable)
         except InvalidReference as e:
             raise ManifestError(f"样本 {sample.id} 的人写作业不能用来比较：{e}") from None
+        actions = reference.get("actions", [])
+        for s in sample.stops:
+            if not (s.action < len(actions) and action_type(actions[s.action], protocol) == "Skill"):
+                raise ManifestError(f"样本 {sample.id} 的提前结束技能标注指向的 /actions/{s.action} 不是技能动作")
         symmetric_names = frozenset(symmetric({"opers": list(operator_entries(reference).values())}))
         triggered = self_triggered(reference)
         cases.append(Case(sample, video, reference, names, no_skills, symmetric_names, triggered))

@@ -18,6 +18,8 @@ from maavideo2copilot.draft.format import (
     KEEP,
     NONE_MISSING,
     REVIEW,
+    ActionTimingJSON,
+    AnchorJSON,
     CandidateJSON,
     DepartureJSON,
     DraftJSON,
@@ -30,12 +32,14 @@ from maavideo2copilot.draft.format import (
     TimeJSON,
     UnitEventJSON,
 )
+from maavideo2copilot.draft.timing import PREVIOUS, Step, Timing, plan, step_rates
 from maavideo2copilot.draft.usage import release_effect, same_release, usage_for
 from maavideo2copilot.observation import (
     CameraMove,
     Candidate,
     DeployEvent,
     DeploymentObservation,
+    DeviceSkill,
     Direction,
     Doubt,
     Evidence,
@@ -46,14 +50,16 @@ from maavideo2copilot.observation import (
     ReleaseBasis,
     Retreat,
     SkillEvent,
+    SkillStop,
     SkillTrigger,
     Source,
     UnitKind,
 )
 
 T = TypeVar("T")
-# 动作序列的一项：(视频时间, 先后次序, 动作, 证据, 部署事件或撤退；其他动作为 None)
-_Item = tuple[float, int, dict[str, Any], tuple[Evidence, ...], DeployEvent | Retreat | None]
+# 动作序列的一项：(排序时刻, 先后次序, 动作, 证据, 对象)。对象是部署事件、撤退、技能事件、提前结束技能、装置技能、
+# 技能用法（_Usage）或设置单位坐标（_Move）；倍速为 None
+_Item = tuple[float, int, dict[str, Any], tuple[Evidence, ...], Any]
 
 
 @dataclass(frozen=True)
@@ -155,6 +161,10 @@ VIEW_MOVING_REASON = (
 CAMERA_MOVE_HINT = (
     "工具不写移动镜头动作：定稿以后，在作业的这个位置补一个移动镜头动作（MoveCamera），否则 MAA 仍按移动前的视角"
     "点格子，之后按格子写的动作都会点错位置。"
+)
+UNIT_MOVE_REASON = (
+    "这名单位部署后会自己移动，MAA 按名字找它时用的是登记的格子：这里先把登记的格子改成它现在所在的格子。"
+    "候选含它登记的格子（部署格或上一次改过的格子），按视频选作者点开它时它所在的格子"
 )
 
 
@@ -304,18 +314,26 @@ def compile_draft(
         "/stage_name", stage.candidates, stage.evidence, thresholds.other, stage.doubts, notes=stage.notes
     )
 
-    # 动作序列：(视频时间, 先后次序, 动作, 证据, 部署或撤退)。同一时刻部署在撤退之前，撤退在倍速切换之前。
-    timeline: list[_Item] = []
-    for event in obs.deployments:
-        timeline.append((event.video_time, 0, {"type": "Deploy"}, event.evidence, event))
-    for retreat in obs.retreats:
-        timeline.append((retreat.video_time, 1, {"type": "Retreat"}, retreat.evidence, retreat))
-    for toggle in obs.speed_toggles:
-        timeline.append((toggle.video_time, 2, {"type": "SpeedUp"}, toggle.evidence, None))
-    timeline.sort(key=lambda item: item[:2])
+    # 动作序列：(排序时刻, 先后次序, 动作, 证据, 对象)。部署按放下的时刻，撤退和技能按面板消失的时刻排；同一时刻部署
+    # 在撤退和技能之前，倍速切换在最后；设置单位坐标排在它修正的那个按名字的动作之前（见 _sequence）。
+    base: list[_Item] = [(e.video_time, 0, {"type": "Deploy"}, e.evidence, e) for e in obs.deployments]
+    base += [(r.video_time, 1, {"type": "Retreat"}, r.evidence, r) for r in obs.retreats]
+    base += [(obs.selects[s.select].end, 1, {"type": "Skill"}, s.evidence, s) for s in obs.skill_stops]
+    base += [
+        (obs.selects[s.select].end, 1, {"type": "Skill", "location": list(s.location)}, s.evidence, s)
+        for s in obs.device_skills
+    ]
+    base += [(t.video_time, 2, {"type": "SpeedUp"}, t.evidence, None) for t in obs.speed_toggles]
+    opening: list[_Item] = []
     if obs.initial_speed.speed == 2:
-        timeline.insert(0, (obs.battle.start, 0, {"type": "SpeedUp"}, obs.initial_speed.evidence, None))
+        opening.append((obs.battle.start, 0, {"type": "SpeedUp"}, obs.initial_speed.evidence, None))
         b.operation("/actions/0", OPENING_SPEED_REASON, obs.initial_speed.evidence)
+    # 技能动作：先把可写的释放都放进去判断即时还是择时，再按技能用法的规则（_skill_plan）定下写哪几次
+    candidates = _candidate_releases(obs)
+    probe = _sequence(opening, [*base, *(r for rs in candidates.values() for r in rs)], {}, {})
+    releases, usages, plans = _skill_plan(candidates, probe, _timings(probe, obs))
+    unplaced = _sequence(opening, [*base, *releases], {}, usages)
+    timeline = _sequence(opening, [*base, *releases], _unit_moves(obs, unplaced, thresholds.location), usages)
 
     actions: list[dict[str, Any]] = []
     evidence: list[list[EvidenceJSON]] = []
@@ -327,13 +345,14 @@ def compile_draft(
     unit_names = {u.name for u in obs.units}
     position: dict[int, int] = {}  # 部署事件（id）-> 它的动作下标
     retreat_units: list[RetreatUnitJSON] = []
+    stops: list[str] = []
     blocked, left_at = _occupancy(obs)
     index_of = {id(e): d for d, e in enumerate(obs.deployments)}
     for index, (_, _, action, items, event) in enumerate(timeline):
         actions.append(action)
         evidence.append(_evidence(items))
         unit_kinds.append(None)
-        if event is None:
+        if event is None or isinstance(event, DeviceSkill):
             continue
         where = f"/actions/{index}"
         if isinstance(event, Retreat):
@@ -342,6 +361,27 @@ def compile_draft(
             )
             if at is not None:
                 retreat_units.append({"retreat": where, "unit": f"/actions/{at}"})
+            continue
+        if not isinstance(event, DeployEvent):
+            # 按名字写的技能、提前结束技能、技能用法、设置单位坐标：名字（同名冲突时连同职业 role）跟着这名干员的部署动作
+            target = actions[position[id(obs.deployments[event.deploy])]]
+            action["name"] = target.get("name")
+            if "role" in target:
+                action["role"] = target["role"]
+            if isinstance(event, SkillStop):
+                stops.append(where)
+            elif isinstance(event, _Usage):
+                action.update(event.fields())
+            elif isinstance(event, _Move):
+                extra = (event.registered,) if event.registered is not None else ()
+                action["location"] = b.field(
+                    f"{where}/location",
+                    event.location,
+                    event.evidence,
+                    thresholds.location,
+                    extra_values=extra,
+                    notes=(UNIT_MOVE_REASON,),
+                )
             continue
         d = index_of[id(event)]
         if Flag.NOT_IN_ROSTER in event.flags:
@@ -463,9 +503,10 @@ def compile_draft(
             SkillTrigger.AUTO,
             SkillTrigger.PASSIVE,
         )
+        # 有择时释放的干员干员表里一定写不自动（释放写在技能动作里），拿不准的释放在动作时间线的技能事件里说明
         doubts = (
             []
-            if not_pressed or alike
+            if not_pressed or alike or name in plans
             else [
                 *([SKILL_UNREAD_REASON] if unread else []),
                 *(
@@ -496,8 +537,9 @@ def compile_draft(
             # 没有技能的干员：几技能和技能用法都写 0（协议的默认值），不列待确认项
             opers.append({"name": name, "skill": 0, "skill_usage": 0, GENERATED: True})
             continue
-        # 每次释放都按即时处理（draft.usage.usage_for）；自动触发的技能没有就绪标记，也算没放过：MAA 不用去点它
-        usage, times = written
+        # 每次释放都按即时处理（draft.usage.usage_for）；自动触发的技能没有就绪标记，也算没放过：MAA 不用去点它。
+        # 有择时释放的干员（plans）设为不自动，由技能动作和技能用法动作释放
+        usage, times = (0, None) if name in plans else written
         entry: dict[str, Any] = {"name": name, "skill": skill, "skill_usage": usage}
         if times is not None:
             entry["skill_times"] = times
@@ -509,9 +551,15 @@ def compile_draft(
             b.add(f"/opers/{i}/skill_usage", FIELD, reason, choices, event.evidence)
         opers.append({**entry, GENERATED: True})
 
+    timings = _timings(timeline, obs)
+    for action, timing in zip(actions, timings, strict=True):
+        if timing is not None:
+            action.update(timing.fields())
+    action_timing = [_timing_json(obs, timeline, k, t) for k, t in enumerate(timings)]
     actions.append({"type": "SkillDaemon"})
     evidence.append(_evidence((obs.battle_end,)))
     unit_kinds.append(None)
+    action_timing.append(None)
 
     title = " ".join(str(part) for part in (stage_name, "、".join(first_deploy)) if part)
     return {
@@ -541,6 +589,8 @@ def compile_draft(
         "unit_events": _unit_events(obs, timeline, position, actions),
         "departures": _departures(obs, timeline, position),
         "retreat_units": retreat_units,
+        "skill_stops": stops,
+        "action_timing": action_timing,
         "action_times": [
             _time(obs.game_clock, t) for t in (*(item[0] for item in timeline), obs.battle_end.video_time)
         ],
@@ -583,8 +633,171 @@ def _game_clock(game: GameClock | None) -> GameClockJSON | None:
     }
 
 
+@dataclass(frozen=True)
+class _Usage:
+    """技能用法动作：最后一次择时释放之后还有即时释放时，紧接着那次技能动作（after）把技能用法改回好了就用。"""
+
+    deploy: int
+    after: SkillEvent
+    usage: int
+    times: int | None
+
+    def fields(self) -> dict[str, int]:
+        return {"skill_usage": self.usage, **({"skill_times": self.times} if self.times is not None else {})}
+
+
+@dataclass(frozen=True)
+class _Move:
+    """设置单位坐标动作：自己移动的单位当前所在的格子和 MAA 登记的格子（registered，部署格或上一次改过的格子）不同，
+    或者看不准当前格子。"""
+
+    deploy: int
+    location: tuple[Candidate[tuple[int, int]], ...]
+    registered: tuple[int, int] | None
+    evidence: tuple[Evidence, ...]
+
+
+def _candidate_releases(obs: DeploymentObservation) -> dict[str, list[_Item]]:
+    """可以写成技能动作的释放，按干员名分组：手动触发的技能看到了释放（拿不准放没放的那几次不算）。"""
+    result: dict[str, list[_Item]] = {}
+    for e in obs.skill_events:
+        if e.trigger != SkillTrigger.MANUAL or e.released is None or e.unsure:
+            continue
+        deploy = obs.deployments[e.deploy]
+        if not deploy.name or (deploy.kind and _ranked(deploy.kind)[0].value != UnitKind.OPERATOR):
+            continue
+        items = (*obs.selects[e.select].evidence, *e.evidence) if e.select is not None else e.evidence
+        result.setdefault(_ranked(deploy.name)[0].value, []).append((e.released, 1, {"type": "Skill"}, items, e))
+    return result
+
+
+def _skill_plan(
+    candidates: dict[str, list[_Item]], probe: list[_Item], timings: list[Timing | None]
+) -> tuple[list[_Item], dict[int, _Item], set[str]]:
+    """按技能用法的规则定下要写的技能动作（docs/draft.md 的“技能与技能用法”）。probe 是放进了全部可写释放的动作
+    序列，timings 是它的即时与择时判断。有择时释放的干员，写到最后一次择时释放为止的每次释放；之后还有释放时，
+    紧接着那次技能动作写技能用法动作。返回（技能动作，技能事件（id）-> 紧跟其后的技能用法动作，有择时释放的干员名）。"""
+    timed = {id(item[4]) for item, t in zip(probe, timings, strict=True) if t is not None and t.timed}
+    releases: list[_Item] = []
+    usages: dict[int, _Item] = {}
+    plans: set[str] = set()
+    for name, items in candidates.items():
+        marks = [k for k, item in enumerate(items) if id(item[4]) in timed]
+        if not marks:
+            continue
+        plans.add(name)
+        last = items[marks[-1]]
+        releases += items[: marks[-1] + 1]
+        rest = len(items) - marks[-1] - 1
+        if rest:
+            usage = _Usage(last[4].deploy, last[4], *usage_for(rest))
+            usages[id(last[4])] = (last[0], 1, {"type": "SkillUsage"}, last[3], usage)
+    return releases, usages, plans
+
+
+def _sequence(
+    opening: list[_Item], items: list[_Item], before: dict[int, _Item], after: dict[int, _Item]
+) -> list[_Item]:
+    """排好的动作序列：开局补的倍速在最前，其余按（排序时刻, 先后次序）排；before、after 是按对象（id）插在它紧前、
+    紧后的动作（设置单位坐标、技能用法）。"""
+    result = list(opening)
+    for item in sorted(items, key=lambda i: i[:2]):
+        if id(item[4]) in before:
+            result.append(before[id(item[4])])
+        result.append(item)
+        if id(item[4]) in after:
+            result.append(after[id(item[4])])
+    return result
+
+
+def _step(item: _Item, obs: DeploymentObservation) -> Step:
+    """动作序列里一项的执行、结束和条件满足时刻（见 draft.timing.Step）。"""
+    t, _, _, _, event = item
+    if isinstance(event, DeployEvent):
+        return Step(event.drag_start if event.drag_start is not None else t, t, event.available)
+    if isinstance(event, Retreat):
+        return Step(obs.selects[event.select].start if event.select is not None else t, t, PREVIOUS)
+    if isinstance(event, SkillStop):
+        select = obs.selects[event.select]
+        return Step(select.start, select.end, PREVIOUS)
+    if isinstance(event, SkillEvent) and event.select is not None:
+        return Step(obs.selects[event.select].start, t, event.ready_start)
+    if isinstance(event, DeviceSkill):
+        select = obs.selects[event.select]
+        return Step(select.start, select.end, None)
+    if isinstance(event, _Move | _Usage):
+        return Step(t, -math.inf, None)  # MAA 随上一个动作立即执行，不算“上一个动作结束”
+    return Step(t, t, None)
+
+
+def _timings(timeline: list[_Item], obs: DeploymentObservation) -> list[Timing | None]:
+    steps = [_step(item, obs) for item in timeline]
+    rates = step_rates([item[2]["type"] for item in timeline])
+    return plan(steps, obs.battle.start, obs.game_clock, obs.kills, obs.costs, rates)
+
+
+def _unit_moves(obs: DeploymentObservation, timeline: list[_Item], threshold: Threshold) -> dict[int, _Item]:
+    """自己移动的单位在按名字的动作（技能、提前结束技能、撤退）以前要写的设置单位坐标动作：对象（id）-> 动作。
+    当前格子（UnitMove）和 MAA 登记的格子相同、又拿得准（threshold 是格子的待确认阈值）时不写。"""
+    seen = {(m.deploy, m.before): m for m in obs.unit_moves}
+    registered: dict[int, tuple[int, int] | None] = {}
+    result: dict[int, _Item] = {}
+    for item in timeline:
+        event = item[4]
+        if isinstance(event, DeployEvent):
+            registered[id(event)] = _ranked(event.location)[0].value if event.location else None
+            continue
+        if not isinstance(event, SkillEvent | SkillStop | Retreat) or event.deploy is None:
+            continue
+        move = seen.get((event.deploy, _step(item, obs).start))
+        if move is None or not move.location:
+            continue
+        key = id(obs.deployments[event.deploy])
+        top = _ranked(move.location)[0].value
+        if top == registered.get(key) and not uncertainty(move.location, threshold):
+            continue
+        action = _Move(event.deploy, move.location, registered.get(key), move.evidence)
+        result[id(event)] = (item[0], item[1], {"type": "SetUnitLocation"}, move.evidence, action)
+        registered[key] = top
+    return result
+
+
+def _timing_json(
+    obs: DeploymentObservation, timeline: list[_Item], k: int, t: Timing | None
+) -> ActionTimingJSON | None:
+    """第 k 个动作的即时与择时判断（报告用）；证据取这个动作和上一个动作的证据里离条件满足、执行最近的画面。"""
+    if t is None:
+        return None
+    item = timeline[k]
+    event = item[4]
+    start = _step(item, obs).start
+    clock = obs.game_clock
+    pool = [*item[3], *(timeline[k - 1][3] if k else ())]
+    picked = dict.fromkeys(min(pool, key=lambda e: abs(e.video_time - when)) for when in (t.condition, start) if pool)
+    anchor: AnchorJSON | None = None
+    if t.anchor is not None:
+        field = "kills" if t.anchor.field == "kills" else "cost_changes"
+        anchor = {"field": field, "value": t.anchor.value, "time": _time(clock, t.anchor.time)}
+    return {
+        "condition": "available"
+        if isinstance(event, DeployEvent)
+        else "ready"
+        if isinstance(event, SkillEvent)
+        else "previous",
+        "condition_time": _time(clock, t.condition),
+        "execute": _time(clock, start),
+        "previous": _time(clock, t.previous),
+        "delay": t.delay,
+        "timed": t.timed,
+        "anchor": anchor,
+        "pre_delay": t.pre_delay,
+        "clock_error": t.error,
+        "evidence": _evidence(tuple(picked)),
+    }
+
+
 def _all_hints(
-    timeline: list[tuple[float, int, dict[str, Any], tuple[Evidence, ...], DeployEvent | None]],
+    timeline: list[_Item],
     actions: list[dict[str, Any]],
     unit_kinds: list[str | None],
     unsure_at: set[int],
@@ -594,7 +807,7 @@ def _all_hints(
     placed: list[tuple[int, int, HintJSON]] = []
     for move in obs.camera_moves:
         position = sum(1 for item in timeline if item[0] <= move.start)
-        deploys_after = any(item[4] is not None for item in timeline[position:])
+        deploys_after = any(isinstance(item[4], DeployEvent | Retreat) for item in timeline[position:])
         placed.append((position, 0, _camera_hint(position, move, deploys_after)))
     for hint in _hints(timeline, actions, unit_kinds, unsure_at, obs.roster):
         placed.append((int(hint["pointer"].rsplit("/", 1)[1]), 1, hint))
@@ -820,6 +1033,7 @@ def _unit_events(
 
     used = {e.select for e in obs.skill_events if e.select is not None}
     used |= {r.select for r in obs.retreats if r.select is not None}
+    used |= {s.select for s in (*obs.skill_stops, *obs.device_skills)}
     rows: list[tuple[float, UnitEventJSON]] = []
     for k, s in enumerate(obs.selects):
         if k in used:

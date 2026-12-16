@@ -1,0 +1,184 @@
+"""即时与择时：动作序列里每个部署、技能和撤退动作从“条件满足”到“执行”的延迟（游戏秒），不超过界线的是即时动作，
+超过的写成择时动作。规则见 docs/draft.md 的“即时与择时”。
+
+- 条件满足的时刻以画面为准（由调用方给出）：部署是待部署区那张卡变为可部署，技能是头顶的技能就绪标记出现，撤退和
+  提前结束技能是上一个动作结束。MAA 一个动作执行完才看下一个，所以条件满足早于上一个动作结束时按上一个动作结束算。
+- 择时动作的时机条件只用现有协议字段（ADR-0002）：先用击杀数（kills）或费用变化（cost_changes）定到执行前最近的一处，
+  再用前置延时（pre_delay，现实毫秒）补足。锚点只取上一个动作结束以后才达成的：之前就达成的条件 MAA 一看就满足。
+  cost_changes 以上一个动作结束时的费用为基准。一个锚点都没有时，从上一个动作结束算起全部用 pre_delay。
+- pre_delay 按 MAA 执行到这一步时游戏时钟相对现实时间的比例换算：1 倍速 1、2 倍速 2，前一个动作是子弹时间时按慢放
+  （约 1/5 速）。
+- 游戏时钟在变速分界附近说不准（GameClock.unsure）时，量出的延迟离界线不到误差秒数的，不拿延迟判断：有锚点就按择时
+  写（锚点是画面上的读数，不受时钟误差影响），没有锚点就按即时处理。
+"""
+
+from collections.abc import Sequence
+from dataclasses import dataclass
+
+from maavideo2copilot.observation import GameClock
+
+# 即时和择时的界线（游戏秒）：延迟不超过它的是即时动作。在校准集上定（见 docs/draft.md）。
+BOUNDARY = 1.0
+SLOW_RATE = 0.2  # 子弹时间（点开场上单位以后的慢放）里游戏时钟相对现实时间的比例：MAA 写的约 1/5 速
+MAX_ANCHOR_COST = 99  # MAA 只在费用是两位数时读得准，更高的费用不拿来当锚点
+
+KILLS = "kills"
+COST_CHANGES = "cost_changes"
+PRE_DELAY = "pre_delay"
+
+
+@dataclass(frozen=True)
+class Step:
+    """动作序列里的一步。start、end 是执行（作者开始操作）和结束的视频时间；condition 是条件满足的视频时间，撤退这类
+    “上一个动作结束”的条件给 PREVIOUS。condition 为 None 时不量延迟，按即时处理：倍速、设置单位坐标这类动作，以及
+    看不出条件满足时刻的部署、技能。每一步的结束都是下一步的“上一个动作结束”。"""
+
+    start: float
+    end: float
+    condition: float | None
+
+
+PREVIOUS = float("-inf")  # Step.condition 的取值：条件就是上一个动作结束
+
+
+@dataclass(frozen=True)
+class Anchor:
+    """时机条件：field 是 KILLS 或 COST_CHANGES，value 是写进作业的值，time 是画面上达成的视频时间。"""
+
+    field: str
+    value: int
+    time: float
+
+
+@dataclass(frozen=True)
+class Timing:
+    """一步的即时与择时判断。previous 是上一个动作结束的视频时间，condition 是条件满足（不早于 previous）的视频时间，
+    delay 是 condition 到执行的游戏秒数；timed 为真时写 anchor 和 pre_delay（毫秒，没有补足的时间时为 None）。error 是
+    这段时间里游戏时钟可能差的秒数（变速分界附近），其余为 None。"""
+
+    previous: float
+    condition: float
+    delay: float
+    timed: bool
+    anchor: Anchor | None
+    pre_delay: int | None
+    error: float | None
+
+    def fields(self) -> dict[str, int]:
+        """写进动作的时机条件字段；即时动作为空。"""
+        if not self.timed:
+            return {}
+        result = {self.anchor.field: self.anchor.value} if self.anchor is not None else {}
+        if self.pre_delay:
+            result[PRE_DELAY] = self.pre_delay
+        return result
+
+
+def _game(clock: GameClock | None, t: float) -> float:
+    return clock.at(t) if clock is not None else t
+
+
+def _error(clock: GameClock | None, start: float, end: float) -> float | None:
+    if clock is None:
+        return None
+    errors = [s.error for s in clock.unsure if s.start <= end and s.end >= start]
+    return max(errors) if errors else None
+
+
+def _stable(readings: Sequence[tuple[float, int]], k: int, rising: bool) -> bool:
+    """第 k 次读数之后的一次读数没有回落（往上的锚点）或回升（往下的锚点）：不是一次误读。最后一次读数算稳定。"""
+    if k + 1 >= len(readings):
+        return True
+    return readings[k + 1][1] >= readings[k][1] if rising else readings[k + 1][1] <= readings[k][1]
+
+
+def kills_anchor(kills: Sequence[tuple[float, int]], previous: float, start: float) -> Anchor | None:
+    """上一个动作结束（previous）以后、执行（start）以前最后一次击杀数涨到新高的时刻：kills 写这个值，MAA 等到击杀数
+    不少于它。读数要稳定（之后不回落）。previous 时已经达到的值不算。"""
+    before = [k for t, k in kills if t <= previous]
+    best = before[-1] if before else 0
+    window = [(t, k) for t, k in kills if previous < t <= start]
+    anchor = None
+    for n, (t, k) in enumerate(window):
+        if k > best and _stable(window, n, True):
+            best = k
+            anchor = Anchor(KILLS, k, t)
+    return anchor
+
+
+def cost_anchor(costs: Sequence[tuple[float, int]], previous: float, start: float) -> Anchor | None:
+    """上一个动作结束以后、执行以前，费用相对 previous 时的费用（基准：previous 以后第一次读数，没有时取之前最后一次）
+    最后一次涨到新高或跌到新低的时刻：cost_changes 写这个变化量（可以是负数）。读数要稳定；两位数以上的费用不用。"""
+    after = [(t, c) for t, c in costs if t >= previous]
+    before = [c for t, c in costs if t < previous]
+    if after:
+        base = after[0][1]
+        window = [(t, c) for t, c in after[1:] if t <= start]
+    elif before:
+        base, window = before[-1], []
+    else:
+        return None
+    high = low = 0
+    anchor = None
+    for n, (t, c) in enumerate(window):
+        change = c - base
+        if c > MAX_ANCHOR_COST:
+            continue
+        if change > high and _stable(window, n, True):
+            high = change
+            anchor = Anchor(COST_CHANGES, change, t)
+        elif change < low and _stable(window, n, False):
+            low = change
+            anchor = Anchor(COST_CHANGES, change, t)
+    return anchor
+
+
+def plan(
+    steps: Sequence[Step],
+    battle_start: float,
+    clock: GameClock | None,
+    kills: Sequence[tuple[float, int]],
+    costs: Sequence[tuple[float, int]],
+    rates: Sequence[float],
+    boundary: float = BOUNDARY,
+) -> list[Timing | None]:
+    """动作序列各步的即时与择时判断（不量延迟的步为 None）。battle_start 是对局开始的视频时间（第一个动作的“上一个
+    动作结束”）；clock 是游戏时钟（None 时按视频时间）；kills、costs 是 (视频时间, 读数)；rates 是 MAA 执行到各步时游戏
+    时钟相对现实时间的比例（见 step_rates），boundary 是界线（游戏秒）。"""
+    result: list[Timing | None] = []
+    previous = battle_start
+    for step, rate in zip(steps, rates, strict=True):
+        if step.condition is None:
+            result.append(None)
+            previous = max(previous, step.end)
+            continue
+        condition = max(step.condition, previous)
+        delay = round(_game(clock, step.start) - _game(clock, condition), 3)
+        error = _error(clock, condition, step.start)
+        anchors = [
+            a for a in (kills_anchor(kills, previous, step.start), cost_anchor(costs, previous, step.start)) if a
+        ]
+        anchor = max(anchors, key=lambda a: a.time) if anchors else None
+        if error is not None and abs(delay - boundary) <= error:
+            timed = anchor is not None  # 时钟说不准：只用画面上的锚点
+        else:
+            timed = delay > boundary
+        pre_delay = None
+        if timed:
+            since = anchor.time if anchor is not None else previous
+            rest = _game(clock, step.start) - _game(clock, since)
+            pre_delay = round(rest / rate * 1000) if rest > 0 else None
+        result.append(Timing(previous, condition, delay, timed, anchor if timed else None, pre_delay, error))
+        previous = max(previous, step.end)
+    return result
+
+
+def step_rates(types: Sequence[str | None], initial: int = 1) -> list[float]:
+    """MAA 执行到各步时游戏时钟相对现实时间的比例。types 是各步的动作类型（英文名）：MAA 开局是 1 倍速，每个二倍速动作
+    切换一次；前一个动作是子弹时间时是慢放（SLOW_RATE）。"""
+    rates, speed = [], initial
+    for k, kind in enumerate(types):
+        rates.append(SLOW_RATE if k > 0 and types[k - 1] == "BulletTime" else float(speed))
+        if kind == "SpeedUp":
+            speed = 3 - speed
+    return rates

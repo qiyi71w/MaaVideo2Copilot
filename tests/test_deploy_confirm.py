@@ -381,6 +381,9 @@ class Timeline:
         name = self.at(img).name
         return PanelText(Text(name, 0.99) if name else None, None, 60, ())
 
+    def skill_stop(self, img, center):
+        return getattr(self.at(img), "stop", False)  # 技能按钮显示 STOP：画面描述里带 stop 的才有
+
     def detector(self, img):
         f = self.at(img)
         if f.screen != Screen.BATTLE:

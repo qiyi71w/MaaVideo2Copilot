@@ -237,7 +237,10 @@ REJECTIONS = {
         _set(lambda d: action(d, 3), location=[1, 1], role="medic"),
         "/actions/3：干员 冻河 没有职业为 medic 的形态",
     ),
-    "timing": (_set(lambda d: action(d, 3), kills=5), "/actions/3：动作里有时机条件 kills"),
+    "timing": (
+        _set(lambda d: action(d, 3), pre_delay=-500),
+        "/actions/3：pre_delay 必须是不小于 0 的整数，现在是 -500",
+    ),
     "opers-inserted": (
         lambda d: d["copilot"]["opers"].insert(0, {"name": "斯卡蒂", "skill": 1, "skill_usage": 2}),
         "作业 /opers/0：生成草稿时这里是工具生成的干员 塔露拉 的条目，现在是一个手工条目（斯卡蒂）",

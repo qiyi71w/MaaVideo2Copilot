@@ -40,8 +40,6 @@ from maavideo2copilot.observation import (
 )
 
 RESOURCES = {"maa": "a" * 40, "gamedata": "b" * 40}
-# 时机条件和前置延时，按 ADR-0002 一律不写。这里写死，不引用生产代码的常量。
-TIMING_FIELDS = ("kills", "costs", "cost_changes", "cooling", "elapsed_time", "pre_delay")
 FULL_SOURCE = Source(video="sample.mp4", bv="BV1xx411c7mD", part=4, up="示例作者")
 
 
@@ -382,12 +380,6 @@ def test_every_action_has_evidence():
     assert len(draft["evidence"]) == len(draft["copilot"]["actions"]) == 5
     assert all(draft["evidence"])
     assert draft["evidence"][-1] == [{"image": "evidence/end.png", "note": "第一张结算画面", "video_time": 104.0}]
-
-
-def test_no_action_carries_timing_conditions():
-    obs = observe([deploy(18.0, "塔露拉"), deploy(30.0, "德克萨斯")], toggles=(25.0,), initial=2)
-    for action in compile_(obs)["copilot"]["actions"]:
-        assert not set(action) & set(TIMING_FIELDS)
 
 
 def test_elite_never_reaches_the_draft():

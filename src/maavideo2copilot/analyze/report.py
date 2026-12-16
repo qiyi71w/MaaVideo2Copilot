@@ -20,6 +20,7 @@ from maavideo2copilot.draft.format import (
     KEEP,
     NONE_MISSING,
     REVIEW,
+    ActionTimingJSON,
     DepartureJSON,
     DifficultyBasisJSON,
     DraftJSON,
@@ -35,9 +36,16 @@ REPORT_FILE = "report.html"
 _ACTION_TYPES = {
     "Deploy": "部署",
     "Retreat": "撤退",
+    "Skill": "技能",
+    "SkillUsage": "改技能用法",
+    "SetUnitLocation": "设置单位坐标",
+    "BulletTime": "子弹时间",
     "SpeedUp": "切换倍速",
     "SkillDaemon": "摆完挂机（SkillDaemon）",
 }
+# 即时与择时：条件满足的依据（ActionTimingJSON.condition）
+_CONDITIONS = {"available": "卡片可部署", "ready": "技能就绪", "previous": "上一个动作结束"}
+_ANCHORS = {"kills": "击杀数达到 {}", "cost_changes": "费用变化 {:+d}"}
 _LEAVE_REASONS = {"defeated": "被击倒", "expired": "到时消失", "consumed": "被触发后消耗"}
 _FIELDS = {
     "name": "干员",
@@ -118,17 +126,20 @@ def _value(field: str | None, value: Any, literal: bool = True) -> str:
     return f'{text} <span class="gloss">{_e(gloss)}</span>' if gloss else text
 
 
-def _action_title(action: Any, kind: str | None = None) -> str:
-    """动作标题。召唤物和关卡装置的部署标出类别，干员的部署照旧只写名字；撤退写名字，按格子撤退时写“按格子”。"""
+def _action_title(action: Any, kind: str | None = None, stop: bool = False) -> str:
+    """动作标题。召唤物和关卡装置的部署标出类别，干员的部署照旧只写名字；撤退和技能写名字，按格子写时写“按格子”；
+    提前结束技能（stop）写明。"""
     if not isinstance(action, dict):
         return "动作"
     kind_of_action = action.get("type")
-    title = _ACTION_TYPES.get(kind_of_action, str(kind_of_action))
+    title = "提前结束技能" if stop else _ACTION_TYPES.get(kind_of_action, str(kind_of_action))
     if kind_of_action == "Deploy":
         unit = _KINDS.get(kind) if kind not in (None, "operator") else None
         title += f"{unit or ''} {action.get('name') or ('（名字未定）' if unit else '（干员未定）')}"
-    elif kind_of_action == "Retreat":
+    elif kind_of_action in ("Retreat", "Skill"):
         title += f" {action['name']}" if action.get("name") else "（按格子）"
+    elif kind_of_action in ("SkillUsage", "SetUnitLocation") and action.get("name"):
+        title += f" {action['name']}"
     return title
 
 
@@ -136,7 +147,7 @@ def _action_label(actions: list[Any], kinds: list[Any], i: int) -> str:
     """“第 N 个动作（部署 塔露拉，格子 [5, 3]）”。"""
     action = actions[i] if i < len(actions) else None
     detail = _action_title(action, kinds[i] if i < len(kinds) else None)
-    if isinstance(action, dict) and action.get("type") in ("Deploy", "Retreat") and action.get("location") is not None:
+    if isinstance(action, dict) and action.get("type") in _TARGETED and action.get("location") is not None:
         detail += f"，格子 {_literal(action['location'])}"
     return f"第 {i + 1} 个动作（{detail}）"
 
@@ -251,15 +262,76 @@ def _pending_item(copilot: dict[str, Any], kinds: list[Any], item: PendingJSON) 
     return "".join(parts)
 
 
+# 时间线上要列出格子、朝向等字段的动作
+_TARGETED = ("Deploy", "Retreat", "Skill", "SetUnitLocation")
+
+
 def _deploy_fields(action: dict[str, Any]) -> str:
     rows = []
-    for key in ("role", "location", "direction"):  # 名字已经写在动作标题里
+    for key in ("role", "location", "direction", "skill_usage"):  # 名字已经写在动作标题里
         if key not in action:
             continue
         value = action[key]
         shown = _value(key, value, literal=False) if value is not None else '<span class="quiet">未定</span>'
+        if key == "skill_usage" and _number(action.get("skill_times")):
+            shown += f'<span class="gloss">，{_e(action["skill_times"])} 次</span>'
         rows.append(f"<div><dt>{_FIELDS[key]}</dt><dd>{shown}</dd></div>")
     return f'<dl class="fields">{"".join(rows)}</dl>' if rows else ""
+
+
+def _moment(label: str, item: Any) -> str:
+    """即时与择时里的一个时刻：游戏时钟和视频时间，读不到的不写。"""
+    parts = []
+    if isinstance(item, dict) and _number(item.get("game_time")):
+        parts.append(f'游戏时钟 <span class="time">{_e(clock(item["game_time"]))}</span>')
+    if isinstance(item, dict) and _number(item.get("video_time")):
+        parts.append(f'视频 <span class="time">{_e(clock(item["video_time"]))}</span>')
+    shown = " · ".join(parts) or '<span class="quiet">读不到</span>'
+    return f"<div><dt>{_e(label)}</dt><dd>{shown}</dd></div>"
+
+
+def _timing(timing: ActionTimingJSON | None, action: Any) -> tuple[str, set[str]]:
+    """动作的即时与择时：即时动作一行带过；择时动作写延迟、条件满足和执行的时刻、所选的时机条件，附上这两个时刻的
+    画面。返回（HTML，已经在这里显示过的证据图，时间线不再重复）。"""
+    if not isinstance(timing, dict):
+        return "", set()
+    condition = _CONDITIONS.get(timing.get("condition", ""), "条件满足")
+    delay = timing.get("delay")
+    waited = f"{delay:.1f} 游戏秒" if _number(delay) else "读不到"
+    error = timing.get("clock_error")
+    unsure = (
+        f'<p class="when unsure">这段时间落在变速分界附近，游戏时钟可能差 ±{error:.1f} 秒</p>' if _number(error) else ""
+    )
+    if not timing.get("timed"):
+        return f'<p class="timing-line">即时：{_e(condition)}后 {_e(waited)}执行，不加条件</p>{unsure}', set()
+    anchor = timing.get("anchor")
+    wait = []
+    if isinstance(anchor, dict):
+        reached = anchor.get("time")
+        at = (
+            f'（游戏时钟 <span class="time">{_e(clock(reached["game_time"]))}</span> 达成）'
+            if isinstance(reached, dict) and _number(reached.get("game_time"))
+            else ""
+        )
+        text = _ANCHORS.get(anchor.get("field", ""), "{}").format(anchor.get("value"))
+        wait.append(f"<code>{_e(anchor.get('field'))}</code> {_e(text)}{at}")
+    pre_delay = action.get("pre_delay") if isinstance(action, dict) else None
+    if _number(pre_delay):
+        since = "达成后" if wait else "从上一个动作结束算起，"
+        wait.append(f"{since}再等 <code>pre_delay</code> {_e(pre_delay)} 毫秒")
+    conditions = "，".join(wait) or '<span class="quiet">没有</span>'
+    rows = [
+        _moment(f"条件满足（{condition}）", timing.get("condition_time")),
+        _moment("执行", timing.get("execute")),
+        f"<div><dt>时机条件</dt><dd>{conditions}</dd></div>",
+    ]
+    shown = timing.get("evidence") or []
+    figures = _evidence(shown) if shown else ""
+    html_ = (
+        f'<div class="timing"><p class="timing-line"><strong>择时</strong>：{_e(condition)}以后等了 {_e(waited)}'
+        f'才执行，超过即时的界线</p>{unsure}<dl class="timing-facts">{"".join(rows)}</dl>{figures}</div>'
+    )
+    return html_, {str(e.get("image")) for e in shown}
 
 
 def _pending_links(items: list[tuple[PendingJSON, list[str]]], kind: Any) -> str:
@@ -417,6 +489,8 @@ def _timeline(draft: DraftJSON) -> str:
         rows += [(item.get("video_time") or 0.0, _leave_row(item, actions, kinds)) for item in leaves.get(i, [])]
         return [row for _, row in sorted(rows, key=lambda r: r[0])]
 
+    timings = draft.get("action_timing", [])
+    stops = {i for p in draft.get("skill_stops", []) if (i := _index(_tokens(p), "actions")) is not None}
     rows = []
     for i, action in enumerate(actions):
         rows += [_cut_row(item) for item in cuts.get(i, [])]
@@ -425,15 +499,17 @@ def _timeline(draft: DraftJSON) -> str:
         # 动作的时刻（部署是费用骤降的那一帧，没有骤降的部署是拖卡界面结束后的第一帧）写在左栏：游戏时钟和视频时间。
         # 各条证据的视频时间写在每张证据图下面。
         items = evidence[i] if i < len(evidence) else []
-        targeted = isinstance(action, dict) and action.get("type") in ("Deploy", "Retreat")
+        targeted = isinstance(action, dict) and action.get("type") in (*_TARGETED, "SkillUsage")
         fields = _deploy_fields(action) if targeted else ""
         kind = kinds[i] if i < len(kinds) else None
-        title = _action_title(action, kind)
+        title = _action_title(action, kind, i in stops)
         flags = _pending_links([(item, _tokens(item["pointer"])) for item in pending.get(i, [])], kind)
+        timing, shown = _timing(timings[i] if i < len(timings) else None, action)
+        rest = [e for e in items if str(e.get("image")) not in shown]
         rows.append(
             f'<li class="action" id="a{i + 1}"><div class="n">动作 {i + 1}{_when(times[i] if i < len(times) else None)}</div>'
-            f'<div class="body"><h3>{_e(title)}</h3>{fields}'
-            f"{flags}{_hint_links(hints.get(i, []))}{_leave_links(left_from.get(i, []))}{_evidence(items)}</div></li>"
+            f'<div class="body"><h3>{_e(title)}</h3>{fields}{timing}'
+            f"{flags}{_hint_links(hints.get(i, []))}{_leave_links(left_from.get(i, []))}{_evidence(rest)}</div></li>"
         )
     rows += [_cut_row(item) for i, group in sorted(cuts.items()) if i >= len(actions) for item in group]
     rows += [_camera_row(hint) for i, group in sorted(moves.items()) if i >= len(actions) for hint in group]
@@ -705,7 +781,15 @@ figcaption .time { color: var(--ink); font-weight: 600; margin-right: 4px; }
   border-top: 1px dotted var(--line); scroll-margin-top: 48px; }
 .leave .n { font-weight: 600; line-height: 1.45; color: var(--muted); }
 .fields { display: flex; flex-wrap: wrap; gap: 4px 32px; margin: 8px 0 0; }
-.fields > div, .info > div { display: flex; gap: 8px; }
+.fields > div, .info > div, .timing-facts > div { display: flex; gap: 8px; }
+.timing-line { margin: 8px 0 0; color: var(--muted); }
+.timing-line strong { color: var(--ink); font-weight: 600; }
+.timing { margin-top: 12px; padding-top: 10px; border-top: 1px dotted var(--line); }
+.timing .timing-line { margin-top: 0; }
+.timing p.when.unsure { display: block; margin: 4px 0 0; }
+.timing-facts { display: grid; gap: 2px; margin: 8px 0 0; }
+.timing-facts dt { flex: 0 0 11em; }
+.timing-facts .time { color: var(--ink); font-weight: 600; }
 dt { color: var(--muted); }
 dd { margin: 0; }
 .info dd { flex: 1; min-width: 0; }

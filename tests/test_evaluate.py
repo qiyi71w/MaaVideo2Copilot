@@ -395,7 +395,12 @@ def test_linked_sample_directory_is_refused_before_any_analyze(tmp_path, link):
     assert (outside / "draft.json").read_text("utf-8") == "keep"
 
 
-def write_manifest(tmp_path: Path, corrections: list[dict[str, Any]], labelled: dict[str, Any] | None = None) -> Path:
+def write_manifest(
+    tmp_path: Path,
+    corrections: list[dict[str, Any]],
+    labelled: dict[str, Any] | None = None,
+    stops: list[dict[str, Any]] | None = None,
+) -> Path:
     # 默认的人写作业把塔露拉的朝向写成了 Left，视频里是 Up。
     labelled = labelled or reference(("塔露拉", [5, 3], "Left"))
     (tmp_path / "111915.json").write_text(json.dumps(labelled, ensure_ascii=False), "utf-8")
@@ -412,6 +417,7 @@ def write_manifest(tmp_path: Path, corrections: list[dict[str, Any]], labelled: 
                 "part": 4,
                 "notes": "合成样本",
                 "corrections": corrections,
+                **({"skill_stops": stops} if stops is not None else {}),
             }
         ]
     }
@@ -1185,3 +1191,61 @@ def test_self_triggered_skills_are_read_from_the_skill_type(trigger_res):
     copilot = reference(("三种技能", [4, 4], "Up"), ("两种形态", [3, 3], "Up"), ("新干员", [2, 2], "Up"))
     # 自动和被动都算；同名形态里有一个是手动的那一位不算。
     assert self_triggered_skills(trigger_res, copilot) == {"三种技能": {2, 3}, "两种形态": {2}}
+
+
+MOVED = "凯尔希·思衡托"
+
+
+def moved_actions(tile: list[int]) -> list[dict[str, Any]]:
+    return [deploy(MOVED, [5, 3]), act("SetUnitLocation", name=MOVED, location=tile), act("Skill", name=MOVED)]
+
+
+@pytest.mark.parametrize(("tool_tile", "expected"), [([1, 4], {"correct": 1}), ([2, 4], {"silent_error": 1})])
+def test_set_unit_location_compares_the_unit_and_the_tile(tool_tile, expected):
+    truth = raw_reference(moved_actions([1, 4]), {MOVED: 0})
+    result = compare(raw_draft(moved_actions(tool_tile), {MOVED: 0}).data, truth, PROTOCOL)
+    assert counts(result, "set_unit_location") == expected
+    # 之后按名字写的技能目标按改过的格子认定，两边是同一个单位
+    assert counts(result, "skill_action") == {"correct": 1}
+
+
+def test_set_unit_location_left_out_of_the_draft_is_missing():
+    truth = raw_reference(moved_actions([1, 4]), {MOVED: 0})
+    draft = raw_draft([deploy(MOVED, [5, 3]), act("Skill", name=MOVED)], {MOVED: 0})
+    result = compare(draft.data, truth, PROTOCOL)
+    assert counts(result, "set_unit_location") == {"silent_error": 1}
+    assert counts(result, "skill_action") == {"correct": 1}
+
+
+def test_pending_tile_of_a_set_unit_location_counts_by_its_candidates():
+    truth = raw_reference(moved_actions([1, 4]), {MOVED: 0})
+    draft = raw_draft(moved_actions([5, 3]), {MOVED: 0}).field("/actions/1/location", [5, 3], [1, 4])
+    assert counts(compare(draft.data, truth, PROTOCOL), "set_unit_location") == {"pending_hit": 1}
+
+
+def test_skill_action_marked_as_a_stop_is_not_a_release():
+    # 人写：不自动，放了一次技能，之后按 STOP 提前结束；工具没写提前结束，写的是好了就用仅一次。
+    truth = raw_reference([deploy(X, [5, 3]), act("Skill", name=X), act("Skill", name=X)], {X: 0})
+    draft = raw_draft([deploy(X, [5, 3])], {X: (2, 1)})
+    unmarked = compare(draft.data, truth, PROTOCOL)
+    assert counts(unmarked, "skill_usage") == {"silent_error": 1}  # 提前结束被当成第二次释放
+    marked = compare(draft.data, truth, PROTOCOL, stops={2})
+    assert counts(marked, "skill_usage") == {"correct": 1}
+    assert counts(marked, "skill_action") == {"silent_error": 1}  # 漏写的提前结束照常按目标计分
+    # 工具写出的提前结束（草稿的 skill_stops）同样不算释放，只和人写的提前结束对应
+    draft = raw_draft([deploy(X, [5, 3]), act("Skill", name=X)], {X: (2, 1)})
+    draft.data["skill_stops"] = ["/actions/1"]
+    both = compare(draft.data, truth, PROTOCOL, stops={2})
+    assert counts(both, "skill_usage") == {"correct": 1} and counts(both, "skill_action") == {"correct": 1}
+    assert [(p["tool_action"], p["reference_action"]) for p in both["action_positions"]] == [(1, 2), (None, 1)]
+
+
+def test_stop_annotation_must_point_at_a_skill_action(tmp_path):
+    labelled = raw_reference([deploy(X, [5, 3]), act("Skill", name=X)], {X: 0})
+    stops = [{"action": 1, "reason": "画面上技能按钮显示 STOP"}]
+    (case,) = prepare(write_manifest(tmp_path, [], labelled, stops), tmp_path / "videos", PROTOCOL)
+    assert case.sample.skill_stops == {1}
+    with pytest.raises(ManifestError, match="/actions/0 不是技能动作"):
+        prepare(
+            write_manifest(tmp_path, [], labelled, [{"action": 0, "reason": "错位"}]), tmp_path / "videos", PROTOCOL
+        )

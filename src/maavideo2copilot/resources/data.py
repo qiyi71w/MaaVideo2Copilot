@@ -2,7 +2,7 @@
 
 import json
 import re
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from functools import cached_property
 from pathlib import Path
@@ -73,6 +73,15 @@ class Skill:
     # 不开技能也一直生效、随所带技能不同的效果：说明里有“被动：”一段，或者带这个技能时召唤物换成别的（干员表技能条目的
     # overrideTokenKey），例如令的三个技能决定召唤物能放近战位还是远程位。见 passive_effect
     passive_effect: bool = False
+    # 技能机制（技能表各等级的 duration、spData；技能等级不知道，只给区间）：
+    # duration 是持续的游戏秒数（最短、最长）；瞬发、按弹药或可随时关闭的持续时间不定时为 None
+    duration: tuple[float, float] | None = None
+    # recharge 是技力从放完到再次回满要的游戏秒数（最短、最长）：技力随时间回复时按技力消耗计，最快按 SP_BOOST 倍回复
+    # （别的干员、天赋的外部回复）；靠攻击或受击回复时说不准，为 None
+    recharge: tuple[float, float] | None = None
+    # 放过以后技能会自己再次生效、头顶再出现一段生效标记：说明里有“过载”（技能期间技力回满进入过载），或者特性
+    # 让干员受到致命伤时自己切换状态（结城理这样的替身干员）
+    reactivates: bool = False
 
 
 @dataclass(frozen=True)
@@ -215,6 +224,41 @@ def passive_effect(entry: dict[str, Any], levels: Iterable[dict[str, Any]]) -> b
 def gives_cost(levels: Iterable[dict[str, Any]]) -> bool:
     """技能会不会直接给部署费用：各等级的说明里有获得、回复费用的写法（技能数值里的费用项在说明里写成这样）。"""
     return any(_GIVES_COST.search(_TAG.sub("", level.get("description") or "")) for level in levels)
+
+
+# 外部技力回复最多让技力回复快到自然回复的几倍：区间的下限按它算（例如有回复技力的辅助干员在场）
+SP_BOOST = 2.0
+_TIME_SP = "INCREASE_WITH_TIME"  # 技力随时间回复（spData.spType）
+# 放过以后会自己再次生效：技能说明里的“过载”，特性里受到致命伤时不撤退、切换状态的替身干员
+_REACTIVATES = re.compile(r"过载|受到致命伤时不撤退")
+# 自己会移动到别的格子：技能、天赋或特性的说明里写着“移动至”“移动到”（予愿安洁莉娜、凯尔希·思衡托等）
+_MOVES = re.compile(r"移动(至|到)")
+
+
+def skill_duration(levels: Sequence[dict[str, Any]]) -> tuple[float, float] | None:
+    """技能持续的游戏秒数（各等级的最短、最长）；有一个等级不是正数（瞬发、按弹药、持续时间不定）时为 None。"""
+    values = [lv.get("duration") for lv in levels]
+    if not values or not all(isinstance(v, int | float) and v > 0 for v in values):
+        return None
+    return float(min(values)), float(max(values))
+
+
+def skill_recharge(levels: Sequence[dict[str, Any]]) -> tuple[float, float] | None:
+    """技力从 0 回满要的游戏秒数：随时间回复的技能按各等级的技力消耗，最快 SP_BOOST 倍、最慢自然回复；靠攻击或受击
+    回复（回复速度由战况决定）时为 None。"""
+    sp = [lv.get("spData") for lv in levels]
+    if not sp or not all(isinstance(s, dict) and s.get("spType") == _TIME_SP for s in sp):
+        return None
+    costs = [s.get("spCost") for s in sp]
+    if not all(isinstance(c, int | float) and c > 0 for c in costs):
+        return None
+    return min(costs) / SP_BOOST, float(max(costs))
+
+
+def reactivates(levels: Iterable[dict[str, Any]], trait: str) -> bool:
+    """放过以后技能会自己再次生效：各等级的说明或干员的特性说明对得上 _REACTIVATES。"""
+    texts = [_TAG.sub("", lv.get("description") or "") for lv in levels] + [trait]
+    return any(_REACTIVATES.search(t) for t in texts)
 
 
 # 单关文件 runes 里改部署费用参数的几种：键 -> (改哪一项, blackboard 里数值的键)。回费速度乘以 scale（回 1 点费用的时间
@@ -390,9 +434,18 @@ class Resources:
         except KeyError:
             raise UnknownOperator(f"游戏数据里没有干员 {char_id}") from None
 
+    def _trait_text(self, char_id: str) -> str:
+        """干员的特性说明：职业特性（description），加上各候选改写的说明（overrideDescripton）。"""
+        character = self._character(char_id)
+        candidates = (character.get("trait") or {}).get("candidates") or []
+        texts = [character.get("description"), *(c.get("overrideDescripton") for c in candidates)]
+        return "\n".join(_TAG.sub("", t) for t in texts if isinstance(t, str))
+
     def skills(self, char_id: str) -> list[Skill]:
-        """干员的技能列表，按一技能、二技能……排列，带触发方式、会不会直接给费用和充能次数。"""
+        """干员的技能列表，按一技能、二技能……排列，带触发方式、会不会直接给费用、充能次数和技能机制（持续时间、技力
+        回满的时间、会不会自己再次生效）。"""
         result = []
+        trait = self._trait_text(char_id)
         for entry in self._character(char_id)["skills"]:
             skill_id = entry.get("skillId")
             if skill_id is None:
@@ -409,9 +462,33 @@ class Resources:
                 (sp.get("maxChargeTime") or 1 for lv in levels if isinstance(sp := lv.get("spData"), dict)), default=1
             )
             result.append(
-                Skill(skill_id, levels[0]["name"], trigger, gives_cost(levels), charges, passive_effect(entry, levels))
+                Skill(
+                    skill_id,
+                    levels[0]["name"],
+                    trigger,
+                    gives_cost(levels),
+                    charges,
+                    passive_effect(entry, levels),
+                    skill_duration(levels),
+                    skill_recharge(levels),
+                    reactivates(levels, trait),
+                )
             )
         return result
+
+    def moves(self, char_id: str) -> bool:
+        """干员会自己移动到别的格子（部署后、或者放技能以后）：技能各等级、天赋或特性的说明里写着移动至某处。"""
+        character = self._character(char_id)
+        texts = [
+            level.get("description")
+            for entry in character["skills"]
+            for level in self._skill_table.get(entry.get("skillId"), {}).get("levels") or []
+        ]
+        texts += [
+            c.get("description") for talent in character.get("talents") or [] for c in talent.get("candidates") or []
+        ]
+        texts.append(self._trait_text(char_id))
+        return any(_MOVES.search(_TAG.sub("", t)) for t in texts if isinstance(t, str))
 
     def max_levels(self, char_id: str) -> tuple[int, ...]:
         """干员各精英阶段的等级上限，按精英 0、精英 1……排列。"""

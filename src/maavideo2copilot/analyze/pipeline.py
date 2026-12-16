@@ -64,10 +64,12 @@ from maavideo2copilot.analyze.skills import (
     Span,
     corroborates,
     lookback_windows,
+    operator_deploy,
     readable,
     ready_groups,
     revise,
     skill_events,
+    skill_stops,
 )
 from maavideo2copilot.analyze.video import FRAME_HEIGHT, FRAME_WIDTH, UnsupportedVideo, Video
 from maavideo2copilot.draft import DEFAULT_THRESHOLDS, compile_draft, load_protocol
@@ -78,6 +80,7 @@ from maavideo2copilot.observation import (
     Departure,
     DeployEvent,
     DeploymentObservation,
+    DeviceSkill,
     Difficulty,
     DifficultyBasis,
     DifficultyDecision,
@@ -86,6 +89,7 @@ from maavideo2copilot.observation import (
     PossibleCut,
     Retreat,
     SkillEvent,
+    SkillStop,
     SkillTrigger,
     Source,
     SpeedState,
@@ -93,6 +97,7 @@ from maavideo2copilot.observation import (
     TimeSpan,
     Unit,
     UnitKind,
+    UnitMove,
     UnitSelect,
 )
 from maavideo2copilot.resources import MissingResource, Resources, StageInfo, StageLevel, UnknownOperator
@@ -576,17 +581,8 @@ def analyze(
     ]
     deployments = finder.find(scanned)
     kills = [(s.time, s.reading.kills) for s in battle_samples if s.reading.kills is not None]
-    deployments, selects, skill_events, unread, retreats, departures = follow_up(
-        finder, scanned, deployments, SkillReadyClassifier(resources.skill_ready_model()), kills, end.time
-    )
-    unsettled = moves.unsettled
-    if unsettled is not None and any(e.video_time > unsettled.time for e in deployments):
-        raise UnsupportedVideo(
-            f"{clock(unsettled.time)} 以后常规机位的画面和之前的视角对不上，又一直没有稳定成新的视角，判断不了镜头有没有"
-            "移动，这以后部署的格子无从换算"
-        )
     # 游戏时钟：按画面状态重建，再在只有自然回费的区间里核对；比例中途变了时分段换算，有一段测不出比例的不受支持
-    # （见 gameclock.py）
+    # （见 gameclock.py）。技能机制按游戏秒比较，先用没核对过的时钟
     marked = mark_pauses(admission_frames(samples), chosen)[chosen.first : stop]
     states = [
         (s.time, f.screen, s.reading.speed.active if s.reading.speed else None)
@@ -594,6 +590,23 @@ def analyze(
     ]
     frames = clock_frames(states, initial_speed.speed, [t.video_time for t in toggles])
     base = game_clock(frames)
+    found = follow_up(
+        finder,
+        scanned,
+        deployments,
+        SkillReadyClassifier(resources.skill_ready_model()),
+        kills,
+        end.time,
+        base.at,
+    )
+    deployments, selects, skill_events = found.deployments, found.selects, found.skill_events
+    unread, retreats, departures = found.unread, found.retreats, found.departures
+    unsettled = moves.unsettled
+    if unsettled is not None and any(e.video_time > unsettled.time for e in deployments):
+        raise UnsupportedVideo(
+            f"{clock(unsettled.time)} 以后常规机位的画面和之前的视角对不上，又一直没有稳定成新的视角，判断不了镜头有没有"
+            "移动，这以后部署的格子无从换算"
+        )
     spans = source_spans(
         deployments, selects, skill_events, retreats, departures, unread, stage.level.cost_devices, end.time
     )
@@ -622,6 +635,7 @@ def analyze(
         for n, (move, segment) in enumerate(zip(moves.moves, segments, strict=True), 1)
     )
     cuts = cuts_outside_moves(chosen.cuts, samples, moves.moves)
+    unit_moves = unit_positions(finder, scanned, found, moving_deploys(resources, deployments))
 
     end_note = (
         "第一张结算画面" if end.reading.screen == Screen.SETTLEMENT else "视频里没有结算画面，用最后一个战斗帧代替"
@@ -645,11 +659,31 @@ def analyze(
         retreats=tuple(retreats),
         departures=tuple(departures),
         game_clock=clock_result,
+        skill_stops=tuple(found.skill_stops),
+        unit_moves=tuple(unit_moves),
+        device_skills=tuple(found.device_skills),
+        kills=tuple(kills),
+        costs=tuple(costs),
     )
     draft = compile_draft(observation, resources.versions, load_protocol(resources).minimum_required)
     (out_dir / DRAFT_FILE).write_text(json.dumps(draft, ensure_ascii=False, indent=2) + "\n", "utf-8")
     write_report(out_dir, draft)
     return draft
+
+
+@dataclass(frozen=True)
+class FollowUp:
+    """follow_up 的结果：修正后的部署、点选（按时间排列）、技能事件、就绪标记大半时间读不到的部署下标、撤退、离场列表、
+    提前结束技能和点开预置装置放的技能。"""
+
+    deployments: list[DeployEvent]
+    selects: list[UnitSelect]
+    skill_events: list[SkillEvent]
+    unread: list[int]
+    retreats: list[Retreat]
+    departures: list[Departure]
+    skill_stops: list[SkillStop]
+    device_skills: list[DeviceSkill]
 
 
 def follow_up(
@@ -659,15 +693,17 @@ def follow_up(
     classify: Callable[[np.ndarray, Sequence[tuple[int, int, int, int]]], list[str | None]],
     kills: Sequence[tuple[float, int]] = (),
     end: float | None = None,
-) -> tuple[list[DeployEvent], list[UnitSelect], list[SkillEvent], list[int], list[Retreat], list[Departure]]:
+    game: Callable[[float], float] = lambda t: t,
+) -> FollowUp:
     """部署识别之后的后续证据、撤退与离场和技能（见 skills.py、leave.py）：
     1. 扫描帧里的点选场上单位，对到场上的部署；
     2. 用点选面板、点选时的攻击范围高亮、部署后的检测框修正部署时拿不准的读数；
     3. 在修正后的格子上读头顶的技能就绪标记；标记状态变化处（就绪变成消失或深色、深色开始）附近又没有扫描到点选时，
        逐帧补看没扫描到的点选（见 skills.lookback_windows；点开就放技能的面板常常整段落在两张扫描帧之间）；
-    4. 撤退和离场列表（kills 是 (视频时间, 击杀数) 读数，end 是对局结束的视频时间，默认最后一张扫描帧）；
-    5. 出现过就绪标记的干员去掉自动触发和被动的几技能候选，再给出技能就绪和释放的事件：撤退的那次点选不算释放。
-    返回修正后的部署、点选（按时间排列）、技能事件、就绪标记大半时间读不到的部署下标、撤退和离场列表。"""
+    4. 撤退和离场列表（kills 是 (视频时间, 击杀数) 读数，end 是对局结束的视频时间，默认最后一张扫描帧），以及点开预置
+       装置放的技能；
+    5. 出现过就绪标记的干员去掉自动触发和被动的几技能候选，再给出技能就绪和释放的事件（撤退的那次点选不算释放，
+       技能机制按 game 换算的游戏秒比较）和提前结束技能。"""
     events = list(deployments)
     reads = finder.selects(samples, events)
     for d, event in enumerate(events):
@@ -695,7 +731,8 @@ def follow_up(
 
     tiles = {d: e.location[0].value for d, e in enumerate(events) if e.location}
     stop = end if end is not None else samples[-1].time
-    retreats, departures = LeaveFinder(finder, samples, events, selects, kills, stop).find()
+    leaves = LeaveFinder(finder, samples, events, selects, kills, stop, classify)
+    retreats, departures = leaves.find()
     withdrawn = {r.select for r in retreats if r.select is not None}
 
     def left(k: int) -> bool:
@@ -710,7 +747,7 @@ def follow_up(
         return finder.stays(samples, tiles[d], t) if d in tiles else None
 
     costs = [(s.time, s.cost) for s in samples if s.cost is not None]
-    events_out = skill_events(events, selects, readings, left, ready_evidence, present, costs)
+    events_out = skill_events(events, selects, readings, left, ready_evidence, present, costs, game)
     for e in events_out:
         if e.trigger == SkillTrigger.MANUAL:
             what = f"{e.released:.1f} 秒释放" if e.released is not None else "没有释放"
@@ -718,8 +755,48 @@ def follow_up(
                 what += "（看不出放没放，要核对）"
             ready = f"{e.ready_start:.1f} 秒就绪" if e.ready_start is not None else "没读到就绪标记"
             _progress(f"技能：第 {e.deploy + 1} 次部署的单位 {ready}，{what}")
+    stops = skill_stops(events, selects, readings, left)
+    for s in stops:
+        _progress(f"技能：第 {s.deploy + 1} 次部署的单位 {selects[s.select].start:.1f} 秒提前结束技能（STOP）")
     unread = [d for d, rs in readings.items() if not readable(rs)]
-    return events, selects, events_out, unread, retreats, departures
+    return FollowUp(events, selects, events_out, unread, retreats, departures, stops, leaves.device_skills)
+
+
+def moving_deploys(resources: Resources, deployments: Sequence[DeployEvent]) -> set[int]:
+    """部署的是会自己移动到别的格子的干员（技能、天赋说明里写着移动至别处，见 Resources.moves）的部署下标。"""
+    result = set()
+    for d, e in enumerate(deployments):
+        if not operator_deploy(e):
+            continue
+        for form in resources.operators(e.name[0].value):
+            try:
+                if resources.moves(form.char_id):
+                    result.add(d)
+                    break
+            except UnknownOperator:  # MAA 有、游戏数据里还没有的干员
+                continue
+    return result
+
+
+def unit_positions(
+    finder: DeployFinder, samples: Sequence[Sample], found: FollowUp, moving: set[int]
+) -> list[UnitMove]:
+    """自己移动的干员在每个按名字写的动作（点开放技能、提前结束技能、撤退）开始以前所在的格子（见
+    DeployFinder.position），看不出时不记。草稿按 MAA 登记的格子决定要不要写设置单位坐标。"""
+    starts: list[tuple[int, float]] = []
+    for e in found.skill_events:
+        if e.deploy in moving and e.select is not None and e.released is not None and not e.unsure:
+            starts.append((e.deploy, found.selects[e.select].start))
+    starts += [(s.deploy, found.selects[s.select].start) for s in found.skill_stops if s.deploy in moving]
+    for r in found.retreats:
+        if r.deploy in moving:
+            starts.append((r.deploy, found.selects[r.select].start if r.select is not None else r.video_time))
+    result = []
+    for n, (d, when) in enumerate(sorted(starts, key=lambda item: item[1]), 1):
+        seen = finder.position(samples, found.deployments, d, when, f"position-{n:02d}.jpg")
+        if seen is not None:
+            result.append(UnitMove(d, when, *seen))
+    return result
 
 
 def stage_devices(level: StageLevel) -> tuple[Unit, ...]:

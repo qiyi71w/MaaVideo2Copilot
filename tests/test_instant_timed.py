@@ -1,0 +1,192 @@
+"""即时与择时、技能动作和技能用法动作、提前结束技能、设置单位坐标、预置装置的技能：合成的部署观测编译成草稿。"""
+
+from dataclasses import replace
+
+import pytest
+from test_draft_compiler import cands, compile_, deploy, evidence, items_at, observe
+
+from maavideo2copilot.draft.timing import PREVIOUS, Step, plan, step_rates
+from maavideo2copilot.observation import (
+    DeviceSkill,
+    Retreat,
+    SkillEvent,
+    SkillStop,
+    SkillTrigger,
+    UnitMove,
+    UnitSelect,
+)
+
+
+def timed_deploy(t: float, name: str, *, drag: float, available: float | None, location=(1, 1)):
+    return replace(deploy(t, name, location=location), drag_start=drag, available=available)
+
+
+def select(start: float, end: float, d: int = 0, name: str = "塔露拉") -> UnitSelect:
+    return UnitSelect(start, end, d, cands((name, 0.99)), cands((2, 0.99)), None, evidence(start, "点选"))
+
+
+def release(d: int, ready: float, k: int, end: float) -> SkillEvent:
+    """第 d 次部署的单位 ready 秒出现就绪标记，第 k 次点选（end 秒面板消失）放了技能。"""
+    return SkillEvent(d, SkillTrigger.MANUAL, ready, end, end, False, select=k, evidence=evidence(ready, "技能就绪"))
+
+
+def actions(draft):
+    return draft["copilot"]["actions"]
+
+
+def without_generated(oper):
+    return {k: v for k, v in oper.items() if k != "generated"}
+
+
+def test_deploy_waiting_long_after_the_card_is_ready_is_timed_on_the_last_kill():
+    obs = replace(
+        observe([timed_deploy(30.0, "塔露拉", drag=29.5, available=20.0)]),
+        kills=((12.0, 0), (25.0, 3), (28.8, 4)),
+    )
+    draft = compile_(obs)
+    assert actions(draft)[0] == {"type": "Deploy", "name": "塔露拉", "location": [1, 1], "direction": "Right"} | {
+        "kills": 4,
+        "pre_delay": 700,
+    }
+    timing = draft["action_timing"][0]
+    assert (timing["condition"], timing["delay"], timing["timed"], timing["pre_delay"]) == ("available", 9.5, True, 700)
+    assert timing["anchor"]["field"] == "kills" and timing["anchor"]["time"]["video_time"] == 28.8
+    assert timing["evidence"]
+
+
+def test_deploy_right_after_the_card_is_ready_is_instant():
+    draft = compile_(observe([timed_deploy(30.0, "塔露拉", drag=29.5, available=29.0)]))
+    assert set(actions(draft)[0]) == {"type", "name", "location", "direction"}
+    assert draft["action_timing"][0]["timed"] is False
+
+
+def test_cost_changes_count_from_the_previous_action_and_pre_delay_follows_the_speed():
+    deploys = [
+        timed_deploy(18.0, "塔露拉", drag=17.8, available=None),
+        timed_deploy(40.0, "冻河", drag=39.0, available=30.0, location=(2, 2)),
+    ]
+    # 15 秒的读数在上一个动作结束（18 秒）以前，不算基准；基准是 18 秒的 2
+    costs = ((15.0, 30), (18.0, 2), (25.0, 9), (35.0, 15))
+    draft = compile_(replace(observe(deploys, initial=2), costs=costs))
+    assert actions(draft)[0]["type"] == "SpeedUp"
+    deploy_two = actions(draft)[2]
+    # 2 倍速下剩下的 4 游戏秒是 2 现实秒
+    assert (deploy_two["cost_changes"], deploy_two["pre_delay"]) == (13, 2000)
+    assert "kills" not in deploy_two
+
+
+def test_without_any_anchor_the_wait_is_all_pre_delay_from_the_previous_action():
+    draft = compile_(observe([timed_deploy(30.0, "塔露拉", drag=29.5, available=20.0)]))
+    assert actions(draft)[0]["pre_delay"] == 17500  # 对局开始 12 秒到拖卡 29.5 秒
+    assert "kills" not in actions(draft)[0] and "cost_changes" not in actions(draft)[0]
+
+
+def test_slow_motion_after_a_bullet_time_stretches_pre_delay():
+    assert step_rates(["SpeedUp", "BulletTime", "Skill", "Deploy"]) == [1.0, 2.0, 0.2, 2.0]
+    steps = [Step(10.0, 10.5, None), Step(12.0, 12.5, PREVIOUS)]
+    (_, timing) = plan(steps, 0.0, None, (), (), [2.0, 0.2])
+    # 条件是上一个动作结束（10.5 秒），1.5 游戏秒在约 1/5 速的慢放里是 7.5 现实秒
+    assert (timing.timed, timing.delay, timing.pre_delay) == (True, 1.5, 7500)
+
+
+def test_anchor_reached_before_the_previous_action_ended_is_not_used():
+    steps = [Step(10.0, 10.5, None), Step(20.0, 20.5, 12.0)]
+    (_, timing) = plan(steps, 0.0, None, ((9.0, 5), (10.2, 6)), ((10.0, 120), (10.6, 130)), [1.0, 1.0])
+    # 击杀数在 10.5 秒以前就到了 6；费用读数是三位数，不拿来当锚点
+    assert timing.anchor is None and timing.pre_delay == 9500
+
+
+def tallulah_releases(*readies_and_selects):
+    """塔露拉 14 秒部署，各次释放：(就绪时刻, 点开时刻)。点开 0.5 秒后放了技能，面板消失。"""
+    selects = tuple(select(s, s + 0.5) for _, s in readies_and_selects)
+    events = tuple(release(0, ready, k, s + 0.5) for k, (ready, s) in enumerate(readies_and_selects))
+    obs = observe([timed_deploy(14.0, "塔露拉", drag=13.5, available=None)])
+    return replace(obs, selects=selects, skill_events=events)
+
+
+def test_timed_release_turns_auto_off_and_switches_back_after_it():
+    draft = compile_(tallulah_releases((20.0, 20.3), (30.0, 35.0), (50.0, 50.2), (70.0, 70.2)))
+    assert without_generated(draft["copilot"]["opers"][0]) == {"name": "塔露拉", "skill": 2, "skill_usage": 0}
+    assert actions(draft)[1:] == [
+        {"type": "Skill", "name": "塔露拉"},  # 第一次择时释放之前的即时释放：不带条件的技能动作
+        {"type": "Skill", "name": "塔露拉", "pre_delay": 14200},  # 从上一个技能动作结束（20.8 秒）等到 35 秒
+        {"type": "SkillUsage", "name": "塔露拉", "skill_usage": 1},  # 之后还有两次：改成好了就用
+        {"type": "SkillDaemon"},
+    ]
+    assert not items_at(draft, "/opers/0/skill_usage")
+
+
+def test_one_instant_release_left_after_the_timed_one_is_used_once():
+    draft = compile_(tallulah_releases((30.0, 35.0), (50.0, 50.2)))
+    assert actions(draft)[2] == {"type": "SkillUsage", "name": "塔露拉", "skill_usage": 2, "skill_times": 1}
+
+
+def test_instant_releases_only_keep_the_usage_and_write_no_skill_actions():
+    draft = compile_(tallulah_releases((20.0, 20.3), (50.0, 50.2)))
+    assert draft["copilot"]["opers"][0]["skill_usage"] == 1
+    assert [a["type"] for a in actions(draft)] == ["Deploy", "SkillDaemon"]
+
+
+def test_stopping_a_skill_early_is_a_skill_action_that_is_not_a_release():
+    obs = tallulah_releases((20.0, 20.3))
+    obs = replace(
+        obs,
+        selects=(*obs.selects, select(40.0, 40.4)),
+        skill_stops=(SkillStop(0, 1, evidence(40.0, "技能按钮显示 STOP")),),
+    )
+    draft = compile_(obs)
+    # 条件是上一个动作（14 秒的部署）结束：等了 26 秒，择时
+    assert actions(draft)[1] == {"type": "Skill", "name": "塔露拉", "pre_delay": 26000}
+    assert draft["skill_stops"] == ["/actions/1"]
+    # 只算那一次即时释放
+    oper = draft["copilot"]["opers"][0]
+    assert (oper["skill_usage"], oper["skill_times"]) == (2, 1)
+    # 提前结束的那次点选并进技能动作，不单列成点选事件
+    assert all(e["kind"] == "skill" for e in draft["unit_events"])
+
+
+def test_skill_of_a_preplaced_device_is_written_by_tile():
+    obs = observe([deploy(18.0, "塔露拉")])
+    obs = replace(
+        obs,
+        selects=(select(40.0, 40.4, d=None, name="指挥终端"),),
+        device_skills=(DeviceSkill(0, "指挥终端", (3, 4), evidence(40.0, "装置技能")),),
+    )
+    draft = compile_(obs)
+    assert actions(draft)[1] == {"type": "Skill", "location": [3, 4]}
+    assert not draft["retreat_units"]
+
+
+def kaltsit_retreat(*, seen):
+    """凯尔希·思衡托 14 秒部署在 (1, 1)，60 秒点开撤下；点开时看到它在 seen 的格子上。"""
+    name = "凯尔希·思衡托"
+    obs = observe([timed_deploy(14.0, name, drag=13.5, available=None)])
+    retreat = Retreat(60.4, 0, 0, cands(((1, 1), 0.99)), None, None, evidence(60.4, "撤退"))
+    return replace(
+        obs,
+        selects=(select(60.0, 60.4, name=name),),
+        retreats=(retreat,),
+        unit_moves=(UnitMove(0, 60.0, seen, evidence(60.0, "当前格子")),),
+    )
+
+
+def test_unit_that_moved_away_gets_its_tile_set_before_a_named_action():
+    draft = compile_(kaltsit_retreat(seen=cands(((4, 2), 0.99))))
+    assert actions(draft)[1:3] == [
+        {"type": "SetUnitLocation", "name": "凯尔希·思衡托", "location": [4, 2]},
+        {"type": "Retreat", "name": "凯尔希·思衡托", "pre_delay": 46000},  # 时机条件写在撤退上
+    ]
+    assert not draft["pending"]
+
+
+def test_unit_still_on_its_registered_tile_needs_no_set_location():
+    draft = compile_(kaltsit_retreat(seen=cands(((1, 1), 0.99))))
+    assert [a["type"] for a in actions(draft)] == ["Deploy", "Retreat", "SkillDaemon"]
+
+
+@pytest.mark.parametrize("seen", [cands(((4, 2), 0.6), ((4, 3), 0.3)), cands(((1, 1), 0.6), ((4, 2), 0.35))])
+def test_unsure_current_tile_is_pending_with_the_registered_tile_among_candidates(seen):
+    draft = compile_(kaltsit_retreat(seen=seen))
+    assert actions(draft)[1]["type"] == "SetUnitLocation"
+    (item,) = items_at(draft, "/actions/1/location")
+    assert [1, 1] in [c["value"] for c in item["candidates"]]

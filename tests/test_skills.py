@@ -10,23 +10,26 @@ from fake_upstream import _phases, gamedata_files, maa_files
 from test_deploy_confirm import BARRICADE, PREPLACED, SCREEN, TERMINAL, F, Timeline, drag, finder_of, side, timeline
 from test_draft_compiler import cands, compile_, deploy, evidence, observe
 
-from maavideo2copilot.analyze.deploy import DeployFinder, Sample, StageGeometry
+from maavideo2copilot.analyze.deploy import DeployFinder, Sample, StageGeometry, available_since
 from maavideo2copilot.analyze.identity import Identifier, Identity
 from maavideo2copilot.analyze.ocr import Text
 from maavideo2copilot.analyze.pipeline import follow_up, stage_devices, summons_of
-from maavideo2copilot.analyze.screen import PanelText, Screen
+from maavideo2copilot.analyze.screen import Card, PanelText, Screen
 from maavideo2copilot.analyze.skills import (
     ACTIVE,
     IDLE,
     READY,
+    Mechanics,
     SelectRead,
     Span,
+    active_onsets,
     associate,
     lookback_windows,
     merge_marker_reads,
     ready_spans,
     revise,
     skill_events,
+    skill_stops,
 )
 from maavideo2copilot.observation import (
     Candidate,
@@ -307,6 +310,7 @@ TEXAS = (SkillInfo(1, SkillTrigger.AUTO, gives_cost=True), SkillInfo(2, SkillTri
 class G(F):
     marker: str = IDLE  # 常规机位上在场单位头顶的就绪标记
     skill: str | None = None  # 侧视机位面板上的技能名
+    stop: bool = False  # 侧视机位面板上的技能按钮显示 STOP（技能正在持续）
 
 
 def normal(**kw):
@@ -358,7 +362,8 @@ def skill_finder(res, frames, tmp_path, devices=(), preplaced=None):
 def follow(res, frames, tmp_path, events):
     finder, samples, tl = skill_finder(res, frames, tmp_path)
     finder.units = list(finder.devices)  # 没跑 find：面板也要认得出本关的关卡装置
-    return follow_up(finder, samples, events, tl.classify)[:4]
+    f = follow_up(finder, samples, events, tl.classify)
+    return f.deployments, f.selects, f.skill_events, f.unread
 
 
 def test_later_clear_panel_fixes_a_wrong_top_name(res, tmp_path):
@@ -426,7 +431,7 @@ def test_memory_of_reading_a_select_does_not_grow_with_how_long_the_panel_stays_
     finder, samples, _ = skill_finder(res, frames, tmp_path)
     finder.video = finder.reader = tl
     finder.units = list(finder.devices)
-    _, selects, *_ = follow_up(finder, samples, [deploy(10.0, "冻河", location=(0, 0))], tl.classify)
+    selects = follow_up(finder, samples, [deploy(10.0, "冻河", location=(0, 0))], tl.classify).selects
     assert [(s.deploy, s.start) for s in selects] == [(0, 20.0)]
     assert tl.peak <= 30, tl.peak
 
@@ -802,8 +807,9 @@ def test_unsure_release_is_not_asked_when_every_possible_count_writes_the_same_u
 
 
 def test_select_then_effect_after_a_sure_release_is_asked_with_once_and_every_time():
-    # 点开放过一次（标记随即消失）；之后点开一次，头顶开始一段深色标记，但之前没读到就绪：第二次要核对
-    rs = readings(idle(18.0, 20.0), steady(20.0, 21.2), [(21.2, None), (21.4, None)], idle(21.6, 40.0))
+    # 点开放过一次（就绪 0.8 秒后点开，即时；标记随即消失）；之后点开一次，头顶开始一段深色标记，但之前没读到就绪：
+    # 第二次要核对
+    rs = readings(idle(18.0, 20.4), steady(20.4, 21.2), [(21.2, None), (21.4, None)], idle(21.6, 40.0))
     rs += readings([(40.0, None), (40.2, None)], steady(40.4, 45.0, ACTIVE), idle(45.0, 50.0))
     selects = [select_at(21.2, 21.4), select_at(40.0, 40.2)]
     events = skill_events([operator()], selects, {0: rs}, present=lambda d, t: True)
@@ -826,3 +832,88 @@ def test_marker_gone_well_before_the_select_is_not_released_by_it_but_a_tap_just
     # 点中单位的那一下标记先读不到，面板 0.2 秒后才出现：照样是点开放了技能
     events = skill_events([operator()], [select_at(20.4, 20.6)], {0: rs}, present=lambda d, t: True)
     assert [(e.released, e.basis, e.unsure) for e in events] == [(20.6, ReleaseBasis.SELECT, False)]
+
+
+# ---- 技能机制（游戏数据）、提前结束技能、自己移动的单位、卡片可部署的时刻 ----
+
+FIRST = readings(idle(20.0, 24.0), steady(24.0, 28.0), steady(28.0, 38.0, ACTIVE), idle(38.0, 43.0))
+
+
+def test_active_span_as_long_as_the_skill_lasts_is_a_release():
+    # 第二段深色标记前没读到就绪（标记被挡住）：只看画面不算；段长 10 秒和技能持续时间对得上，算一次释放
+    rs = readings(FIRST, idle(43.0, 80.0), steady(80.0, 90.0, ACTIVE), idle(90.0, 95.0))
+    assert active_onsets(rs) == [28.0]
+    lasting = Mechanics(duration=(10.0, 10.0), recharge=(30.0, 40.0), reactivates=False)
+    assert active_onsets(rs, lasting) == [28.0, 80.0]
+    # 机制说不准（游戏数据里没有持续时间）时按画面
+    assert active_onsets(rs, Mechanics(None, None, False)) == [28.0]
+    # 算上的释放落在扫描帧之间、没看到点开，留给待确认项
+    timed = operator((SkillInfo(1, SkillTrigger.MANUAL), SkillInfo(2, SkillTrigger.MANUAL, duration=(10, 10))))
+    events = skill_events([timed], [], {0: rs})
+    assert [(e.released, e.unsure) for e in events] == [(28.0, True), (80.0, True)]
+    assert items_at(compiled([timed], [], events), "/opers/0/skill_usage")
+
+
+def test_skill_that_cannot_have_recharged_is_not_released_again():
+    rs = readings(FIRST, steady(43.0, 45.0), steady(45.0, 55.0, ACTIVE), idle(55.0, 60.0))
+    assert active_onsets(rs) == [28.0, 45.0]
+    slow = Mechanics(duration=(10.0, 10.0), recharge=(30.0, 40.0), reactivates=False)
+    # 上一次 28 秒放的，持续 10 秒、技力 30 秒才回满：45 秒不可能又放了一次
+    assert active_onsets(rs, slow) == [28.0]
+
+
+def test_skill_that_reactivates_by_itself_is_not_another_release():
+    rs = readings(FIRST, steady(43.0, 45.0), steady(45.0, 50.0, ACTIVE), idle(50.0, 60.0))
+    plain = Mechanics(duration=(20.0, 20.0), recharge=None, reactivates=False)
+    again = Mechanics(duration=(20.0, 20.0), recharge=None, reactivates=True)
+    assert active_onsets(rs, plain) == [28.0, 45.0]
+    assert active_onsets(rs, again) == [28.0]  # 还在上一次的持续时间里：过载、替身那样自己又生效
+    later = readings(FIRST, idle(43.0, 70.0), steady(70.0, 72.0), steady(72.0, 80.0, ACTIVE), idle(80.0, 85.0))
+    assert active_onsets(later, again) == [28.0, 72.0]  # 过了持续时间，又是作者放的
+
+
+def test_pressing_stop_while_the_skill_lasts_is_an_early_stop_not_a_release():
+    # 28 秒放的技能，36 秒点开按 STOP，面板消失以后技能就结束了
+    rs = readings(idle(20.0, 24.0), steady(24.0, 28.0), steady(28.0, 36.0, ACTIVE), idle(36.4, 50.0))
+    stop = replace(select_at(36.0, 36.4), stop=True)
+    (found,) = skill_stops([operator()], [stop], {0: rs})
+    assert (found.deploy, found.select) == (0, 0)
+    # 点开看了看、没按：之后头顶还是生效的标记
+    still = readings(idle(20.0, 24.0), steady(24.0, 28.0), steady(28.0, 42.0, ACTIVE), idle(42.0, 50.0))
+    assert skill_stops([operator()], [stop], {0: still}) == []
+    # 技能按钮没显示 STOP：不是提前结束，也不算一次释放
+    assert skill_stops([operator()], [select_at(36.0, 36.4)], {0: rs}) == []
+    assert [e.released for e in skill_events([operator()], [stop], {0: rs})] == [28.0]
+
+
+def test_stop_shown_on_the_panel_is_read_into_the_select(res, tmp_path):
+    frames = g_frames(
+        (300, normal(boxes=((0, 0),))), (7, g_side(10, "冻河", stop=True)), (100, normal(boxes=((0, 0),)))
+    )
+    _, selects, *_ = follow(res, frames, tmp_path, [deploy(10.0, "冻河", location=(0, 0))])
+    assert [s.stop for s in selects] == [True]
+
+
+def test_unit_that_flew_to_another_tile_is_found_by_the_detector(res, tmp_path):
+    # 予愿安洁莉娜部署在 (2, 1)，放技能后飞到 (0, 0)；19 秒点开她之前，检测框框到的是 (0, 0)
+    frames = g_frames((150, normal(boxes=((2, 1),))), (50, normal(boxes=((0, 0),))))
+    finder, samples, _ = skill_finder(res, frames, tmp_path)
+    events = [deploy(5.0, "予愿安洁莉娜", location=(2, 1))]
+    location, proof = finder.position(samples, events, 0, 19.0, "position-01.jpg")
+    assert location == (Candidate((0, 0), 0.95),) and proof
+    # 还在部署格：照实给出部署格，草稿不写设置单位坐标
+    location, _ = finder.position(samples, events, 0, 12.0, "position-02.jpg")
+    assert location == (Candidate((2, 1), 1.0),)
+
+
+def test_card_is_available_by_the_cost_on_the_card_not_the_data_cost():
+    # 凛御银灰那样改了待部署区费用：卡上写 6 费，这次部署的费用降幅（数据费用）是 12；费用每 0.5 秒回 1
+    card = Card("sniper", 6, None, False, (100, 600, 160, 700))
+    samples = [Sample(i, i * 0.5, Screen.BATTLE, i, None, (card,)) for i in range(16)]
+    assert available_since(samples, 15, card, 12, redeploy=False).time == 3.0
+    # 卡片读不出时退回到费用降幅
+    blind = [replace(s, cards=None) for s in samples]
+    assert available_since(blind, 15, None, 12, redeploy=False).time == 6.0
+    # 卡片在冷却：从冷却结束算起
+    cooling = [replace(s, cards=(replace(card, cooldown=s.index < 10),)) for s in samples]
+    assert available_since(cooling, 15, card, 12, redeploy=True).time == 5.0

@@ -8,7 +8,7 @@ from dataclasses import replace
 import pytest
 from test_deploy_confirm import PREPLACED, F, finder_of, side, timeline
 from test_draft_compiler import compile_, deploy, items_at, observe
-from test_skills import G, g_frames, g_side, normal, skill_finder
+from test_skills import READY, G, g_frames, g_side, normal, skill_finder
 from test_summon_flow import choose, deploy_event, draft_of, finalize, rejected
 
 from maavideo2copilot.analyze.pipeline import follow_up
@@ -49,7 +49,8 @@ def followed(res, frames, tmp_path, events, preplaced=None, kills=(), geo=None):
     finder.units = list(finder.devices)  # 没跑 find：面板也要认得出本关的关卡装置
     if geo is not None:
         finder.geo = geo(finder.geo)
-    return follow_up(finder, samples, events, tl.classify, kills=kills)
+    f = follow_up(finder, samples, events, tl.classify, kills=kills)
+    return f.deployments, f.selects, f.skill_events, f.unread, f.retreats, f.departures
 
 
 def tocka(t=10.0, paid=18):
@@ -73,9 +74,10 @@ def test_unit_gone_after_being_opened_is_a_retreat_written_by_name(res, tmp_path
     assert [(r.deploy, r.select, r.refund, r.expected) for r in retreats] == [(0, 0, 9, 9)]
     assert departures == [] and not [e for e in skills if e.released is not None]
     draft = compile_(replace(observe(events), selects=tuple(selects), retreats=tuple(retreats)))
+    # 撤退的条件是上一个动作结束：点开前等了 8 秒，择时，没有锚点，全部用前置延时
     assert draft["copilot"]["actions"][:2] == [
         {"type": "Deploy", "name": "冻河", "location": [2, 1], "direction": "Right"},
-        {"type": "Retreat", "name": "冻河"},
+        {"type": "Retreat", "name": "冻河", "pre_delay": 8000},
     ]
     assert not items_at(draft, "/actions/1")  # 返还 9 = 付出 18 的一半
     # 撤退的证据：点选面板，以及撤退前后的画面
@@ -142,7 +144,7 @@ def test_summon_or_device_retreat_is_written_by_the_tile_that_emptied(res, tmp_p
         (1, (Candidate(TILE, 1.0),), None, None)
     ]
     draft = compile_(replace(observe(events), selects=tuple(selects), retreats=tuple(retreats)))
-    assert draft["copilot"]["actions"][2] == {"type": "Retreat", "location": [2, 1]}
+    assert draft["copilot"]["actions"][2] == {"type": "Retreat", "location": [2, 1], "pre_delay": 8000}
 
 
 def test_retreat_among_same_name_units_that_cannot_be_told_apart_asks_the_tile(res, tmp_path):
@@ -185,9 +187,38 @@ def test_retreat_of_a_unit_placed_by_the_stage_is_asked(res, tmp_path):
     events, selects, _, _, retreats, _ = followed(res, frames, tmp_path, events, preplaced=PREPLACED)
     assert [(r.deploy, r.preplaced, r.location) for r in retreats] == [(None, "指挥终端", (Candidate((1, 1), 1.0),))]
     draft = compile_(replace(observe(events), selects=tuple(selects), retreats=tuple(retreats)))
-    assert draft["copilot"]["actions"][1] == {"type": "Retreat", "location": [1, 1]}
+    assert draft["copilot"]["actions"][1] == {"type": "Retreat", "location": [1, 1], "pre_delay": 8000}
     [item] = items_at(draft, "/actions/1")
     assert item["kind"] == ACTION and item["reason"] == RETREAT_PREPLACED_REASON.format("指挥终端")
+
+
+def terminal_opened(after):
+    """指挥终端预先摆在 (1, 1)，头顶有就绪标记；20 秒点开它按了“启动！”，之后的常规机位画面是 after。"""
+    ready = normal(white=((1, 1),), boxes=((1, 1),), marker=READY)
+    return g_frames((200, ready), (6, g_side(10, "指挥终端")), (100, after))
+
+
+def device_follow(res, tmp_path, frames):
+    finder, samples, tl = skill_finder(res, frames, tmp_path, preplaced=PREPLACED)
+    finder.units = list(finder.devices)
+    return follow_up(finder, samples, [deploy(5.0, "冻河", location=TILE)], tl.classify)
+
+
+def test_pressing_the_skill_of_a_preplaced_device_is_not_a_retreat(res, tmp_path):
+    # 按了技能以后终端外观变了（格子不再是原来的样子），检测框还框得到它，头顶的就绪标记没了
+    found = device_follow(res, tmp_path, terminal_opened(normal(boxes=((1, 1),))))
+    assert found.retreats == []
+    assert [(s.select, s.name, s.location) for s in found.device_skills] == [(0, "指挥终端", (1, 1))]
+    obs = replace(observe(found.deployments), selects=tuple(found.selects), device_skills=tuple(found.device_skills))
+    draft = compile_(obs)
+    assert draft["copilot"]["actions"][1] == {"type": "Skill", "location": [1, 1]}  # 按格子写，不列撤下的待确认项
+    assert not items_at(draft, "/actions/1")
+
+
+def test_preplaced_device_that_really_vanished_is_still_a_retreat_to_check(res, tmp_path):
+    found = device_follow(res, tmp_path, terminal_opened(normal()))
+    assert found.device_skills == []
+    assert [(r.preplaced, r.location) for r in found.retreats] == [("指挥终端", (Candidate((1, 1), 1.0),))]
 
 
 def test_operator_gone_without_being_opened_is_a_departure(res, tmp_path):
@@ -236,11 +267,12 @@ def test_retreat_follows_the_deploy_name_and_role_of_a_same_name_operator(res):
     events = [deploy_event("凯尔希", (2, 0)), deploy_event("Mon3tr", TILE, t=30.0, role=(Candidate("medic", 1.0),))]
     retreat = Retreat(40.0, None, 1, (Candidate(TILE, 1.0),), None, None, GONE)
     draft = draft_of(res, events, retreats=[retreat])
-    assert draft["copilot"]["actions"][2] == {"type": "Retreat", "name": "Mon3tr", "role": "medic"}
+    # 撤退在上一个动作结束 10 秒后：择时动作，没有锚点，全部用前置延时
+    assert draft["copilot"]["actions"][2] == {"type": "Retreat", "name": "Mon3tr", "role": "medic", "pre_delay": 10000}
     # 召唤物 Mon3tr 按格子撤退，不写 role
     summon = [deploy_event("凯尔希", (2, 0)), deploy_event("Mon3tr", (1, 0), UnitKind.SUMMON, t=30.0)]
     draft = draft_of(res, summon, retreats=[replace(retreat, location=(Candidate((1, 0), 1.0),))])
-    assert draft["copilot"]["actions"][2] == {"type": "Retreat", "location": [1, 0]}
+    assert draft["copilot"]["actions"][2] == {"type": "Retreat", "location": [1, 0], "pre_delay": 10000}
 
 
 def test_retreat_of_a_deploy_with_an_unsure_name_asks_the_same_name():
@@ -524,7 +556,7 @@ def test_retreat_follows_a_deploy_location_asked_for_any_reason(res):
     for p in draft["pending"]:
         if p["pointer"].endswith("/location"):
             p["chosen"] = [1, 1]
-    assert finalize(draft)["actions"][1] == {"type": "Retreat", "location": [1, 1]}
+    assert finalize(draft)["actions"][1] == {"type": "Retreat", "location": [1, 1], "pre_delay": 10000}
 
 
 def test_retreat_of_an_unsure_category_is_rewritten_by_the_chosen_category(res):
@@ -538,8 +570,9 @@ def test_retreat_of_an_unsure_category_is_rewritten_by_the_chosen_category(res):
     assert [p for p in draft["pending"] if p["kind"] == CATEGORY]
     assert draft["retreat_units"] == [{"retreat": "/actions/2", "unit": "/actions/1"}]
     operator = finalize(choose(draft, category="operator"))["actions"][2]
-    assert operator == {"type": "Retreat", "name": "Mon3tr", "role": "medic"}
-    assert finalize(choose(draft, category="summon"))["actions"][2] == {"type": "Retreat", "location": [2, 1]}
+    assert operator == {"type": "Retreat", "name": "Mon3tr", "role": "medic", "pre_delay": 10000}
+    summon = finalize(choose(draft, category="summon"))["actions"][2]
+    assert summon == {"type": "Retreat", "location": [2, 1], "pre_delay": 10000}
 
 
 def test_retreat_of_a_preplaced_unit_sharing_a_deployed_units_name_is_asked(res, tmp_path):
@@ -572,7 +605,8 @@ def test_redeploy_soon_after_a_defeat_on_the_same_tile_uses_that_tile(res, tmp_p
     finder, samples = finder_of(res, frames, tmp_path)
     events = finder.find(samples)
     assert [(e.name[0].value, e.location[0].value) for e in events] == [("冻河", TILE), ("能天使", TILE)]
-    events, _, _, _, retreats, departures = follow_up(finder, samples, events, lambda img, boxes: [None] * len(boxes))
+    found = follow_up(finder, samples, events, lambda img, boxes: [None] * len(boxes))
+    events, retreats, departures = found.deployments, found.retreats, found.departures
     assert [x.deploy for x in departures] == [0]
     assert not items_at(draft_of(res, events, retreats=retreats, departures=departures), "/actions/1/location")
 

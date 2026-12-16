@@ -30,6 +30,7 @@ FIELD_LABELS = {
     "skill_action": "技能动作",
     "retreat": "撤退",
     "bullet_time": "子弹时间",
+    "set_unit_location": "设置单位坐标",
     "skill_usage": "技能用法",
 }
 CATEGORY_LABELS = {
@@ -93,6 +94,7 @@ def evaluate(
             "part": sample.part,
             "battle": sample.battle,
             "corrections": [{"pointer": c.pointer, "value": c.value, "reason": c.reason} for c in sample.corrections],
+            "skill_stops": [{"action": s.action, "reason": s.reason} for s in sample.stops],
             "output": rel.as_posix(),
             "analyze_exit_code": code,
         }
@@ -111,6 +113,7 @@ def evaluate(
                 case.sample.unverifiable,
                 case.symmetric,
                 case.self_triggered,
+                case.sample.skill_stops,
             )
             for field, counts in result["fields"].items():
                 for category, count in counts.items():

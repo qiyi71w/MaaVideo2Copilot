@@ -7,8 +7,17 @@ from typing import Any
 
 from maavideo2copilot.resources import ResourceError, Resources
 
-# 时机条件和前置延时。生成的作业不写这些字段（ADR-0002）。
-TIMING_FIELDS = ("kills", "costs", "cost_changes", "cooling", "elapsed_time", "pre_delay")
+# 时机条件和前置延时：字段 -> 允许的最小值（None 表示可以是任意整数，例如 cost_changes 可以是负数）。生成的作业只写
+# kills、cost_changes 和 pre_delay（ADR-0002），人写的其他条件也按协议检查。
+TIMING_FIELDS: dict[str, int | None] = {
+    "kills": 0,
+    "costs": 0,
+    "cost_changes": None,
+    "cooling": -1,
+    "elapsed_time": 0,
+    "pre_delay": 0,
+    "post_delay": 0,
+}
 
 # 各动作类型（英文名）的必填字段；元组表示其中至少填一个。
 REQUIRED_FIELDS: dict[str, tuple[str | tuple[str, ...], ...]] = {
@@ -177,9 +186,10 @@ def _check_action(where: str, action: Any, protocol: CopilotProtocol) -> list[st
         issues.append(f"{where}：distance 必须是两个数 [x, y]，现在是 {action['distance']!r}")
     if "skill_usage" in action and not (is_int(action["skill_usage"]) and 0 <= action["skill_usage"] <= 3):
         issues.append(f"{where}：技能用法（skill_usage）必须是 0–3 的整数，现在是 {action['skill_usage']!r}")
-    timing = [f for f in TIMING_FIELDS if f in action]
-    if timing:
-        issues.append(f"{where}：动作里有时机条件 {'、'.join(timing)}，生成的作业只用即时动作")
+    for key, low in TIMING_FIELDS.items():
+        if key in action and not (is_int(action[key]) and (low is None or action[key] >= low)):
+            bound = "整数" if low is None else f"不小于 {low} 的整数"
+            issues.append(f"{where}：{key} 必须是{bound}，现在是 {action[key]!r}")
     return issues
 
 

@@ -19,9 +19,12 @@
   - 点开的面板常常整段落在两张扫描帧之间、逐帧也没找到。没有释放的点选时，标记消失以后单位还在场上：接着读到
     深色标记（技能生效）的算释放；只是消失、没有别的依据的，按可能放了算、要核对（ReleaseBasis.VANISHED）。
   - 接连读到深色标记（见 active_onsets）、前后又没有已经算上的释放：就绪标记和点开都落在扫描帧之间，也算一次释放。
+    哪些深色标记段算释放先看游戏数据的技能机制（见 mechanics）：技力回不满时不可能又放了一次，会自己再次生效的技能
+    （过载、替身干员）在上一次的持续时间里再出现的不算，段长和持续时间对得上的算；说不准时按画面上的就绪读数。
   - 撤退的点选、单位离场时标记消失都不算释放。撤退和被打倒时“剩余可放置角色”加 1，读得出时按它判断单位还在
     不在（技能特效可能让检测框一时框不到单位），读不出时看检测框（见 DeployFinder.left_after、stays）。
   - 中间只有读不到的帧、没读到标记不在的两段就绪是同一段：标记没有被看到消失过。
+  - 面板上技能按钮显示 STOP 的点选：技能正在持续，不是释放。之后技能结束（见 skill_stops）的是提前结束技能。
 - 后续证据（见 revise）：之后点开同一名单位时面板上再读到的名字和几技能、攻击范围高亮给出的朝向，
   部署后常规机位检测框持续框到的格子，以及就绪标记（手动技能才有）都用来修正部署时拿不准的读数，修正以后草稿再
   按阈值决定要不要列待确认项。
@@ -49,6 +52,7 @@ from maavideo2copilot.observation import (
     ReleaseBasis,
     SkillEvent,
     SkillInfo,
+    SkillStop,
     SkillTrigger,
     UnitKind,
     UnitSelect,
@@ -270,13 +274,46 @@ def _active(readings: Sequence[Reading], start: float, end: float, least: int = 
 _ACTIVE_GAP = 3.0  # 两次深色读数相隔不超过它（秒）、中间又没有就绪读数，算同一次技能生效（中间可能被界面或机位挡住）
 # 之前没读到就绪标记的深色读数段，至少要有这么多次（约 2 秒）才算放了技能（放下时落地动画会误读一两次）
 _ACTIVE_LONG = 10
+# 拿技能机制（持续时间、技力回满时间）比较生效段时的余量（游戏秒）：扫描帧的间隔、标记被挡住的头尾、游戏时钟的误差
+_MECHANICS_SLACK = 2.0
 
 
-def active_onsets(readings: Sequence[Reading]) -> list[float]:
+@dataclass(frozen=True)
+class Mechanics:
+    """一次部署可能带的手动技能的机制（几技能没定时合并各候选，见 mechanics）：持续的游戏秒数、技力回满要的游戏秒数
+    （都是区间，有一个候选说不准就是 None），以及放过以后会不会自己再次生效（有一个候选会就算）。"""
+
+    duration: tuple[float, float] | None
+    recharge: tuple[float, float] | None
+    reactivates: bool
+
+
+def _span(values: Sequence[tuple[float, float] | None]) -> tuple[float, float] | None:
+    if not values or any(v is None for v in values):
+        return None
+    return min(v[0] for v in values if v), max(v[1] for v in values if v)
+
+
+def mechanics(event: DeployEvent) -> Mechanics | None:
+    """这次部署可能带的手动技能的机制（游戏数据技能表，见 resources.Skill）；没有手动技能的候选时为 None。"""
+    manual = _possible(event, SkillTrigger.MANUAL)
+    if not manual:
+        return None
+    return Mechanics(
+        _span([s.duration for s in manual]), _span([s.recharge for s in manual]), any(s.reactivates for s in manual)
+    )
+
+
+def active_onsets(
+    readings: Sequence[Reading], mech: Mechanics | None = None, game: Callable[[float], float] = lambda t: t
+) -> list[float]:
     """看得出是放了技能的技能生效段的开始时刻。深色读数连成段（相隔不超过 _ACTIVE_GAP 秒、中间没有就绪读数），
-    至少读到 _ACTIVE_MIN 次（单独一次是误读）。这名单位的第一段，前面读到过就绪标记、或者够长（_ACTIVE_LONG，放下
-    就好了、马上放掉）就算；之后的段，上一段以后要至少读到 _READY_MIN 次就绪才算。评估视频上有的技能放过以后每隔
-    十几到二十几秒又出现一段深色标记（结城理没有就绪读数，塔露拉前面只闪一次就绪），不是又放了一次。"""
+    至少读到 _ACTIVE_MIN 次（单独一次是误读）。先按技能机制（mech，游戏数据；game 把视频时间换成游戏时钟）判断：
+    - 离上一次算上的释放太近、技力不可能回满（短于最短的持续时间加最短的回满时间）的段，不是又放了一次；
+    - 会自己再次生效的技能（过载、替身干员），落在上一次释放可能的持续时间里的段，是技能自己再次生效；
+    - 段的长短和技能的持续时间对得上，算一次释放（会自己再次生效的技能除外：分不出是不是自己生效）。
+    机制说不准的情况按画面：这名单位的第一段，前面读到过就绪标记、或者够长（_ACTIVE_LONG，放下就好了、马上放掉）
+    就算；之后的段，上一段以后要至少读到 _READY_MIN 次就绪才算。"""
     runs: list[tuple[int, list[float]]] = []  # (这段之前、上一段以后读到就绪的次数, 各次深色读数的时刻)
     ready = 0  # 上一次深色读数以后读到就绪的次数
     for t, c in readings:
@@ -288,15 +325,37 @@ def active_onsets(readings: Sequence[Reading]) -> list[float]:
             else:
                 runs.append((ready, [t]))
             ready = 0
-    onsets, seen = [], False
+    onsets: list[float] = []
+    seen = False
     for before, times in runs:
         if len(times) < _ACTIVE_MIN:
             continue
+        start = times[0]
+        if onsets and mech is not None and _too_soon(game(start) - game(onsets[-1]), mech):
+            seen = True
+            continue
+        length = game(times[-1]) - game(start)
+        fits = (
+            mech is not None
+            and not mech.reactivates
+            and mech.duration is not None
+            and mech.duration[0] - _MECHANICS_SLACK <= length <= mech.duration[1] + _MECHANICS_SLACK
+        )
         first = not seen and (before or len(times) >= _ACTIVE_LONG)
-        if first or before >= _READY_MIN:
-            onsets.append(times[0])
+        if first or fits or before >= _READY_MIN:
+            onsets.append(start)
         seen = True
     return onsets
+
+
+def _too_soon(gap: float, mech: Mechanics) -> bool:
+    """上一次释放以后 gap 游戏秒开始的生效段不可能是又放了一次：会自己再次生效的技能还在上一次可能的持续时间里，
+    或者技力回不满（短于最短的持续时间加最短的回满时间）。"""
+    if mech.duration is None:
+        return False
+    if mech.reactivates and gap <= mech.duration[1] + _MECHANICS_SLACK:
+        return True
+    return mech.recharge is not None and gap < mech.duration[0] + mech.recharge[0] - _MECHANICS_SLACK
 
 
 def _manual(
@@ -323,10 +382,13 @@ def skill_events(
     ready_evidence: Callable[[int, Span], tuple[Evidence, ...]] = lambda d, span: (),
     present: Callable[[int, float], bool | None] = lambda d, t: None,
     costs: Sequence[tuple[float, int]] = (),
+    game: Callable[[float], float] = lambda t: t,
 ) -> list[SkillEvent]:
     """技能就绪和释放的事件，按时间排列。readings 是各部署（deployments 的下标）在场时常规机位扫描帧上的标记读数；
     left(k) 说第 k 次点选以后这名单位不在原来的格子上了（撤退）；ready_evidence 给出一段就绪的证据图；present(d, t)
-    说 t 以后第 d 次部署的单位还在不在原来的格子上（看不出为 None）；costs 是 (视频时间, 费用) 读数。规则见模块说明。"""
+    说 t 以后第 d 次部署的单位还在不在原来的格子上（看不出为 None）；costs 是 (视频时间, 费用) 读数；game 把视频时间
+    换成游戏时钟（技能机制按游戏秒比较）。面板上技能按钮显示 STOP 的点选（技能正在持续）不是释放，提前结束技能另见
+    skill_stops。规则见模块说明。"""
     events: list[SkillEvent] = []
     for d, event in enumerate(deploys):
         auto = _possible(event, SkillTrigger.AUTO)
@@ -338,7 +400,7 @@ def skill_events(
         gives = _agreed(s.gives_cost for s in manual)
         rs = readings.get(d, ())
         ours = [(k, s) for k, s in enumerate(selects) if s.deploy == d]
-        mine = [(k, s) for k, s in ours if not left(k)]
+        mine = [(k, s) for k, s in ours if not left(k) and not s.stop]
         retreats = [s for k, s in ours if left(k)]
         # 给费技能点开以后费用跳升：同一次跳升只算给它之前最后一次点开（接连点开两次时不重复算）
         jumps: dict[float, tuple[int, UnitSelect]] = {}
@@ -397,7 +459,8 @@ def skill_events(
         # 不在任何一段就绪里的点选（没读到就绪标记，例如标记被挡住、或者整段落在扫描帧之间）：给费技能点开后费用
         # 跳升，或者点开以后开始一段看得出是放了技能的深色标记（见 active_onsets），算一次释放。离已经算上的释放
         # 不到 _ACTIVE_WITHIN 秒的是同一次（同一次点开被读成前后两次点选）
-        onsets = active_onsets(rs) if manual else []
+        mech = mechanics(event)
+        onsets = active_onsets(rs, mech, game) if manual else []
         done = [e.released for e in events if e.deploy == d and e.released is not None]
         for k, s in mine:
             if any(corroborates(s, span) for span in spans) or any(abs(s.end - t) <= _ACTIVE_WITHIN for t in done):
@@ -412,13 +475,35 @@ def skill_events(
                 continue
             done.append(s.end)
         # 其余看得出是放了技能的深色标记段、前后又没有已经算上的释放：逐帧补看也没找到点开（例如刚放下技能就好了、
-        # 马上放掉）。按放了算，释放时刻取第一次读到深色标记；要核对：评估视频上有的技能放过以后会自己再次生效
-        # （维什戴尔、塔露拉、结城理，前面闪一下就绪标记就换成深色），和作者又放了一次分不出来
+        # 马上放掉）。按放了算，释放时刻取第一次读到深色标记；要核对：技能机制说不准的时候，技能自己再次生效和作者
+        # 又放了一次分不出来
         for onset in onsets:
-            if not any(t - _RELEASE_LAG <= onset <= t + _ACTIVE_WITHIN for t in done):
+            near = any(t - _RELEASE_LAG <= onset <= t + _ACTIVE_WITHIN for t in done)
+            # 技能机制说这时不可能又放了一次（技力回不满、或者是技能自己再次生效）的不算
+            earlier = [t for t in done if t < onset]
+            if not near and not (mech is not None and earlier and _too_soon(game(onset) - game(max(earlier)), mech)):
                 add(None, onset, ReleaseBasis.ACTIVE, unsure=True)
                 done.append(onset)
     return sorted(events, key=lambda e: (e.released or e.ready_start or 0.0, e.deploy))
+
+
+def skill_stops(
+    deploys: Sequence[DeployEvent],
+    selects: Sequence[UnitSelect],
+    readings: Mapping[int, Sequence[Reading]],
+    left: Callable[[int], bool] = lambda k: False,
+) -> list[SkillStop]:
+    """提前结束技能：点开场上干员时面板上技能按钮显示 STOP（技能正在持续），这次点选不是撤退，面板消失以后
+    _ACTIVE_WITHIN 秒内这名干员头顶也没有接着读到技能生效的深色标记（_ACTIVE_MIN 次以上）。还接着读到的是点开看了看、
+    没有按。按时间排列。"""
+    stops = []
+    for k, s in enumerate(selects):
+        if not s.stop or s.deploy is None or left(k) or not operator_deploy(deploys[s.deploy]):
+            continue
+        if _active(readings.get(s.deploy, ()), s.end, s.end + _ACTIVE_WITHIN, _ACTIVE_MIN):
+            continue
+        stops.append(SkillStop(s.deploy, k, s.evidence))
+    return stops
 
 
 def corroborates(select: UnitSelect, span: Span) -> bool:
@@ -460,7 +545,7 @@ class SelectRead:
 
 _SEEN_SHARE = 0.6  # 部署后检测框框到某个候选格的常规机位画面至少占这么多
 _SEEN_OTHER = 0.1  # 其他候选格最多被框到这么多
-_FOLLOW_UP = 0.95  # 后续证据定下来的取值的把握
+FOLLOW_UP = 0.95  # 后续证据定下来的取值的把握
 # 只有攻击范围高亮、没有朝向箭头时预填的朝向把握：低于朝向的待确认阈值，仍然提问（评估视频上高亮单独错过一次）
 _HIGHLIGHT_ONLY = 0.6
 
@@ -518,7 +603,7 @@ def revise(
         best = max(seen, key=seen.__getitem__)
         others = [v for t, v in seen.items() if t != best]
         if seen[best] >= _SEEN_SHARE and all(v <= _SEEN_OTHER for v in others):
-            event = replace(event, location=(Candidate(best, _FOLLOW_UP),))
+            event = replace(event, location=(Candidate(best, FOLLOW_UP),))
     if not event.direction_free and not event.direction and operator_deploy(event):
         faced = next((r for r in reads if r.select.direction is not None), None)
         if faced is not None:
@@ -528,7 +613,7 @@ def revise(
         top = max(event.direction, key=lambda c: c.confidence).value
         faced = next((r for r in reads if r.select.direction == top), None)
         if faced is not None:
-            event = replace(event, direction=(Candidate(top, _FOLLOW_UP),))
+            event = replace(event, direction=(Candidate(top, FOLLOW_UP),))
             notes += faced.select.evidence
     extra = tuple(dict.fromkeys(e for e in notes if e not in event.evidence))
     return replace(event, evidence=event.evidence + extra) if extra else event

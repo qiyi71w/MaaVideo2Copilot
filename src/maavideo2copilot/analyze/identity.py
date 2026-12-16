@@ -295,12 +295,21 @@ class Identifier:
 
     def skill_infos(self, identity: Identity) -> tuple[SkillInfo, ...]:
         """识别出的干员（技能名能区分形态时只算对得上的形态）可能带的技能：几技能、触发方式、会不会直接给费用、
-        充能次数，不重复。召唤物、关卡装置和没读出名字时为空。"""
+        充能次数和技能机制，不重复。召唤物、关卡装置和没读出名字时为空。"""
         if not identity.operator:
             return ()
         return tuple(
             dict.fromkeys(
-                SkillInfo(n, s.trigger, s.gives_cost, s.charges, s.passive_effect)
+                SkillInfo(
+                    n,
+                    s.trigger,
+                    s.gives_cost,
+                    s.charges,
+                    s.passive_effect,
+                    s.duration,
+                    s.recharge,
+                    s.reactivates,
+                )
                 for form in identity.forms
                 for n, s in enumerate(self._skills(form), 1)
             )

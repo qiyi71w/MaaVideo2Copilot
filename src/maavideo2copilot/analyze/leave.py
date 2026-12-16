@@ -7,7 +7,9 @@
   - 不占部署位的召唤物和关卡装置（棋子、障碍物）看格子：点选前后常规机位上这一格的画面变了，而且变得更像部署
     之前的样子（见 _gone）。
   - 同名的召唤物或关卡装置有几个同时在场时，点选对不上是哪一个：看哪一格的单位不见了；分不清时列出各个格子。
-  - 点开的是预先摆在地图上的装置、它又不见了：同样算撤退，撤退的是预置单位（草稿列为待确认项）。
+  - 点开的是预先摆在地图上的装置、它又不见了：同样算撤退，撤退的是预置单位（草稿列为待确认项）。点开时按了装置的
+    技能（点开前头顶有就绪标记、点开以后标记消失或换成生效的样子，见 _pressed）的不是撤下：装置外观可能随技能变了，
+    记进 device_skills，草稿按格子写技能动作。
   - 干员撤退返还这次部署实际付出费用的一半（向下取整）：点选前后费用的跳升和部署时的费用降幅对照（见 _refund）。
 - 离场列表：撤退以外的离场（被击倒、到时消失、被触发后消耗），不写成动作。
   - 每次部署从放下以后到同一格的下一次部署（同名干员是下一次部署）、或者对局结束，大约每秒看一次格子：格子的画面
@@ -25,7 +27,7 @@
 import itertools
 import math
 import sys
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 
 import numpy as np
@@ -33,13 +35,14 @@ import numpy as np
 from maavideo2copilot.analyze import evidence
 from maavideo2copilot.analyze.deploy import DeployFinder, Sample, blurred, tile_boxes
 from maavideo2copilot.analyze.screen import Screen
-from maavideo2copilot.analyze.skills import associate, operator_deploy
+from maavideo2copilot.analyze.skills import ACTIVE, READY, associate, operator_deploy
 from maavideo2copilot.draft import DEFAULT_THRESHOLDS
 from maavideo2copilot.draft.compiler import uncertainty
 from maavideo2copilot.observation import (
     Candidate,
     Departure,
     DeployEvent,
+    DeviceSkill,
     Evidence,
     Flag,
     LeaveReason,
@@ -48,6 +51,7 @@ from maavideo2copilot.observation import (
 )
 
 Tile = tuple[int, int]
+Classify = Callable[[np.ndarray, Sequence[tuple[int, int, int, int]]], list[str | None]]
 
 _LOOK_BEFORE = 4.0  # 点选以前最多往前这么久找常规机位画面（秒）
 _SETTLE = 0.4  # 点选结束以后过这么久，画面回到常规机位（秒）
@@ -65,6 +69,8 @@ _REGEN_STEP = 2  # 相邻两次费用读数增加不超过这么多，才算自�
 _KILLS_NEAR = 0.6  # 单位消失前后这么多秒内击杀数增加，算被触发后消耗（秒）
 _LIFETIME_SPREAD = 1.0  # 同名单位在场的时长相差不超过它，算到时消失（秒）
 _HIDDEN_BACK = 1.0  # 占用部署位的单位离场时，从最后一次看到它以前这么多秒起逐帧找没扫描到的点选（秒）
+_MARKER_LOOK = 3.0  # 点开预置装置前后各看这么久的技能就绪标记，判断按没按技能（秒）
+_ACTIVE_RUN = 2  # 点开以后接连读到这么多次技能生效的深色标记，算装置进入了技能状态
 MAX_COST = 99  # 费用封顶时读不出返还
 REASON_NOTES = {
     LeaveReason.DEFEATED: "被击倒",
@@ -85,7 +91,8 @@ class _Seen:
 
 class LeaveFinder:
     """撤退和离场列表，见模块说明。samples 是对局内的扫描结果，events 是部署，selects 是点选（按时间排列），
-    kills 是 (视频时间, 击杀数) 读数，end 是对局结束的视频时间。"""
+    kills 是 (视频时间, 击杀数) 读数，end 是对局结束的视频时间；classify 是技能就绪标记的分类器，用来判断点开预置装置
+    时按没按技能（见 _pressed，按了技能的记进 device_skills，不算撤下）。"""
 
     def __init__(
         self,
@@ -95,6 +102,7 @@ class LeaveFinder:
         selects: Sequence[UnitSelect],
         kills: Sequence[tuple[float, int]],
         end: float,
+        classify: Classify | None = None,
     ):
         self.finder = finder
         self.samples = samples
@@ -103,6 +111,8 @@ class LeaveFinder:
         self.selects = selects
         self.kills = kills
         self.end = end
+        self.classify = classify
+        self.device_skills: list[DeviceSkill] = []  # 点开预置装置放的技能，按点选的先后
         self.tiles = {d: e.location[0].value for d, e in enumerate(events) if e.location}
         self._images: dict[int, np.ndarray] = {}
         self._boxes: dict[int, dict[Tile, tuple[slice, slice]]] = {}  # 视角（投影格心表的 id）-> 各格比较的区域
@@ -334,6 +344,12 @@ class LeaveFinder:
             spots = [t for t, u in self.finder.preplaced.items() if u.name == name]
             if before is None or not spots:
                 return None
+            pressed = [t for t in spots if self._pressed(select, t, until)]
+            if len(pressed) == 1 and name is not None:
+                # 按了装置的技能（外观可能随技能变了，装置还在）：写按格子的技能动作，不算撤下
+                self.device_skills.append(DeviceSkill(k, name, pressed[0], select.evidence))
+                print(f"  {select.end:.1f} 秒：点开预置装置 {name} {list(pressed[0])} 放了技能", file=sys.stderr)
+                return None
             tiles = [t for t in spots if self._gone(t, before, after, None)]
             if not tiles:
                 return None
@@ -345,6 +361,21 @@ class LeaveFinder:
         )
         expected = self._expected(deploy) if deploy is not None else None
         return self._record(select, k, deploy, location, (refund, regen, expected), before, after, preplaced)
+
+    def _pressed(self, select: UnitSelect, tile: Tile, until: float | None) -> bool:
+        """点开预置装置按了技能：点开以前 _MARKER_LOOK 秒内这一格头顶读到过技能就绪标记，面板消失以后（到下一次操作
+        为止）读得到标记、却一次也不是就绪（标记随按技能消失或换成生效的样子）；或者面板消失以后接连读到技能生效的
+        深色标记。检测框看得出装置随点选不见了（DeployFinder.boxes_vanished）时不算。没有读标记的模型（classify 为
+        None）时看不出来。"""
+        if self.classify is None or self.finder.boxes_vanished(self.samples, select, tile, until):
+            return False
+        stop = select.end + _MARKER_LOOK if until is None else min(select.end + _MARKER_LOOK, until)
+        before = self.finder.marker_reads(self.samples, tile, select.start - _MARKER_LOOK, select.start, self.classify)
+        after = self.finder.marker_reads(self.samples, tile, select.end + _SETTLE, stop, self.classify)
+        seen = [c for _, c in after if c is not None]
+        if sum(c == ACTIVE for c in seen) >= _ACTIVE_RUN:
+            return True
+        return any(c == READY for _, c in before) and bool(seen) and READY not in seen
 
     def _absent_indices(self, candidates: Sequence[int]) -> set[int]:
         return {s.index for d in candidates if (s := self._absent(d)) is not None}
