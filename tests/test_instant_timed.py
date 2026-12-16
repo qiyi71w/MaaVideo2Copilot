@@ -1,10 +1,12 @@
 """即时与择时、技能动作和技能用法动作、提前结束技能、设置单位坐标、预置装置的技能：合成的部署观测编译成草稿。"""
 
 from dataclasses import replace
+from types import SimpleNamespace
 
 import pytest
 from test_draft_compiler import cands, compile_, deploy, evidence, items_at, observe
 
+from maavideo2copilot.analyze.pipeline import FollowUp, unit_positions
 from maavideo2copilot.draft.timing import PREVIOUS, Step, cost_anchor, plan, step_rates
 from maavideo2copilot.observation import (
     DeviceSkill,
@@ -238,6 +240,54 @@ def test_unit_back_on_its_tile_is_registered_again_before_an_auto_release():
         ("SkillDaemon", None),
     ]
     assert draft["copilot"]["opers"][0]["skill_usage"] != 0
+
+
+class _Flying:
+    """假的 DeployFinder.position：予愿安洁莉娜 back 秒以前飞在 (4, 2)，之后回到部署格 (1, 1)。"""
+
+    def __init__(self, back: float):
+        self.back = back
+        self.asked: list[float] = []
+
+    def position(self, samples, events, d, when, name):
+        self.asked.append(when)
+        tile = (4, 2) if when <= self.back else (1, 1)
+        return cands((tile, 0.99)), evidence(when, "检测框")
+
+
+def test_unit_back_on_its_tile_after_a_stop_is_registered_again_at_the_earliest_action():
+    # 予愿安洁莉娜 40 秒飞起时按 STOP（先登记到 (4, 2)），41 秒回到部署格；50 秒部署别的单位，很久以后 90 秒才靠技能
+    # 用法自动放技能。改回 (1, 1) 要写在能确定她回去的最早位置（50 秒的部署之前），不能拖到 90 秒那次释放之前：
+    # 中间 MAA 按登记的 (4, 2) 去看就绪标记，她好了也不会自动放
+    name = "予愿安洁莉娜"
+    deploys = [
+        timed_deploy(14.0, name, drag=13.5, available=None),
+        timed_deploy(50.0, "冻河", drag=49.5, available=None, location=(3, 3)),
+    ]
+    selects = (select(40.0, 40.4, name=name), select(90.0, 90.5, name=name))
+    stops = (SkillStop(0, 0, evidence(40.0, "技能按钮显示 STOP")),)
+    found = FollowUp(deploys, list(selects), [release(0, 89.0, 1, 90.5)], [], [], [], list(stops), [])
+    samples = [SimpleNamespace(time=t) for t in range(10, 120)]
+    moves = unit_positions(_Flying(back=41.0), samples, found, {0})
+    assert [(m.before, m.location[0].value) for m in moves] == [(40.0, (4, 2)), (42.0, (1, 1)), (90.0, (1, 1))]
+    obs = replace(
+        observe(deploys),
+        selects=selects,
+        skill_stops=stops,
+        skill_events=tuple(found.skill_events),
+        unit_moves=tuple(moves),
+    )
+    assert [(a["type"], a.get("name"), a.get("location")) for a in actions(compile_(obs))] == [
+        ("Deploy", name, [1, 1]),
+        ("SetUnitLocation", name, [4, 2]),
+        ("Skill", name, None),
+        ("SetUnitLocation", name, [1, 1]),
+        ("Deploy", "冻河", [3, 3]),
+        ("SkillDaemon", None, None),
+    ]
+    # 一直没回去：不记改回的那条，下一个按名字的动作之前照常看
+    moves = unit_positions(_Flying(back=200.0), samples, found, {0})
+    assert [(m.before, m.location[0].value) for m in moves] == [(40.0, (4, 2)), (90.0, (4, 2))]
 
 
 @pytest.mark.parametrize("seen", [cands(((4, 2), 0.6), ((4, 3), 0.3)), cands(((1, 1), 0.6), ((4, 2), 0.35))])
