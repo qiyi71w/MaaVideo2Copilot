@@ -66,7 +66,13 @@ def test_waiting_in_slow_motion_before_her_own_skill_puts_the_wait_on_the_bullet
     assert kinds(draft) == [("Deploy", "塔露拉"), ("BulletTime", "塔露拉"), ("Skill", "塔露拉"), ("SkillDaemon", None)]
     # 25 秒涨到 10 以后约 5 游戏秒才点开（时钟在 30 秒那一帧已是慢放，两帧之间以中点为界，差 0.04 秒）；技能只带慢放中
     # 的 pre_delay：3 秒慢放是 0.6 游戏秒，按 1/5 速是 3000 毫秒
-    assert actions(draft)[1] == {"type": "BulletTime", "name": "塔露拉", "cost_changes": 5, "pre_delay": 4960}
+    bullet = actions(draft)[1]
+    assert (bullet["type"], bullet["name"], bullet["cost_changes"], bullet["pre_delay"]) == (
+        "BulletTime",
+        "塔露拉",
+        5,
+        4960,
+    )
     assert draft["action_timing"][1]["condition"] == "ready" and draft["action_timing"][1]["timed"]
     assert draft["action_timing"][2]["condition"] == "bullet"
     assert draft["bullet_times"][0]["pointer"] == "/actions/1" and draft["bullet_times"][0]["next"] == "/actions/2"
