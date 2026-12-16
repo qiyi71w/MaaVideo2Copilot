@@ -494,13 +494,14 @@ def skill_stops(
     left: Callable[[int], bool] = lambda k: False,
 ) -> list[SkillStop]:
     """提前结束技能：点开场上干员时面板上技能按钮显示 STOP（技能正在持续），这次点选不是撤退，面板消失以后
-    _ACTIVE_WITHIN 秒内这名干员头顶也没有接着读到技能生效的深色标记（_ACTIVE_MIN 次以上）。还接着读到的是点开看了看、
-    没有按。按时间排列。"""
+    （标记还会留 _RELEASE_LAG 秒）_ACTIVE_WITHIN 秒内、下一次点开以前，这名干员头顶也没有接着读到技能生效的深色标记
+    （_ACTIVE_MIN 次以上）。还接着读到的是点开看了看、没有按。按时间排列。"""
     stops = []
     for k, s in enumerate(selects):
         if not s.stop or s.deploy is None or left(k) or not operator_deploy(deploys[s.deploy]):
             continue
-        if _active(readings.get(s.deploy, ()), s.end, s.end + _ACTIVE_WITHIN, _ACTIVE_MIN):
+        until = min([s.end + _ACTIVE_WITHIN, *(n.start for n in selects[k + 1 :] if n.start > s.end)])
+        if _active(readings.get(s.deploy, ()), s.end + _RELEASE_LAG, until, _ACTIVE_MIN):
             continue
         stops.append(SkillStop(s.deploy, k, s.evidence))
     return stops

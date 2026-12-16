@@ -11,6 +11,7 @@ from test_deploy_confirm import BARRICADE, PREPLACED, SCREEN, TERMINAL, F, Timel
 from test_draft_compiler import cands, compile_, deploy, evidence, observe
 
 from maavideo2copilot.analyze.deploy import DeployFinder, Sample, StageGeometry, available_since
+from maavideo2copilot.analyze.detector import Box
 from maavideo2copilot.analyze.identity import Identifier, Identity
 from maavideo2copilot.analyze.ocr import Text
 from maavideo2copilot.analyze.pipeline import follow_up, stage_devices, summons_of
@@ -904,6 +905,18 @@ def test_unit_that_flew_to_another_tile_is_found_by_the_detector(res, tmp_path):
     # 还在部署格：照实给出部署格，草稿不写设置单位坐标
     location, _ = finder.position(samples, events, 0, 12.0, "position-02.jpg")
     assert location == (Candidate((2, 1), 1.0),)
+
+
+def test_flying_unit_box_off_the_tile_center_is_a_pending_guess(res, tmp_path):
+    # 飞在空中的单位画得偏：框的格心区域对不上任何格子，按框的中心对到最近的格子，和部署格一起列为候选（待确认）
+    frames = g_frames((150, normal(boxes=((2, 1),))), (50, normal(boxes=((0, 0),))))
+    finder, samples, tl = skill_finder(res, frames, tmp_path)
+    x, y = SCREEN[(0, 0)]
+    flying = [Box(round(x) - 40, round(y) - 15, 80, 30, 0.8)]
+    finder.detector = lambda img: flying if tl.at(img).boxes == ((0, 0),) else tl.detector(img)
+    events = [deploy(5.0, "予愿安洁莉娜", location=(2, 1))]
+    location, proof = finder.position(samples, events, 0, 19.0, "position-01.jpg")
+    assert location == (Candidate((0, 0), 0.5), Candidate((2, 1), 0.5)) and proof
 
 
 def test_card_is_available_by_the_cost_on_the_card_not_the_data_cost():

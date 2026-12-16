@@ -40,7 +40,7 @@ import numpy as np
 
 from maavideo2copilot.analyze import evidence
 from maavideo2copilot.analyze.camera import Placement, Shift, shift_hypotheses
-from maavideo2copilot.analyze.detector import Box, OperatorDetector, occupied_tiles
+from maavideo2copilot.analyze.detector import Box, OperatorDetector, nearest_tile, occupied_tiles
 from maavideo2copilot.analyze.direction import (
     DEFAULT_DIRECTION_THRESHOLDS,
     DirectionJudgement,
@@ -125,6 +125,8 @@ _SELECT_PANELS = 6
 _HIGHLIGHT_SCAN = 40
 _SELECT_NAME = 0.5  # 点选面板上最可能的名字至少有这么大的把握，才拿它对场上的部署
 _SELECT_SPLIT = 0.1  # 两张侧视机位画面之间隔着至少这么久的常规机位画面，算两次点选（秒）
+# 最可能的名字把握不够时，把握不低于它这么多倍的名字都算“差不多像”，其中只有一个在场上时对到这个单位
+_SELECT_CLOSE = 0.8
 _STOP_FRAMES = 3  # 一次点选最多在几帧面板上找技能按钮的 STOP
 _SEEN_SPAN = 20.0  # 部署的格子拿不准时，往后最多看多长时间的检测框（秒）
 _SEEN_FRAMES = 8  # 往后看的检测框最多取几张画面
@@ -1268,9 +1270,15 @@ class DeployFinder:
         identity = self.identifier.identify([p for _, p in panels], True, [*self.units, *preplaced], roster=self.roster)
         when = self.video.time(indices[0])
         # 对场上的部署只看最可能的名字：点开时面板淡入淡出，几帧读不全会拉低把握，名字又只在这时场上的部署里找，
-        # 不会对到不在场上的单位。修正部署的名字时（skills.revise）才要求读得准。
+        # 不会对到不在场上的单位。修正部署的名字时（skills.revise）才要求读得准。最可能的名字把握不够时（例如
+        # “予愿安洁莉娜”读成“子原安法莉娜”，和“安洁莉娜”一样像），看和它差不多像的几个名字里是不是只有一个在场上。
         named = identity.name[0].value if identity.name and identity.name[0].confidence >= _SELECT_NAME else None
         matches = associate(events, when, named) if named is not None else []
+        if named is None and identity.name:
+            close = [c.value for c in identity.name if c.confidence >= identity.name[0].confidence * _SELECT_CLOSE]
+            found = {name: m for name in close if (m := associate(events, when, name))}
+            if len(found) == 1:
+                named, matches = next(iter(found.items()))
         deploy = matches[0] if len(matches) == 1 else None
         if want is not None and deploy != want:
             return None
@@ -1459,8 +1467,9 @@ class DeployFinder:
         """第 d 次部署的单位在 when（按名字的技能、撤退动作开始）以前所在的格子：看 when 以前 _POSITION_LOOK 秒内最后
         几张（_POSITION_FRAMES）常规机位画面上的检测框。部署格在一半以上的画面上框到单位：还在部署格。否则看别的格子：
         至少两张画面框到、又不是这时场上别的单位的部署格，只有一个这样的格子时就是它；不止一个时给出这几个和部署格作为
-        候选，由草稿列为待确认项。画面不够（不到两张、视角拿不准）或者哪里都没框到（检测框常常框不到起飞的单位）时看不出，
-        为 None。name 是证据图的文件名。"""
+        候选，由草稿列为待确认项。按格心区域哪里都没框到时，再看对不上任何格子的框（飞在空中的单位画得偏）按框的中心
+        最近的格子，给出这些格子和部署格作为候选（待确认）。画面不够（不到两张、视角拿不准）或者哪里都没框到（检测框
+        常常框不到起飞的单位）时看不出，为 None。name 是证据图的文件名。"""
         event = events[d]
         if not event.location:
             return None
@@ -1473,6 +1482,8 @@ class DeployFinder:
             and when - s.time <= _POSITION_LOOK
         ][-_POSITION_FRAMES:]
         seen: Counter = Counter()
+        # 按格心区域对不上任何格子的检测框，按框的中心找最近的格子
+        loose: Counter = Counter()
         looked = 0
         last: tuple[int, np.ndarray, list[Box], StageGeometry] | None = None
         for i, frame in self.video.pick(s.index for s in frames):
@@ -1480,26 +1491,34 @@ class DeployFinder:
             if len(views) != 1 or not views[0].known:
                 continue
             boxes = self.detector(frame)
-            seen.update(occupied_tiles(boxes, views[0].normal))
+            centers = views[0].normal
+            seen.update(occupied_tiles(boxes, centers))
+            loose.update({t for b in boxes if not occupied_tiles([b], centers) and (t := nearest_tile(b, centers))})
             looked += 1
             last = (i, frame, boxes, views[0])
         if looked < 2 or last is None:
             return None
         others = {e.location[0].value for k, e in enumerate(events) if k != d and e.location and e.video_time < when}
         moved = sorted(t for t, n in seen.items() if n >= 2 and t != home and t not in others)
+        near = sorted(t for t, n in loose.items() if n >= 2 and t != home and t not in others and t not in seen)
+        away = f"按名字的动作之前：常规机位的检测框，单位已经不在部署的格子 [{home[0]}, {home[1]}] 上"
         if seen[home] * 2 > looked:
             location: tuple[Candidate[Tile], ...] = (Candidate(home, 1.0),)
             note = f"按名字的动作之前：常规机位的检测框，单位在部署的格子 [{home[0]}, {home[1]}] 上"
-        elif not moved:
-            return None
-        else:
+        elif moved:
             share = round(1 / (len(moved) + 1), 3)
             location = (
                 (Candidate(moved[0], FOLLOW_UP),)
                 if len(moved) == 1
                 else tuple(Candidate(t, share) for t in [*moved, home])
             )
-            note = f"按名字的动作之前：常规机位的检测框，单位已经不在部署的格子 [{home[0]}, {home[1]}] 上，突出它现在的格子"
+            note = f"{away}，突出它现在的格子"
+        elif near:
+            share = round(1 / (len(near) + 1), 3)
+            location = tuple(Candidate(t, share) for t in [*near, home])
+            note = f"{away}，框偏离格心区域（可能飞在空中），按框的中心对到最近的格子，突出这一格"
+        else:
+            return None
         i, frame, boxes, geo = last
         top = location[0].value
         img = evidence.draw_grid(frame, geo.normal, geo.tiles, top, [c.value for c in location[1:]], boxes=boxes)
