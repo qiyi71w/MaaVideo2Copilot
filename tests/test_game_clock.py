@@ -3,6 +3,7 @@
 import itertools
 import json
 import math
+from dataclasses import replace
 
 import pytest
 from fake_upstream import LEVEL_FILE, gamedata_files, level_file
@@ -443,6 +444,50 @@ def test_select_with_direct_evidence_of_no_release_is_not_an_unsure_cost_skill()
     # 面板开得够久、读到了 READY：就绪了，可能放了
     ready = UnitSelect(29.0, 30.0, 0, short.name, (), None, short.evidence, ready=29.0)
     assert any(s.source == CostSource.UNSURE_SKILL for s in spans([myrtle], [ready]))
+
+
+def unsure_spans(found: list[gc.SourceSpan]) -> list[tuple[float, float]]:
+    return [(s.start, s.end) for s in found if s.source == CostSource.UNSURE_SKILL]
+
+
+def test_unsure_cost_skill_lasts_its_duration_on_the_game_clock():
+    """给费技能状态不明的时段按游戏时钟走满技能的持续时间：点开后的慢放、暂停不算，2 倍速下视频时间减半。"""
+    run = frames((20.0, Pace.RUN, 2), (2.0, Pace.SLOW, 2), (1.0, Pace.STOP, 2), (20.0, Pace.RUN, 2))
+    found = spans([deploy(11.0, skills=[SUPPORT])], [select(29.6, 30.0, 0)], game=gc.game_clock(run))
+    # 30–32 慢放走 0.4 游戏秒，32–33 暂停，余下 7.6 游戏秒在 2 倍速下是 3.8 秒视频
+    ((start, end),) = unsure_spans(found)
+    assert start == 29.6 and end == pytest.approx(36.8, abs=0.21)
+
+
+def test_unsure_cost_skill_without_a_known_duration_lasts_until_the_next_ready():
+    """技能的持续时间说不准（按弹药、可随时关闭）：排到这名单位下一次就绪。"""
+    vague = deploy(11.0, skills=[SkillInfo(1, SkillTrigger.MANUAL, gives_cost=True)])
+    again = SkillEvent(0, SkillTrigger.MANUAL, 50.0, None, None, True)
+    assert unsure_spans(spans([vague], [select(29.6, 30.0, 0)], [again])) == [(29.6, 50.0)]
+
+
+def test_unsure_cost_skill_ends_when_the_unit_leaves():
+    gone = Departure(0, 33.0, LeaveReason.DEFEATED, seen(33.0))
+    found = spans([deploy(11.0, skills=[SUPPORT])], [select(29.6, 30.0, 0)], departures=[gone])
+    assert unsure_spans(found) == [(29.6, 33.0)]
+
+
+def test_ready_marker_counts_as_no_release_only_if_lit_across_the_whole_select():
+    """就绪标记只有从点开以前一直亮到面板关上以后，才算没放的直接证据：点开以后才亮起、或者面板关上以前就灭了的都不算。"""
+    myrtle, short = deploy(11.0, skills=[SUPPORT]), select(29.6, 30.0, 0)
+    late = SkillEvent(0, SkillTrigger.MANUAL, 29.8, 40.0, None, True)
+    gone = SkillEvent(0, SkillTrigger.MANUAL, 25.0, 29.9, None, True)
+    lit = SkillEvent(0, SkillTrigger.MANUAL, 25.0, None, None, True)
+    assert unsure_spans(spans([myrtle], [short], [late]))
+    assert unsure_spans(spans([myrtle], [short], [gone]))
+    assert not unsure_spans(spans([myrtle], [short], [lit]))
+
+
+def test_only_cost_skills_among_the_skill_candidates_count():
+    """几技能的候选里只有不给费的技能（带的是二技能，给费的是一技能）：不算给费技能状态不明。"""
+    second = SkillInfo(2, SkillTrigger.MANUAL, duration=(10.0, 10.0))
+    carried = replace(deploy(11.0, skills=[SUPPORT, second]), skill=(Candidate(2, 0.99),))
+    assert not unsure_spans(spans([carried], [select(29.6, 30.0, 0)]))
 
 
 def test_real_speed_change_without_a_cost_skill_on_the_field_is_still_split():
