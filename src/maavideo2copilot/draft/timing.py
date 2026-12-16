@@ -2,7 +2,10 @@
 超过的写成择时动作。规则见 docs/draft.md 的“即时与择时”。
 
 - 条件满足的时刻以画面为准（由调用方给出）：部署是待部署区那张卡变为可部署，技能是头顶的技能就绪标记出现，撤退和
-  提前结束技能是上一个动作结束。MAA 一个动作执行完才看下一个，所以条件满足早于上一个动作结束时按上一个动作结束算。
+  提前结束技能是上一个动作结束。写进动作序列的动作按这个口径计时：MAA 一个动作执行完才看下一个，所以条件满足早于上一个
+  动作结束时按上一个动作结束算（delay、kills、pre_delay 都按夹过的条件满足算）。
+- 一次技能释放能不能交给技能用法另看 Timing.held：从就绪到点开的游戏秒，不夹到上一个动作结束。MAA 按技能用法自动
+  释放时技能一就绪就放，不跟着动作序列走，所以就绪以后留过界线才放的释放即使紧跟在上一个动作后面，也要写成技能动作。
 - 择时动作的时机条件只用现有协议字段（ADR-0002）：击杀数（kills），再用前置延时（pre_delay，现实毫秒）从击杀数达到的
   那一刻补到执行。击杀数只取上一个动作结束以后涨过的：之前就达到的 MAA 一看就满足。击杀数没涨过时，从上一个动作结束
   算起全部用 pre_delay。不写费用条件（cost_changes、costs）：费用曲线跟着作者的环境走（卡片费用、撤退返还、技能回费、
@@ -66,7 +69,8 @@ class Timing:
     delay 是 condition 到执行的游戏秒数；看不出条件满足时刻、按即时处理的部署两者都是 None。timed 为真时 kills 是
     击杀数锚点（上一个动作结束以后击杀数没涨过时为 None），pre_delay 是毫秒，从击杀数达到、没有锚点时从上一个动作
     结束算起；没有补足的时间时为 None。即时部署的 kills 是击杀数下限（执行那一刻的击杀数，为 0 时为 None），其余即时
-    动作为 None。error 是这段时间里游戏时钟可能差的秒数（变速分界附近），其余为 None。"""
+    动作为 None。error 是这段时间里游戏时钟可能差的秒数（变速分界附近），其余为 None。held 是从这一步自己的条件满足
+    （不夹到上一个动作结束，例如技能就绪）到执行的游戏秒数；条件是上一个动作结束或看不出时为 None。"""
 
     previous: float
     condition: float | None
@@ -75,6 +79,7 @@ class Timing:
     kills: Anchor | None
     pre_delay: int | None
     error: float | None
+    held: float | None = None
 
     def fields(self) -> dict[str, int]:
         """写进动作的时机条件字段：择时动作的击杀数和 pre_delay，即时部署的击杀数下限；其余即时动作为空。"""
@@ -177,7 +182,8 @@ def plan(
             pre_delay = round(rest / rate * 1000) if rest > 0 else None
         else:
             anchor = kills_floor(kills, step.start) if step.floor else None
-        result.append(Timing(previous, condition, delay, timed, anchor, pre_delay, error))
+        held = round(_game(clock, step.start) - _game(clock, step.condition), 3) if step.condition > PREVIOUS else None
+        result.append(Timing(previous, condition, delay, timed, anchor, pre_delay, error, held))
         previous = max(previous, step.end)
     return result
 

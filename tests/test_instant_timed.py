@@ -191,6 +191,35 @@ def test_instant_releases_only_keep_the_usage_and_write_no_skill_actions():
     assert [a["type"] for a in actions(draft)] == ["Deploy", "SkillDaemon"]
 
 
+def held_after_another_deploy(ready: float):
+    """塔露拉 14 秒部署，ready 秒技能就绪；德克萨斯 34.5 秒拿起卡、35 秒放下（卡片一好就放，即时）；36 秒点开塔露拉、
+    0.5 秒后放了技能。离德克萨斯部署结束只有 1 游戏秒。"""
+    obs = tallulah_releases((ready, 36.0))
+    texas = timed_deploy(35.0, "德克萨斯", drag=34.5, available=34.0, location=(2, 2))
+    return replace(obs, deployments=(*obs.deployments, texas))
+
+
+def test_release_held_past_the_boundary_since_ready_is_a_skill_action_even_right_after_another_action():
+    # 20 秒就绪、36 秒才放：从就绪量起 16 游戏秒，超过界线。MAA 按技能用法会一就绪就放，所以不能交给技能用法；技能
+    # 动作本身排在德克萨斯之后，按上一个动作结束计时，不带条件
+    draft = compile_(held_after_another_deploy(20.0))
+    assert without_generated(draft["copilot"]["opers"][0]) == {"name": "塔露拉", "skill": 2, "skill_usage": 0}
+    assert [(a["type"], a.get("name")) for a in actions(draft)] == [
+        ("Deploy", "塔露拉"),
+        ("Deploy", "德克萨斯"),
+        ("Skill", "塔露拉"),
+        ("SkillDaemon", None),
+    ]
+
+
+def test_release_pressed_within_the_boundary_since_ready_stays_with_the_skill_usage():
+    # 33 秒就绪、36 秒放：从就绪量起 3 游戏秒，即时，照旧交给技能用法（只放一次：好了就用仅一次）
+    draft = compile_(held_after_another_deploy(33.0))
+    oper = without_generated(draft["copilot"]["opers"][0])
+    assert oper == {"name": "塔露拉", "skill": 2, "skill_usage": 2, "skill_times": 1}
+    assert [a["type"] for a in actions(draft)] == ["Deploy", "Deploy", "SkillDaemon"]
+
+
 def unready_release(select_at: float):
     """塔露拉 14 秒部署，select_at 秒点开、0.5 秒后面板消失；读不到就绪时刻（标记没画出来），这次是拿不准的释放。"""
     obs = tallulah_releases((select_at, select_at))

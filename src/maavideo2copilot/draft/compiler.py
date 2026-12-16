@@ -35,7 +35,7 @@ from maavideo2copilot.draft.format import (
     TimeJSON,
     UnitEventJSON,
 )
-from maavideo2copilot.draft.timing import PREVIOUS, QUICK_PRESS, Step, Timing, plan, step_rates
+from maavideo2copilot.draft.timing import BOUNDARY, PREVIOUS, QUICK_PRESS, Step, Timing, plan, step_rates
 from maavideo2copilot.draft.usage import release_effect, same_release, usage_for
 from maavideo2copilot.observation import (
     CameraMove,
@@ -803,11 +803,17 @@ def _skill_plan(
     candidates: dict[str, list[_Item]], probe: list[_Item], timings: list[Timing | None], forced: set[int]
 ) -> tuple[list[_Item], dict[int, _Item], set[str]]:
     """按技能用法的规则定下要写的技能动作（docs/draft.md 的“技能与技能用法”）。probe 是放进了全部可写释放的动作
-    序列，timings 是它的即时与择时判断。有择时释放的干员，写到最后一次择时释放为止的每次释放；拿不准放没放的释放也都
-    写成技能动作（列为待确认项，删掉就是没放），不并进技能用法动作的次数里。forced 是前面写了子弹时间的释放（技能
-    事件的 id）：作者点开她以后在慢放里等时机，和择时释放一样写成技能动作。之后还有释放时，紧接着最后写出的那次
-    技能动作写技能用法动作。返回（技能动作，技能事件（id）-> 紧跟其后的技能用法动作，有择时释放的干员名）。"""
-    timed = {id(item[4]) for item, t in zip(probe, timings, strict=True) if t is not None and t.timed} | forced
+    序列，timings 是它的即时与择时判断。一次释放是不是择时，从就绪量到点开（Timing.held），不夹到上一个动作结束：
+    MAA 按技能用法自动释放时技能一就绪就放，所以就绪以后留过界线才放的不能交给技能用法。有择时释放的干员，写到最后
+    一次择时释放为止的每次释放；拿不准放没放的释放也都写成技能动作（列为待确认项，删掉就是没放），不并进技能用法动作
+    的次数里。forced 是前面写了子弹时间的释放（技能事件的 id）：作者点开她以后在慢放里等时机，和择时释放一样写成技能
+    动作。之后还有释放时，紧接着最后写出的那次技能动作写技能用法动作。返回（技能动作，技能事件（id）-> 紧跟其后的
+    技能用法动作，有择时释放的干员名）。"""
+    timed = {
+        id(item[4])
+        for item, t in zip(probe, timings, strict=True)
+        if t is not None and (t.timed or (t.held is not None and t.held > BOUNDARY))
+    } | forced
     releases: list[_Item] = []
     usages: dict[int, _Item] = {}
     plans: set[str] = set()
