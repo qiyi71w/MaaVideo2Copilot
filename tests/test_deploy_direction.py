@@ -456,6 +456,9 @@ class FakeReader:
     def panel(self, frame):
         return PanelText(Text("冻河", 0.99), Text("寒潮", 0.99), 85, ())
 
+    def skill_stop(self, frame, center):
+        return False  # 技能按钮从不显示 STOP：这里只测点选高亮的投票
+
 
 def detector(frame):
     if frame[0, 2, 0] != 1:
