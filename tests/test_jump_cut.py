@@ -154,7 +154,7 @@ def jumps(
     costs=JUMPED, deploys=(), selects=(), skills=(), retreats=(), devices=frozenset(), options=OPTIONS, game=None
 ):
     game = game or gc.game_clock(FRAMES)
-    spans = gc.source_spans(deploys, selects, skills, retreats, (), (), devices, 50.0)
+    spans = gc.source_spans(deploys, selects, skills, retreats, (), (), devices, 50.0, game)
     return cost_jumps(gc.cost_steps(costs, game, options, spans), game)
 
 
