@@ -224,7 +224,7 @@ def test_unseen_difficulty_of_a_stage_with_a_raid_version_is_asked(fake, tmp_pat
 
 def test_game_clock_uses_the_cost_options_of_the_first_difficulty_candidate(fake, tmp_path, monkeypatch):
     # 突袭下回费快一倍（只对突袭生效的 rune）。卡片费用让突袭排在前面时，游戏时钟按突袭的费用参数核对，不是两种难度
-    # 合起来说不准的参数
+    # 合起来说不准的参数；跳剪的费用跳涨（jumpcut.weak_cuts 之前的 cost_steps）也用同一份参数
     recovery = {
         "key": "global_cost_recovery_mul",
         "difficultyMask": "FOUR_STAR",
@@ -241,4 +241,4 @@ def test_game_clock_uses_the_cost_options_of_the_first_difficulty_candidate(fake
     monkeypatch.setattr(pipeline, "cost_steps", spy)
     draft = single(fake, tmp_path, monkeypatch, [SINGLE, RAID], runes=[recovery])
     assert draft["copilot"]["difficulty"] == 2
-    assert seen == [CostOptions(10, 99, 0.5)]
+    assert seen and all(options == CostOptions(10, 99, 0.5) for options in seen)
