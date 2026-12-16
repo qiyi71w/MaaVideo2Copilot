@@ -195,6 +195,8 @@ def _check_action(where: str, action: Any, protocol: CopilotProtocol, human: boo
         issues.append(f"{where}：distance 必须是两个数 [x, y]，现在是 {action['distance']!r}")
     if "skill_usage" in action and not (is_int(action["skill_usage"]) and 0 <= action["skill_usage"] <= 3):
         issues.append(f"{where}：技能用法（skill_usage）必须是 0–3 的整数，现在是 {action['skill_usage']!r}")
+    if "skill_times" in action and not (is_int(action["skill_times"]) and action["skill_times"] >= 1):
+        issues.append(f"{where}：技能使用次数（skill_times）必须是正整数，现在是 {action['skill_times']!r}")
     for key, low in TIMING_FIELDS.items():
         if key in action and not (is_int(action[key]) and (low is None or action[key] >= low)):
             bound = "整数" if low is None else f"不小于 {low} 的整数"

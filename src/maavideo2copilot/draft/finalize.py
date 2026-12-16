@@ -56,6 +56,14 @@ _RAID_SUFFIX = "#f#"
 
 _TILE_KIND = {1: "近战位", 2: "远程位", 3: "近战位和远程位"}
 _POSITION = {"MELEE": "近战", "RANGED": "远程"}
+# 按名字找场上单位、写了 role 时要核对干员形态的动作（英文名 -> 报错时的叫法）
+_ROLE_CHECKED = {
+    "Retreat": "撤退",
+    "Skill": "技能",
+    "SkillUsage": "技能用法",
+    "BulletTime": "子弹时间",
+    "SetUnitLocation": "设置单位坐标",
+}
 _KIND_LABELS = {ACTION: "操作型", CATEGORY: "类别型"}
 _CHOICES = {ACTION: (KEEP, DELETE), CATEGORY: tuple(UnitKind), REVIEW: (NONE_MISSING, INSERTED)}
 
@@ -621,15 +629,21 @@ class _Semantics:
         # 格子占用：从部署起被占用，到撤退这个单位的动作、或者离场列表里它离场为止；设置单位坐标动作把它挪到别的格子。
         # 部署到召唤物或关卡装置占着的格子上时，推定它在这之前已经离场，这一格换成新部署的单位
         occupied: dict[tuple[int, int], _Held] = {}
+        previous: dict[str, Any] | None = None  # 上一个动作是子弹时间时是它
         for n, (where, action) in enumerate(zip(action_where, copilot["actions"])):
             for gone in frees.get(n, ()):
                 for cell in [c for c, held in occupied.items() if held.action == gone]:
                     del occupied[cell]
             if not isinstance(action, dict):
+                previous = None
                 continue
             kind = action_type(action, self.protocol)
+            if kind in _ROLE_CHECKED:
+                self.check_role(where, kind, action)
+            if previous is not None and kind in ("Skill", "Retreat"):
+                self.check_bullet_target(where, occupied, previous, action)
+            previous = action if kind == "BulletTime" else None
             if kind == "Retreat":
-                self.check_retreat_role(where, action)
                 cell = _holder(occupied, action, by_name=False)
                 if cell is not None:
                     del occupied[cell]
@@ -691,21 +705,35 @@ class _Semantics:
                 occupied[cell] = _Held(where, name, id(action), operator, n)
         return self.issues
 
-    def check_retreat_role(self, where: str, action: dict[str, Any]) -> None:
-        """撤退写了职业 role（同名冲突时撤下干员）：这名干员要有这个职业的形态，否则 MAA 找不到要撤的干员。"""
+    def check_role(self, where: str, kind: str, action: dict[str, Any]) -> None:
+        """按名字找单位的动作写了职业 role（同名冲突时找干员）：这名干员要有这个职业的形态，否则 MAA 找不到这个单位。"""
         role, name = action.get("role"), action.get("name")
         profession = role_profession(role)
         if profession is not None and isinstance(name, str) and not self.forms(name, profession):
-            self.issues.append(f"{where}：撤退写了职业 role {role}，但干员 {name} 没有这个职业的形态")
+            self.issues.append(f"{where}：{_ROLE_CHECKED[kind]}写了职业 role {role}，但干员 {name} 没有这个职业的形态")
+
+    def check_bullet_target(
+        self, where: str, occupied: dict[tuple[int, int], _Held], bullet: dict[str, Any], action: dict[str, Any]
+    ) -> None:
+        """子弹时间和紧跟的技能、撤退要指向同一个单位（协议要求）。两者各自写了格子时以格子为准、只写名字时按名字找
+        （见 _holder）；指到场上两个不同的单位时，MAA 点开的和随后操作的不是同一个，拒收。"""
+        first, second = _holder(occupied, bullet, by_name=False), _holder(occupied, action, by_name=False)
+        if first is not None and second is not None and first != second:
+            self.issues.append(
+                f"{where}：子弹时间指向 {occupied[first].name}（格子 {list(first)}），紧接着的动作指向 "
+                f"{occupied[second].name}（格子 {list(second)}），两者要是同一个单位"
+            )
 
     def move(self, where: str, occupied: dict[tuple[int, int], _Held], action: dict[str, Any]) -> None:
-        """设置单位坐标：按名字找到的场上单位（见 _holder）挪到 location 那一格。那一格有干员时报占用；有召唤物或
-        关卡装置时推定它已经离场，这一格换成挪过来的单位。"""
-        cell = _holder(occupied, action, by_name=True)
-        if cell is None or not is_location(action.get("location")):
+        """设置单位坐标：按名字找到的场上单位（见 _holder）挪到 location 那一格。那一格在地图外时拒收、单位留在原格；
+        那一格有干员时报占用；有召唤物或关卡装置时推定它已经离场，这一格换成挪过来的单位。"""
+        if not is_location(action.get("location")):
             return
         target = (action["location"][0], action["location"][1])
-        if target == cell:
+        before = len(self.issues)
+        self.check_in_map(where, target)
+        cell = _holder(occupied, action, by_name=True)
+        if cell is None or target == cell or len(self.issues) > before:
             return
         if target in occupied and occupied[target].operator:
             self.issues.append(_occupied_issue(where, target, occupied[target]))
