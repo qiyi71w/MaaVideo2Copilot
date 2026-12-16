@@ -89,10 +89,35 @@ def test_pressing_her_own_skill_right_after_opening_is_no_bullet_time():
     assert not draft["bullet_times"]
 
 
+def with_panel_ready(obs, ready):
+    return replace(obs, selects=tuple(replace(s, ready=ready) for s in obs.selects))
+
+
+def test_waiting_for_her_skill_to_charge_and_pressing_once_ready_is_no_bullet_time():
+    """点开时技能还没好（头顶没读到就绪标记），面板开着 2.8 秒后显示 READY，0.2 秒后按下：等技力不算等时机，MAA 的
+    技能动作自己会点开干员等到就绪，不写子弹时间，这次释放照技能的规则写。"""
+    obs, _ = tallulah()
+    obs = with_panel_ready(released(obs, 30.0, 30.0, 33.0, ready_start=None), 32.8)
+    draft = compile_(replace(obs, game_clock=clock((30.0, 33.0, SLOW))))
+    assert "BulletTime" not in [a["type"] for a in actions(draft)]
+    assert not draft["bullet_times"]
+    assert ("Skill", "塔露拉") in kinds(draft) or draft["copilot"]["opers"][0]["skill_usage"]
+
+
+@pytest.mark.parametrize("panel", [30.0, None], ids=["ready-on-the-panel", "ready-unread"])
+def test_waiting_after_opening_with_her_skill_ready_or_unread_is_bullet_time(panel):
+    """点开时面板已经显示 READY、3 秒后才按，是在慢放里等时机；读不到就绪时刻的照旧从点开量起。"""
+    obs, _ = tallulah()
+    obs = with_panel_ready(released(obs, 30.0, 30.0, 33.0, ready_start=None), panel)
+    draft = compile_(replace(obs, game_clock=clock((30.0, 33.0, SLOW))))
+    assert kinds(draft)[:3] == [("Deploy", "塔露拉"), ("BulletTime", "塔露拉"), ("Skill", "塔露拉")]
+
+
 @pytest.mark.parametrize("kind", ["retreat", "stop"])
 def test_waiting_before_retreating_or_stopping_her_skill_is_bullet_time_on_the_same_operator(kind):
     obs, _ = tallulah()
-    obs = replace(obs, selects=(opened(40.0, 42.5),), game_clock=clock((40.0, 42.5, SLOW)))
+    # 面板上的 READY 只影响按技能：撤退和 STOP 照旧从点开量起
+    obs = replace(obs, selects=(replace(opened(40.0, 42.5), ready=42.4),), game_clock=clock((40.0, 42.5, SLOW)))
     if kind == "retreat":
         obs = replace(obs, retreats=(Retreat(42.5, 0, 0, cands(((1, 1), 0.99)), None, None, evidence(42.5, "撤退")),))
     else:

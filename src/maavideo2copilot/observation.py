@@ -354,6 +354,9 @@ class UnitSelect:
     # 作者点开以后又暂停了，面板关上时游戏还在暂停：恢复运行（第一张没有暂停的常规机位画面）的视频时间。这段暂停里
     # 做的动作也在这次点选的慢放里（子弹时间）。没有暂停、或面板关上以前已经恢复运行时为 None
     hold: float | None = None
+    # 面板上技能按钮最早显示 READY（技力满了）的视频时间：点开时已经显示的是点开时刻（start）；没显示过、面板开得很短
+    # 没去找、或读不出时为 None（见 analyze.deploy 的 _panel_ready）
+    ready: float | None = None
 
 
 class ReleaseBasis(StrEnum):

@@ -56,6 +56,7 @@ from maavideo2copilot.observation import (
     Source,
     UnitKind,
     UnitMove,
+    UnitSelect,
 )
 
 T = TypeVar("T")
@@ -777,7 +778,8 @@ def _bullets(obs: DeploymentObservation, thresholds: Thresholds) -> list[_Bullet
     """要写的子弹时间（docs/draft.md 的“子弹时间”）。只看点开场上干员的点选（召唤物、关卡装置、类别未定的不算），
     按画面上的先后：
     - 下一个动作是她自己的技能、提前结束技能或撤退（这次点选按下的）：点开到按下超过 QUICK_PRESS 现实秒，作者是在
-      慢放里等时机，写在那个动作前面；没超过算那个动作本身的操作，不写。
+      慢放里等时机，写在那个动作前面；没超过算那个动作本身的操作，不写。按她自己的技能时等技力不算等时机（MAA 的
+      技能动作自己会点开干员等到就绪再按）：点开时还没就绪的，从就绪的时刻（_ready）量到按下。
     - 没按她自己的按钮：面板开着时（或者紧接着，隔着不到 JOIN 秒）拿起卡部署，写在这次部署前面。点开以后又暂停、
       面板关上时还在暂停（UnitSelect.hold）的，到恢复运行以前在暂停里开始的部署也算；先马上按了她自己的按钮、
       游戏还在暂停时，按下以后的部署也算。
@@ -810,9 +812,12 @@ def _bullets(obs: DeploymentObservation, thresholds: Thresholds) -> list[_Bullet
         wait = _real(obs.game_clock, s.start, s.end)
         if mine is not None:
             press = _PRESSES[type(mine)]
-            if wait > QUICK_PRESS:
+            ready = _ready(s, mine)
+            waited = _real(obs.game_clock, max(s.start, ready), s.end) if ready is not None else wait
+            if waited > QUICK_PRESS:
+                since = "技能就绪以后" if ready is not None and ready > s.start else "点开这名干员以后"
                 message = (
-                    f"点开这名干员以后在慢放里等了 {wait:.1f} 秒（现实时间，超过 {QUICK_PRESS:g} 秒的界线）才{press}："
+                    f"{since}在慢放里等了 {waited:.1f} 秒（现实时间，超过 {QUICK_PRESS:g} 秒的界线）才{press}："
                     f"等待写在子弹时间上，{press}只带慢放中的 pre_delay"
                 )
                 result.append(_Bullet(s.deploy, k, mine, s.start, s.end, message, s.evidence))
@@ -835,6 +840,15 @@ def _bullets(obs: DeploymentObservation, thresholds: Thresholds) -> list[_Bullet
         message = f"{how}：MAA 不能暂停，在这次部署前面写子弹时间（慢放）" if s.hold is not None else how
         result.append(_Bullet(s.deploy, k, obs.deployments[then[1]], begin, then[0], message, s.evidence))
     return result
+
+
+def _ready(select: UnitSelect, pressed: Any) -> float | None:
+    """点开以后按她自己的技能时，技能就绪的最早时刻：面板上技能按钮显示 READY，或者头顶的就绪标记出现（按下以后才
+    读到的不算）；都读不到、或按的不是技能时为 None。"""
+    if not isinstance(pressed, SkillEvent):
+        return None
+    marker = pressed.ready_start if pressed.ready_start is not None and pressed.ready_start <= select.end else None
+    return min((t for t in (select.ready, marker) if t is not None), default=None)
 
 
 def _step(item: _Item, obs: DeploymentObservation) -> Step:

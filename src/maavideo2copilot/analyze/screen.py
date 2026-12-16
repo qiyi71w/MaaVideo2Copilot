@@ -62,13 +62,15 @@ FIELD_REGION = (160, 120, 1120, 600)  # 战场中央，避开四周的 HUD，用
 # 分不出，只能认这两行字
 PAUSE_REGIONS = ((540, 365, 740, 400), (480, 285, 800, 370))
 _PAUSE_TEXT = re.compile(r"暂停|停中|P.?US|AUS")
-# 点开场上单位时技能按钮在菱形（点选范围）右下方：按钮上的字（技能持续中显示“STOP”）相对菱形中心的横向范围，以及
-# 从上往下依次试的几行（菱形大小随关卡的镜头远近变，按钮的高度跟着变）。找不到菱形时按常见位置的菱形中心找
+# 点开场上单位时技能按钮在菱形（点选范围）右下方：按钮上的字（技能持续中显示“STOP”，技力满了显示“READY”）相对菱形
+# 中心的横向范围，以及从上往下依次试的几行（菱形大小随关卡的镜头远近变，按钮的高度跟着变）。找不到菱形时按常见位置的
+# 菱形中心找
 STOP_X = (30, 190)
 STOP_ROWS = tuple(range(40, 125, 14))
 STOP_HEIGHT = 44
 SELECT_CENTER = (705.0, 340.0)
 _STOP_TEXT = re.compile(r"ST[O0Q][PR]|S[O0]P")
+_READY_TEXT = re.compile(r"RE[A4]D|E[A4]DY")
 _STOP_SCORE = 0.6
 # 拖卡时左侧的信息面板。名字行和技能名行按面板实际的位置读取（见 panel_regions）：PANEL_NAME_REGION、PANEL_SKILL_REGION
 # 是常见布局下的读取区域，也是找不到文字行时的退路。
@@ -622,6 +624,13 @@ class ScreenReader:
     def skill_stop(self, frame: np.ndarray, center: tuple[float, float] | None) -> bool:
         """点选面板上技能按钮显示 STOP（技能正在持续，按下就提前结束）。center 是点选菱形的中心（找不到时用
         SELECT_CENTER）：按钮在它右下方，按 STOP_ROWS 从上往下逐行识别，有一行读成“STOP”就算。"""
+        return self._skill_button(frame, center, _STOP_TEXT)
+
+    def skill_ready(self, frame: np.ndarray, center: tuple[float, float] | None) -> bool:
+        """点选面板上技能按钮显示 READY（技力满了，按下就放技能）。按钮位置同 skill_stop。"""
+        return self._skill_button(frame, center, _READY_TEXT)
+
+    def _skill_button(self, frame: np.ndarray, center: tuple[float, float] | None, pattern: re.Pattern[str]) -> bool:
         cx, cy = center if center is not None else SELECT_CENTER
         height, width = frame.shape[:2]
         x0, x1 = max(0, round(cx + STOP_X[0])), min(width, round(cx + STOP_X[1]))
@@ -631,7 +640,7 @@ class ScreenReader:
             if x1 - x0 < 20 or y1 - y0 < 20:
                 continue
             text = self._ocr(frame[y0:y1, x0:x1])
-            if text.score >= _STOP_SCORE and _STOP_TEXT.search(text.text.upper()):
+            if text.score >= _STOP_SCORE and pattern.search(text.text.upper()):
                 return True
         return False
 
