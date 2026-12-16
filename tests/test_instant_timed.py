@@ -320,6 +320,48 @@ def test_unit_back_on_its_tile_is_registered_again_before_an_auto_release():
     assert draft["copilot"]["opers"][0]["skill_usage"] != 0
 
 
+def test_sure_reading_equal_to_an_unsure_moved_tile_still_sets_the_location():
+    # 40 秒飞到的格子拿不准（首选 (4, 2)，也可能是 (1, 4)），列为待确认；60 秒拿得准地看到她在 (4, 2)。使用者在待确认项
+    # 里改选 (1, 4) 时 MAA 登记的就是 (1, 4)，所以 60 秒的技能用法自动释放之前仍要写一条改到 (4, 2) 的设置单位坐标
+    name = "予愿安洁莉娜"
+    obs = observe([timed_deploy(14.0, name, drag=13.5, available=None)])
+    obs = replace(
+        obs,
+        selects=(select(40.0, 40.4, name=name), select(60.0, 60.5, name=name)),
+        skill_stops=(SkillStop(0, 0, evidence(40.0, "技能按钮显示 STOP")),),
+        skill_events=(release(0, 60.0, 1, 60.5),),
+        unit_moves=(
+            UnitMove(0, 40.0, cands(((4, 2), 0.55), ((1, 4), 0.45)), evidence(40.0, "飞到的格子，拿不准")),
+            UnitMove(0, 60.0, cands(((4, 2), 0.99)), evidence(60.0, "仍在 (4, 2)")),
+        ),
+    )
+    draft = compile_(obs)
+    assert [(a["type"], a.get("location")) for a in actions(draft)] == [
+        ("Deploy", [1, 1]),
+        ("SetUnitLocation", [4, 2]),
+        ("Skill", None),
+        ("SetUnitLocation", [4, 2]),
+        ("SkillDaemon", None),
+    ]
+    # 拿得准的那条不列待确认项
+    assert [p["pointer"] for p in draft["pending"]] == ["/actions/1/location"]
+
+
+def test_sure_reading_equal_to_an_unsure_deploy_tile_still_sets_the_location():
+    # 部署格拿不准（首选 (1, 1)，也可能是 (2, 1)），列为待确认；撤退前拿得准地看到它在 (1, 1)。使用者改选 (2, 1) 时
+    # MAA 登记的是 (2, 1)，按名字撤退会去错的格子找，所以撤退前要写设置单位坐标
+    obs = kaltsit_retreat(seen=cands(((1, 1), 0.99)))
+    unsure = replace(obs.deployments[0], location=cands(((1, 1), 0.55), ((2, 1), 0.45)))
+    draft = compile_(replace(obs, deployments=(unsure,)))
+    assert [(a["type"], a.get("location")) for a in actions(draft)] == [
+        ("Deploy", [1, 1]),
+        ("SetUnitLocation", [1, 1]),
+        ("Retreat", None),
+        ("SkillDaemon", None),
+    ]
+    assert [p["pointer"] for p in draft["pending"]] == ["/actions/0/location"]
+
+
 class _Flying:
     """假的 DeployFinder.position：予愿安洁莉娜 back 秒以前飞在 (4, 2)，之后部署格 (1, 1) 上框到单位。记下每次问的
     时刻和证据图名（None 是不存图）。"""
