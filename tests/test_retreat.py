@@ -310,19 +310,89 @@ def test_redeploy_on_the_same_tile_after_a_retreat_or_departure_finalizes(res):
     finalize(choose(after_departure))
 
 
-def test_overlapping_deploy_without_retreat_or_departure_is_still_rejected(res):
+def test_overlapping_an_operator_without_retreat_or_departure_is_still_rejected(res):
     draft = operators_on(res)
     [item] = items_at(draft, "/actions/2/location")
     assert OCCUPIED_REASON.format("/actions/1") in item["reason"]
     issues = rejected(choose(draft))
     assert any("/actions/2：格子 [2, 1] 已经被 /actions/1 部署的 能天使 占用" in m for m in issues), issues
-    # 召唤物和关卡装置也一样
-    devices = [
-        deploy_event("障碍物", (1, 0), UnitKind.DEVICE, None, t=30.0),
-        deploy_event("障碍物", (1, 0), UnitKind.DEVICE, None, t=40.0),
+    # 写了 role 的部署按干员检查：干员 Mon3tr 占着的格子上再放障碍物，照旧报错
+    events = [
+        deploy_event("凯尔希", (2, 0), t=10.0),
+        deploy_event("Mon3tr", TILE, t=20.0, role=(Candidate("medic", 1.0),)),
+        deploy_event("障碍物", TILE, UnitKind.DEVICE, None, t=30.0),
     ]
-    issues = rejected(choose(draft_of(res, devices)))
-    assert any("/actions/1：格子 [1, 0] 已经被 /actions/0 部署的 障碍物 占用" in m for m in issues), issues
+    issues = rejected(choose(draft_of(res, events)))
+    assert any("/actions/2：格子 [2, 1] 已经被 /actions/1 部署的 Mon3tr 占用" in m for m in issues), issues
+
+
+def crate_then(res, *later, departures=()):
+    """障碍物 20 秒放在 TILE，之后 later 依次部署；中间没有撤退。"""
+    return draft_of(res, [deploy_event("障碍物", TILE, UnitKind.DEVICE, None, t=20.0), *later], departures=departures)
+
+
+def test_deploy_onto_a_device_without_retreat_or_departure_presumes_it_left(res):
+    # 障碍物没有记到离场，之后再放障碍物、或者放能天使到同一格：草稿照旧把格子列为待确认项，确认以后定稿通过
+    for later in (deploy_event("障碍物", TILE, UnitKind.DEVICE, None, t=30.0), deploy_event("能天使", TILE, t=30.0)):
+        draft = crate_then(res, later)
+        [item] = items_at(draft, "/actions/1/location")
+        assert OCCUPIED_REASON.format("/actions/0") in item["reason"]
+        actions = finalize(choose(draft))["actions"]
+        assert [(a["name"], a["location"]) for a in actions[:2]] == [("障碍物", [2, 1]), (later.name[0].value, [2, 1])]
+
+
+def test_deploy_onto_a_summon_without_retreat_or_departure_presumes_it_left(res):
+    kaltsit = deploy_event("凯尔希", (2, 0), t=10.0)
+    for later in (
+        deploy_event("Mon3tr", (1, 0), UnitKind.SUMMON, t=30.0),
+        deploy_event("障碍物", (1, 0), UnitKind.DEVICE, None, t=30.0),
+    ):
+        draft = draft_of(res, [kaltsit, deploy_event("Mon3tr", (1, 0), UnitKind.SUMMON, t=20.0), later])
+        actions = finalize(choose(draft))["actions"]
+        assert [a["location"] for a in actions[1:3]] == [[1, 0], [1, 0]]
+
+
+def test_presumed_departure_hands_the_tile_to_the_newcomer(res):
+    # 障碍物推定离场以后，这一格由能天使占着：之后再放障碍物报能天使占用；按格子撤退撤下的是能天使
+    base = crate_then(res, deploy_event("能天使", TILE, t=30.0))
+    late = choose(base)
+    late["pending"].append(review("/actions/2", [crate(TILE)]))
+    issues = rejected(late)
+    assert any("格子 [2, 1] 已经被 /actions/1 部署的 能天使 占用" in m for m in issues), issues
+    retreated = choose(base)
+    retreated["pending"].append(review("/actions/2", [{"type": "Retreat", "location": list(TILE)}, crate(TILE)]))
+    finalize(retreated)
+
+
+def test_departure_still_follows_its_own_deploy_after_a_presumed_departure(res):
+    # 障碍物推定离场以后又记到它离场：这条离场不释放能天使；能天使自己的离场照常释放
+    newcomer, last = deploy_event("能天使", TILE, t=30.0), deploy_event("障碍物", TILE, UnitKind.DEVICE, None, t=50.0)
+    crate_gone = Departure(0, 40.0, LeaveReason.CONSUMED, GONE)
+    issues = rejected(choose(crate_then(res, newcomer, last, departures=[crate_gone])))
+    assert any("/actions/2：格子 [2, 1] 已经被 /actions/1 部署的 能天使 占用" in m for m in issues), issues
+    operator_gone = Departure(1, 40.0, LeaveReason.DEFEATED, GONE)
+    finalize(choose(crate_then(res, newcomer, last, departures=[operator_gone])))
+
+
+def test_deleting_the_earlier_device_deploy_leaves_the_result_unchanged(res):
+    unconfirmed = replace(
+        deploy_event("障碍物", TILE, UnitKind.DEVICE, None, t=20.0), flags=frozenset({Flag.UNCONFIRMED})
+    )
+
+    def without_first(*later):
+        draft = choose(draft_of(res, [unconfirmed, *later]))
+        [first] = [p for p in draft["pending"] if p["pointer"] == "/actions/0" and p["kind"] == ACTION]
+        first["chosen"] = "delete"
+        return draft
+
+    # 删掉前一个障碍物：后一个障碍物照常通过
+    actions = finalize(without_first(deploy_event("障碍物", TILE, UnitKind.DEVICE, None, t=30.0)))["actions"]
+    assert [a.get("name") for a in actions] == ["障碍物", None]
+    # 删掉以后占着格子的是能天使：再放障碍物照旧报能天使占用
+    issues = rejected(
+        without_first(deploy_event("能天使", TILE, t=30.0), deploy_event("障碍物", TILE, UnitKind.DEVICE, None, t=40.0))
+    )
+    assert any("/actions/2：格子 [2, 1] 已经被 /actions/1 部署的 能天使 占用" in m for m in issues), issues
 
 
 def unconfirmed_first(res, departures):
@@ -401,21 +471,42 @@ def mon3tr_pair(res, then):
 
 def test_retreat_by_name_with_role_frees_the_operator_and_not_the_same_name_summon(res):
     finalize(mon3tr_pair(res, TILE))
-    issues = rejected(mon3tr_pair(res, (1, 0)))
-    assert any("格子 [1, 0] 已经被 /actions/1 部署的 Mon3tr 占用" in m for m in issues), issues
+    # 召唤物 Mon3tr 还在 (1, 0)：按名字把它挪到凯尔希的格子上，报凯尔希占用
+    draft = mon3tr_pair(res, TILE)
+    moved = {"type": "SetUnitLocation", "name": "Mon3tr", "location": [2, 0]}
+    draft["pending"].append(review(f"/actions/{len(draft['copilot']['actions'])}", [moved]))
+    issues = rejected(draft)
+    assert any("格子 [2, 0] 已经被 /actions/0 部署的 凯尔希 占用" in m for m in issues), issues
 
 
 def test_set_unit_location_moves_the_occupied_tile(res):
     def with_tail(tail):
-        draft = choose(draft_of(res, [deploy_event("障碍物", (1, 0), UnitKind.DEVICE, None, t=20.0)]))
-        moved = {"type": "SetUnitLocation", "name": "障碍物", "location": [1, 1]}
+        draft = choose(draft_of(res, [deploy_event("凯尔希", (2, 0), t=20.0)]))
+        moved = {"type": "SetUnitLocation", "name": "凯尔希", "location": [1, 1]}
         draft["pending"].append(review("/actions/1", [moved, *tail]))
         return draft
 
-    finalize(with_tail([crate((1, 0))]))
+    finalize(with_tail([crate((2, 0))]))
     issues = rejected(with_tail([crate((1, 1))]))
-    assert any("格子 [1, 1] 已经被 /actions/0 部署的 障碍物 占用" in m for m in issues), issues
+    assert any("格子 [1, 1] 已经被 /actions/0 部署的 凯尔希 占用" in m for m in issues), issues
     finalize(with_tail([{"type": "Retreat", "location": [1, 1]}, crate((1, 1))]))
+
+
+def test_set_unit_location_onto_a_device_presumes_it_left_but_not_onto_an_operator(res):
+    events = [
+        deploy_event("凯尔希", (2, 0), t=10.0),
+        deploy_event("障碍物", (1, 0), UnitKind.DEVICE, None, t=20.0),
+        deploy_event("能天使", TILE, t=30.0),
+    ]
+
+    def moved_to(cell):
+        draft = choose(draft_of(res, events))
+        draft["pending"].append(review("/actions/3", [{"type": "SetUnitLocation", "name": "凯尔希", "location": cell}]))
+        return draft
+
+    finalize(moved_to([1, 0]))
+    issues = rejected(moved_to(list(TILE)))
+    assert any("格子 [2, 1] 已经被 /actions/2 部署的 能天使 占用" in m for m in issues), issues
 
 
 def test_retreat_role_must_be_a_role_of_that_operator(res):
@@ -515,8 +606,10 @@ def test_a_later_guess_on_the_same_tile_is_not_a_departure(res, tmp_path):
     for n, b in enumerate((guessed, unconfirmed)):
         events, _, _, _, retreats, departures = followed(res, frames, tmp_path / str(n), [a, b])
         assert departures == [], n
-        issues = rejected(choose(draft_of(res, events, retreats=retreats, departures=departures)))
-        assert any("格子 [2, 1] 已经被 /actions/0" in m for m in issues), (n, issues)
+        # 草稿照旧把后一次部署的格子列为待确认项，由你对照视频确认
+        draft = draft_of(res, events, retreats=retreats, departures=departures)
+        [item] = items_at(draft, "/actions/1/location")
+        assert OCCUPIED_REASON.format("/actions/0") in item["reason"], (n, item)
 
 
 def test_remaining_rise_of_a_retreat_is_not_another_units_departure(res, tmp_path):
