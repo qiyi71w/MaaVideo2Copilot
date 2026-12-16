@@ -173,6 +173,8 @@ def _target(copilot: dict[str, Any], kinds: list[Any], item: PendingJSON) -> str
     tokens = _tokens(item["pointer"])
     if tokens == ["stage_name"]:
         return "关卡"
+    if tokens == ["difficulty"]:
+        return "难度：普通还是突袭"
     i = _index(tokens, "actions")
     kind = kinds[i] if i is not None and i < len(kinds) else None
     field = _field(tokens[2], kind) if len(tokens) == 3 else None
@@ -555,9 +557,10 @@ def _optional(value: Any) -> str:
     return _e(value) if value not in (None, "") else '<span class="quiet">未提供</span>'
 
 
-def _difficulty(value: Any, basis: DifficultyBasisJSON) -> str:
-    """难度、它的依据和开战前画面的证据图。"""
-    shown = f'{_value("difficulty", value)}<p class="basis">依据：{_e(basis["note"])}</p>'
+def _difficulty(value: Any, basis: DifficultyBasisJSON, pid: str | None) -> str:
+    """难度、它的依据和开战前画面的证据图；列为待确认项时链接到那一项。"""
+    link = f' <a href="#{_e(pid)}">{_e(pid)}</a>' if pid else ""
+    shown = f'{_value("difficulty", value)}{link}<p class="basis">依据：{_e(basis["note"])}</p>'
     return shown + (_evidence(basis["evidence"]) if basis["evidence"] else "")
 
 
@@ -595,9 +598,10 @@ def _battle_info(draft: DraftJSON) -> str:
     copilot, source, resources = draft["copilot"], draft["source"], draft["resources"]
     battle = source.get("battle", {})
     span = f"{clock(battle['start'])}–{clock(battle['end'])}" if {"start", "end"} <= battle.keys() else "未知"
+    pending = {item["pointer"]: item["id"] for item in draft["pending"]}
     rows = [
         ("关卡", f"<code>{_e(copilot.get('stage_name'))}</code>"),
-        ("难度", _difficulty(copilot.get("difficulty"), draft["difficulty_basis"])),
+        ("难度", _difficulty(copilot.get("difficulty"), draft["difficulty_basis"], pending.get("/difficulty"))),
         ("作业标题", _e(copilot.get("doc", {}).get("title", ""))),
         ("视频文件", _e(source.get("video", ""))),
         ("对局的视频时间段", f'<span class="time">{_e(span)}</span>'),
@@ -611,7 +615,6 @@ def _battle_info(draft: DraftJSON) -> str:
     ]
     facts = "".join(f"<div><dt>{k}</dt><dd>{v}</dd></div>" for k, v in rows)
 
-    pending = {item["pointer"]: item["id"] for item in draft["pending"]}
     oper_rows = []
     for i, oper in enumerate(copilot.get("opers", [])):
         cells = []

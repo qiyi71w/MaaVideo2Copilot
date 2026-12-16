@@ -27,6 +27,7 @@ from maavideo2copilot.analyze.admission import (
 )
 from maavideo2copilot.analyze.deploy import CameraSegment, DeployFinder, Sample, StageGeometry
 from maavideo2copilot.analyze.detector import OperatorDetector
+from maavideo2copilot.analyze.difficulty import card_costs, rank_difficulties
 from maavideo2copilot.analyze.gameclock import (
     check_clock,
     clock_frames,
@@ -432,12 +433,12 @@ def _has_code(text: str | None, code: str) -> bool:
 
 def judge_difficulty(
     samples: Sequence[Scanned], start: Scanned, stage: StageInfo, chosen: Difficulty | None = None
-) -> tuple[Difficulty, DifficultyBasis, Scanned | None]:
+) -> tuple[Difficulty | None, DifficultyBasis, Scanned | None]:
     """作业的难度、依据和用作证据的开战前画面帧。stage 是本对局的关卡，chosen 是 --difficulty 指定的难度，优先于画面。
 
     看对局开始前、显示的正是本关的最后一帧开战前画面（中间隔着战斗画面的属于前一个对局）：按钮是“开始突袭”时是突袭，
-    否则是普通。别的关卡的、读不出是哪一关的开战前画面都不算。没拍到本关的开战前画面时按普通。
-    视频里只看得到打的那一种难度，所以不会判成兼容。
+    否则是普通。别的关卡的、读不出是哪一关的开战前画面都不算。没拍到本关的开战前画面时难度为 None，列为待确认项
+    （见 difficulty_pending）。视频里只看得到打的那一种难度，所以不会判成兼容。
     """
     if chosen is not None:
         return chosen, DifficultyBasis.ARGUMENT, None
@@ -450,10 +451,20 @@ def judge_difficulty(
         elif s.reading.screen == Screen.PRE_BATTLE and shows_stage(s.reading, stage):
             last = s
     if last is None:
-        return Difficulty.NORMAL, DifficultyBasis.NO_PRE_BATTLE, None
+        return None, DifficultyBasis.NO_PRE_BATTLE, None
     if last.reading.start_button == RAID_BUTTON:
         return Difficulty.RAID, DifficultyBasis.RAID_BUTTON, last
     return Difficulty.NORMAL, DifficultyBasis.NORMAL_PRE_BATTLE, last
+
+
+def difficulty_pending(
+    resources: Resources, level: StageLevel, deployments: Sequence[DeployEvent]
+) -> DifficultyDecision:
+    """没拍到本关开战前画面时的难度：列为待确认项，候选是普通和突袭，按待部署区卡片费用和数据的比较排先后（见
+    analyze.difficulty），草稿先填排在前面的。"""
+    cards = card_costs(resources, level, deployments)
+    order = rank_difficulties(cards)
+    return DifficultyDecision(order[0], DifficultyBasis.NO_PRE_BATTLE, (), order, tuple(cards))
 
 
 def analyze(
@@ -601,6 +612,12 @@ def analyze(
     )
     deployments, selects, skill_events = found.deployments, found.selects, found.skill_events
     unread, retreats, departures = found.unread, found.retreats, found.departures
+    if level is None:
+        decision = difficulty_pending(resources, stage.level, deployments)
+        shown = "、".join(f"{c.name} {c.seen} 费" for c in decision.cards) or "没有"
+        _progress(f"难度：没拍到本关的开战前画面，列为待确认项；比较过的卡片费用：{shown}")
+    else:
+        decision = DifficultyDecision(level, basis, difficulty_evidence)
     unsettled = moves.unsettled
     if unsettled is not None and any(e.video_time > unsettled.time for e in deployments):
         raise UnsupportedVideo(
@@ -611,8 +628,9 @@ def analyze(
         deployments, selects, skill_events, retreats, departures, unread, stage.level.cost_devices, end.time
     )
     costs = [(s.time, s.cost) for s in scanned if s.cost is not None]
-    # 费用参数按对局打的难度取（突袭和普通可能差一条 rune）；--difficulty 兼容时说不准打的是哪种
-    options = stage.level.cost({Difficulty.RAID: True, Difficulty.NORMAL: False}.get(level))
+    # 费用参数按对局打的难度取（突袭和普通可能差一条 rune）；没拍到开战前画面时按排在前面的候选，--difficulty 兼容
+    # 时说不准打的是哪种
+    options = stage.level.cost({Difficulty.RAID: True, Difficulty.NORMAL: False}.get(decision.value))
     steps = cost_steps(costs, base, options, spans)
     check = check_clock(steps, base, options, start.time, end.time)
     if check.problem is not None:
@@ -644,7 +662,7 @@ def analyze(
         source=source,
         battle=TimeSpan(start.time, end.time),
         stage=Estimate(guess.stage, stage_evidence, (stage.note,) if stage.note else (), stage_doubts),
-        difficulty=DifficultyDecision(level, basis, difficulty_evidence),
+        difficulty=decision,
         roster=roster,
         initial_speed=initial_speed,
         speed_toggles=toggles,

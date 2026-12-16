@@ -36,7 +36,7 @@ class DifficultyBasis(StrEnum):
 
     RAID_BUTTON = "拍到了“开始突袭”的画面"
     NORMAL_PRE_BATTLE = "拍到了普通的开战前画面"
-    NO_PRE_BATTLE = "没有拍到开战前画面，按普通"
+    NO_PRE_BATTLE = "没有拍到本关的开战前画面，难度列为待确认项"
     ARGUMENT = "由参数 --difficulty 指定"
 
 
@@ -148,12 +148,48 @@ class Estimate(Generic[T]):
 
 
 @dataclass(frozen=True)
+class CardCost:
+    """一名干员第一次部署时，待部署区里拖下去的那张卡上读到的费用，和游戏数据里这名干员在普通、突袭下应有的费用。
+    没拍到开战前画面时用来给难度的候选排先后。"""
+
+    name: str
+    seen: int  # 卡上读到的费用
+    data: tuple[int, ...]  # 数据里的部署费用（可能的精英阶段，没减潜能），从小到大
+    elite: int | None  # 精英阶段，认得准时才有；data 只有这一阶段的费用
+    potential: int  # 潜能最多减几点费用
+    # 普通、突袭下卡上可能显示的费用：潜能减费和本关对这种难度生效、改干员部署费用的 runes 都算上（见
+    # resources.StageLevel.char_costs）
+    normal: frozenset[int]
+    raid: frozenset[int]
+    evidence: Evidence  # 待部署区卡片的前后对比
+
+    @property
+    def fits_normal(self) -> bool:
+        return self.seen in self.normal
+
+    @property
+    def fits_raid(self) -> bool:
+        return self.seen in self.raid
+
+
+@dataclass(frozen=True)
 class DifficultyDecision:
-    """作业的难度和它的依据。难度有安全的默认值（普通），不列为待确认项。"""
+    """作业的难度和它的依据。拍到本关的开战前画面或由参数指定时定下来；没拍到时列为待确认项：candidates 是普通和突袭，
+    更可能的在前，value 是第一个候选。"""
 
     value: Difficulty
     basis: DifficultyBasis
     evidence: tuple[Evidence, ...] = ()  # 开战前画面；没拍到或由参数指定时为空
+    candidates: tuple[Difficulty, ...] = ()  # 列为待确认项时的候选；定下来时为空
+    cards: tuple[CardCost, ...] = ()  # 排候选先后用到的卡片费用，只在列为待确认项时有
+
+
+@dataclass(frozen=True)
+class CardRead:
+    """拖下去的那张卡：拖卡前卡上读到的部署费用，和待部署区卡片的前后对比图。"""
+
+    cost: int
+    evidence: Evidence
 
 
 @dataclass(frozen=True)
@@ -186,6 +222,8 @@ class DeployEvent:
     # 待部署区里这张卡在画面上变为可部署（费用读数够、卡片不在冷却）的视频时间：择时判断里部署的“条件满足”时刻。
     # 看不出来（例如再部署时读不出卡片冷却）时为 None
     available: float | None = None
+    # 拖下去的那张卡（待部署区里费用和降幅对得上、部署前后有变化的卡）；认不出是哪张卡时为 None
+    card: CardRead | None = None
 
     def __post_init__(self):
         if not self.evidence:

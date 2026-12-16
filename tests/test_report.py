@@ -252,14 +252,29 @@ def test_segmented_game_clock_shows_segments_and_unsure_times(tmp_path, draft):
     assert "0:58.0–1:01.0（可能差 1.2 秒）" in info
 
 
-def test_difficulty_without_pre_battle_screen_shows_its_basis_and_no_image(tmp_path, draft):
-    draft["copilot"]["difficulty"] = 1
-    draft["difficulty_basis"] = {"note": "没有拍到开战前画面，按普通", "evidence": []}
-    write_report(tmp_path, draft)
-    page = Page((tmp_path / REPORT_FILE).read_text("utf-8"))
-    assert difficulty_gloss(page) == "普通"
-    assert "依据：没有拍到开战前画面，按普通" in page.text["battle"]
+def test_pending_difficulty_is_named_and_linked_from_the_battle_information(tmp_path, draft):
+    draft["copilot"]["difficulty"] = 2
+    draft["difficulty_basis"] = {"note": "没有拍到本关的开战前画面，难度列为待确认项", "evidence": []}
+    draft["pending"].append(
+        {
+            "id": "p9",
+            "pointer": "/difficulty",
+            "kind": "field",
+            "reason": "没有拍到本关的开战前画面；待部署区的卡片费用更像突袭，突袭排在前面：塔露拉的卡 46 费",
+            "candidates": [{"value": 2, "confidence": None}, {"value": 1, "confidence": None}],
+            "evidence": [{"image": "deploy-02-cards.jpg", "note": "待部署区卡片", "video_time": 38.2}],
+            "chosen": None,
+        }
+    )
+    page = render(tmp_path, draft)
+    assert difficulty_gloss(page) == "突袭"
+    assert "依据：没有拍到本关的开战前画面，难度列为待确认项" in page.text["battle"]
     assert page.images["battle"] == []
+    assert "p9" in page.anchors["battle"]
+    assert "难度：普通还是突袭" in page.text["p9"]
+    assert "草稿里现在填的是 2 突袭" in page.text["p9"]
+    assert [row[0] for row in page.rows["p9"][1:]] == ["2 突袭", "1 普通"]
+    assert "#battle" in page.links  # 待确认项链回对局信息
 
 
 def test_compatible_difficulty_is_glossed(tmp_path, draft):

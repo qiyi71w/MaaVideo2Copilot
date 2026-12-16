@@ -1,6 +1,7 @@
 """草稿编译：把一份部署观测编译成草稿。"""
 
 import math
+from collections.abc import Iterable
 from dataclasses import dataclass
 from decimal import Decimal
 from enum import Enum
@@ -37,9 +38,12 @@ from maavideo2copilot.draft.usage import release_effect, same_release, usage_for
 from maavideo2copilot.observation import (
     CameraMove,
     Candidate,
+    CardCost,
     DeployEvent,
     DeploymentObservation,
     DeviceSkill,
+    Difficulty,
+    DifficultyDecision,
     Direction,
     Doubt,
     Evidence,
@@ -167,6 +171,11 @@ UNIT_MOVE_REASON = (
     "这名单位部署后会自己移动，MAA 按名字找它时用的是登记的格子：这里先把登记的格子改成它现在所在的格子。"
     "候选含它登记的格子（部署格或上一次改过的格子），按视频选作者点开它时它所在的格子"
 )
+DIFFICULTY_REASON = (
+    "没有拍到本关的开战前画面，看不出打的是普通还是突袭。MAA 按这一项生成普通或突袭任务，选错了会在另一种模式下打："
+    "部署费用和敌人都不一样，整局节奏会错位"
+)
+_ELITES = ("精零", "精一", "精二")
 
 
 def _json_value(value: Any) -> Any:
@@ -314,6 +323,8 @@ def compile_draft(
     stage_name = b.field(
         "/stage_name", stage.candidates, stage.evidence, thresholds.other, stage.doubts, notes=stage.notes
     )
+    if obs.difficulty.candidates:
+        _difficulty_pending(b, obs.difficulty)
 
     # 动作序列：(排序时刻, 先后次序, 动作, 证据, 对象)。部署按放下的时刻，撤退和技能按面板消失的时刻排；同一时刻部署
     # 在撤退和技能之前，倍速切换在最后；设置单位坐标排在它修正的那个按名字的动作之前（见 _sequence）。
@@ -600,6 +611,52 @@ def compile_draft(
         ],
         "game_clock": _game_clock(obs.game_clock),
     }
+
+
+def _difficulty_pending(b: _Builder, decision: DifficultyDecision) -> None:
+    """没拍到本关开战前画面时的难度待确认项：候选按观测排好的先后，原因写明为什么要问、选错的后果，以及卡片费用的
+    提示；证据是普通和突袭不都对得上的那几张卡的前后对比图。"""
+    cards = decision.cards
+    shown = [c for c in cards if not (c.fits_normal and c.fits_raid)]
+    raid_only = sum(c.fits_raid and not c.fits_normal for c in cards)
+    normal_only = sum(c.fits_normal and not c.fits_raid for c in cards)
+    if decision.candidates[0] == Difficulty.RAID:
+        lead = "待部署区的卡片费用更像突袭，突袭排在前面"
+    elif normal_only > raid_only:
+        lead = "待部署区的卡片费用更像普通，普通排在前面"
+    elif shown:
+        lead = "待部署区的卡片费用看不准是哪种难度，普通排在前面"
+    elif cards:
+        lead = "读到的卡片费用在普通和突袭下都一样，看不出难度，普通排在前面"
+    else:
+        lead = "没有读到能和游戏数据比较的卡片费用，普通排在前面"
+    hint = lead + ("：" + "；".join(_card_line(c) for c in shown) if shown else "")
+    candidates: list[CandidateJSON] = [{"value": int(d), "confidence": None} for d in decision.candidates]
+    b.add("/difficulty", FIELD, [DIFFICULTY_REASON, hint], candidates, tuple(c.evidence for c in shown))
+
+
+def _card_line(card: CardCost) -> str:
+    """一张卡的费用和数据的比较，例如“塔露拉的卡 46 费，数据里 23 费（精二，潜能最多减 2 费），普通下应是 21–23 费，
+    差 23 费，突袭下应是 42–46 费，对得上”。"""
+    notes = [_ELITES[card.elite]] if card.elite is not None and card.elite < len(_ELITES) else []
+    if card.potential:
+        notes.append(f"潜能最多减 {card.potential} 费")
+    text = f"{card.name}的卡 {card.seen} 费，数据里 {_costs(card.data)} 费" + (
+        f"（{'，'.join(notes)}）" if notes else ""
+    )
+    if card.fits_normal:
+        return f"{text}，和普通对得上，突袭下应是 {_costs(card.raid)} 费"
+    gap = min(abs(card.seen - v) for v in card.normal)
+    raid = "对得上" if card.fits_raid else "也对不上"
+    return f"{text}，普通下应是 {_costs(card.normal)} 费，差 {gap} 费，突袭下应是 {_costs(card.raid)} 费，{raid}"
+
+
+def _costs(values: Iterable[int]) -> str:
+    """几个费用的写法：连续的写成“21–23”，不连续的用顿号隔开。"""
+    ordered = sorted(set(values))
+    if len(ordered) > 1 and ordered[-1] - ordered[0] == len(ordered) - 1:
+        return f"{ordered[0]}–{ordered[-1]}"
+    return "、".join(str(v) for v in ordered)
 
 
 def _game_time(game: GameClock | None, t: float) -> float | None:

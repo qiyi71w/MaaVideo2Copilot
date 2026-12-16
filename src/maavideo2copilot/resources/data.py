@@ -1,6 +1,7 @@
 """在一组固定 SHA 上查询关卡地图、干员、技能和模型。"""
 
 import json
+import math
 import re
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
@@ -124,6 +125,50 @@ class CostOptions:
     interval: float | None  # 自然回复 1 点费用的游戏秒数
 
 
+# professionMask 写成整数时的职业位，和职业名对应
+_PROFESSION_BITS = {
+    "WARRIOR": 1,
+    "SNIPER": 2,
+    "TANK": 4,
+    "MEDIC": 8,
+    "SUPPORT": 16,
+    "CASTER": 32,
+    "SPECIAL": 64,
+    "TOKEN": 128,
+    "TRAP": 256,
+    "PIONEER": 512,
+}
+
+
+@dataclass(frozen=True)
+class CharCostRune:
+    """单关文件 runes 里改单位部署费用的一项：char_cost_mul、cbuff_char_cost 把费用乘以 scale，char_cost_add 加上
+    value（例如 OS-S-5 突袭下近卫和重装的费用 ×2）。"""
+
+    scale: float  # 乘数；加法的一项为 1
+    add: float  # 加数；乘法的一项为 0
+    professions: int | None  # professionMask 的职业位（见 _PROFESSION_BITS）；读不懂时为 None
+    buildable: str  # buildableMask：ALL、MELEE、RANGED 等
+    char_id: str | None  # blackboard 里写了 char 或 char_id 时只对这个单位生效
+    normal: bool | None  # 对普通生效没有，同 _rune_applies；数值读不懂时生效的一种也算说不准
+    raid: bool | None
+
+    def reaches(self, op: Operator) -> bool | None:
+        """作用到这名干员没有；说不准时为 None。"""
+        if self.char_id is not None:
+            return self.char_id == op.char_id
+        bit = _PROFESSION_BITS.get(op.profession)
+        if self.professions is None or bit is None:
+            return None
+        if not self.professions & bit:
+            return False
+        if self.buildable == "ALL":
+            return True
+        if self.buildable in ("MELEE", "RANGED") and op.position in ("MELEE", "RANGED"):
+            return self.buildable == op.position
+        return None
+
+
 @dataclass(frozen=True)
 class StageLevel:
     """单关文件里的关卡装置和部署费用参数。普通和突袭两条关卡记录共用一个单关文件，费用参数按难度各算一份（runes 可能
@@ -136,6 +181,7 @@ class StageLevel:
     # 本关的关卡装置（tokenCards 和 tokenInsts）里，技能或天赋的说明提到部署费用的装置名字，例如指挥终端的技能消耗费用：
     # 点开这样的装置时费用可能因关卡机制变化
     cost_devices: frozenset[str]
+    char_runes: tuple[CharCostRune, ...] = ()  # 改单位部署费用的 runes，见 char_costs
 
     def cost(self, raid: bool | None) -> CostOptions:
         """对局打的难度下的部署费用参数：raid 为真是突袭、为假是普通；为 None 时说不准打的是哪种（兼容），两种难度下
@@ -148,6 +194,21 @@ class StageLevel:
             a.max if a.max == b.max else None,
             a.interval if a.interval == b.interval else None,
         )
+
+    def char_costs(self, op: Operator, cost: int, raid: bool) -> frozenset[int] | None:
+        """数据里的费用 cost（已减潜能）在本关普通（raid 为假）或突袭下卡上显示的费用：对这种难度生效、作用到这名干员的
+        runes 先乘后加，乘出小数时向下、向上取整都算。有说不准生效没有、作用到没有的 rune 时为 None。"""
+        scale, add = 1.0, 0.0
+        for rune in self.char_runes:
+            applies, reaches = (rune.raid if raid else rune.normal), rune.reaches(op)
+            if applies is False or reaches is False:
+                continue
+            if applies is None or reaches is None:
+                return None
+            scale *= rune.scale
+            add += rune.add
+        value = max(0.0, cost * scale + add)
+        return frozenset({math.floor(value), math.ceil(value)})
 
 
 @dataclass(frozen=True)
@@ -171,6 +232,25 @@ def _phase_costs(entry: dict[str, Any]) -> tuple[int, ...]:
         if isinstance(cost, int):
             costs.append(cost)
     return tuple(costs)
+
+
+def potential_cost_cut(entry: dict[str, Any]) -> int:
+    """游戏数据条目的潜能一共能减几点部署费用：potentialRanks 里加在 COST 上的负数之和（满潜能时的减费）。"""
+    total = 0.0
+    for rank in entry.get("potentialRanks") or []:
+        buff = rank.get("buff") if isinstance(rank, dict) else None
+        attributes = buff.get("attributes") if isinstance(buff, dict) else None
+        modifiers = attributes.get("attributeModifiers") if isinstance(attributes, dict) else None
+        for m in modifiers or []:
+            if (
+                isinstance(m, dict)
+                and m.get("attributeType") == "COST"
+                and m.get("formulaItem") == "ADDITION"
+                and _number(m.get("value"))
+                and m["value"] < 0
+            ):
+                total -= m["value"]
+    return round(total)
 
 
 def range_turns(cells: Iterable[Iterable[int]]) -> bool:
@@ -327,6 +407,54 @@ def cost_options(data: dict[str, Any], stage_id: str) -> CostOptions:
         round(top) if top is not None else None,
         interval if interval is not None and interval > 0 else None,
     )
+
+
+# 单关文件 runes 里改单位部署费用的几种：键 -> blackboard 里数值的键。scale 乘到费用上，value 加到费用上
+_CHAR_COST_RUNES = {"char_cost_mul": "scale", "cbuff_char_cost": "scale", "char_cost_add": "value"}
+
+
+def _profession_mask(mask: Any) -> int | None:
+    """professionMask 的职业位：整数原样取；写成职业名（例如 "TRAP"，几个时用分隔符连起来）时按名字换算。读不懂时
+    返回 None。"""
+    if isinstance(mask, int) and not isinstance(mask, bool):
+        return mask
+    names = re.split(r"[^A-Z]+", mask) if isinstance(mask, str) else []
+    names = [n for n in names if n]
+    if not names or any(n not in _PROFESSION_BITS for n in names):
+        return None
+    return sum(_PROFESSION_BITS[n] for n in set(names))
+
+
+def char_cost_runes(data: dict[str, Any], stage_id: str) -> tuple[CharCostRune, ...]:
+    """单关文件里改单位部署费用的 runes，见 CharCostRune。stage_id 是普通那一关的 id。"""
+    result = []
+    for rune in data.get("runes") or []:
+        key = _CHAR_COST_RUNES.get(rune.get("key")) if isinstance(rune, dict) else None
+        if key is None:
+            continue
+        board = {b.get("key"): b for b in rune.get("blackboard") or [] if isinstance(b, dict)}
+        number = (board.get(key) or {}).get("value")
+        char = next(
+            (v for k in ("char", "char_id") if isinstance(v := (board.get(k) or {}).get("valueStr"), str) and v), None
+        )
+        mask = rune.get("difficultyMask")
+        normal, raid = _rune_applies(mask, stage_id), _rune_applies(mask, stage_id + _RAID_SUFFIX)
+        if not _number(number):  # 数值读不懂：生效的那种难度下说不准
+            normal, raid, number = normal and None, raid and None, 1 if key == "scale" else 0
+        scale, add = (float(number), 0.0) if key == "scale" else (1.0, float(number))
+        buildable = rune.get("buildableMask")
+        result.append(
+            CharCostRune(
+                scale,
+                add,
+                _profession_mask(rune.get("professionMask")),
+                buildable if isinstance(buildable, str) else "ALL",
+                char,
+                normal,
+                raid,
+            )
+        )
+    return tuple(result)
 
 
 class Resources:
@@ -517,6 +645,10 @@ class Resources:
         """干员、召唤物或关卡装置各阶段的部署费用（游戏数据里的基础值）。"""
         return _phase_costs(self._character(char_id))
 
+    def potential_cost_cut(self, char_id: str) -> int:
+        """干员的潜能一共能减几点部署费用，见 potential_cost_cut。"""
+        return potential_cost_cut(self._character(char_id))
+
     def _token(self, token_id: str) -> Token | None:
         """召唤物或关卡装置的条目；两份数据都没有这个 id 时返回 None。攻击范围先取 MAA 单位数据的 rangeId，
         没有时取游戏数据各阶段的 rangeId；攻击范围表里查不到的范围不算。"""
@@ -556,7 +688,8 @@ class Resources:
         cost_devices = frozenset(t.name for t in devices if self._mentions_cost(t.token_id))
         base = stage.stage_id.removesuffix(_RAID_SUFFIX)
         normal, raid = cost_options(data, base), cost_options(data, base + _RAID_SUFFIX)
-        return StageLevel(tuple(cards), tuple(insts), normal, raid, cost_devices)
+        runes = char_cost_runes(data, base)
+        return StageLevel(tuple(cards), tuple(insts), normal, raid, cost_devices, runes)
 
     def _mentions_cost(self, token_id: str) -> bool:
         """召唤物或关卡装置的技能、天赋说明里提到部署费用（获得、消耗或返还都算）。"""
