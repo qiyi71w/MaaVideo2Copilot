@@ -1,5 +1,5 @@
 """analyze 的流水线：视频输入 → 画面状态与 HUD → 视频准入（对局切分、开局、跳剪）→ 关卡 → 难度 → 倍速 → 编队名单
-→ 移镜 → 部署 → 后续证据、技能、撤退与离场 → 游戏时钟 → 部署观测 → 草稿。"""
+→ 移镜 → 部署 → 后续证据、技能、撤退与离场 → 游戏时钟 → 跳剪的弱依据 → 部署观测 → 草稿。"""
 
 import functools
 import itertools
@@ -28,6 +28,7 @@ from maavideo2copilot.analyze.admission import (
 from maavideo2copilot.analyze.deploy import CameraSegment, DeployFinder, Sample, StageGeometry
 from maavideo2copilot.analyze.detector import OperatorDetector
 from maavideo2copilot.analyze.gameclock import (
+    CostStep,
     check_clock,
     clock_frames,
     cost_steps,
@@ -35,6 +36,7 @@ from maavideo2copilot.analyze.gameclock import (
     source_spans,
 )
 from maavideo2copilot.analyze.identity import Identifier
+from maavideo2copilot.analyze.jumpcut import at_change, cost_jumps, explain_kill_jump, tile_changes
 from maavideo2copilot.analyze.leave import LeaveFinder
 from maavideo2copilot.analyze.ocr import TextRecognizer
 from maavideo2copilot.analyze.projection import tile_centers
@@ -86,6 +88,7 @@ from maavideo2copilot.observation import (
     DifficultyDecision,
     Estimate,
     Evidence,
+    GameClock,
     PossibleCut,
     Retreat,
     SkillEvent,
@@ -100,7 +103,7 @@ from maavideo2copilot.observation import (
     UnitMove,
     UnitSelect,
 )
-from maavideo2copilot.resources import MissingResource, Resources, StageInfo, StageLevel, UnknownOperator
+from maavideo2copilot.resources import MissingResource, Resources, StageInfo, StageLevel, Token, UnknownOperator
 
 SCAN_FPS = 5  # 平时的扫描帧率
 _FORMATION_GAP = 1.0  # 同一段编队界面相邻两个扫描帧之间最长的空档（秒）
@@ -634,7 +637,13 @@ def analyze(
         _camera_move(video, out_dir, by_index, n, move, segment.shift is not None)
         for n, (move, segment) in enumerate(zip(moves.moves, segments, strict=True), 1)
     )
-    cuts = cuts_outside_moves(chosen.cuts, samples, moves.moves)
+    # 跳剪的弱依据（见 jumpcut.py）：费用跳涨按换算后的游戏时钟算自然回费；关卡的回费速度说不准时不看费用跳涨
+    weak_steps = cost_steps(costs, clock_result, options, spans) if options.interval is not None else []
+    kill_jumps = cuts_outside_moves(chosen.cuts, samples, moves.moves)
+    cuts = weak_cuts(
+        video, samples, kill_jumps, finder, deployments, skill_events, departures, clock_result, weak_steps
+    )
+    cost_region = COST_REGIONS[leading(reader.cost_votes)]
     unit_moves = unit_positions(finder, scanned, found, moving_deploys(resources, deployments))
 
     end_note = (
@@ -651,7 +660,9 @@ def analyze(
         deployments=tuple(deployments),
         battle_end=Evidence(_save_frame(video, out_dir, "battle-end.jpg", end), end_note, end.time),
         units=tuple(finder.units),
-        possible_cuts=tuple(_possible_cut(video, out_dir, samples, n, cut) for n, cut in enumerate(cuts, 1)),
+        possible_cuts=tuple(
+            _possible_cut(video, out_dir, samples, n, cut, cost_region) for n, cut in enumerate(cuts, 1)
+        ),
         camera_moves=camera_moves,
         selects=tuple(selects),
         skill_events=tuple(skill_events),
@@ -799,16 +810,18 @@ def unit_positions(
     return result
 
 
+def _unit(token: Token, kind: UnitKind) -> Unit:
+    return Unit(token.name, kind, token.costs, token.directional, token.leave_damage)
+
+
 def stage_devices(level: StageLevel) -> tuple[Unit, ...]:
     """本关待部署区里的关卡装置（单关文件的 tokenCards，含编队时才选的卡）。"""
-    return tuple(Unit(c.token.name, UnitKind.DEVICE, c.token.costs, c.token.directional) for c in level.token_cards)
+    return tuple(_unit(c.token, UnitKind.DEVICE) for c in level.token_cards)
 
 
 def stage_preplaced(level: StageLevel) -> dict[tuple[int, int], Unit]:
     """本关预先摆在地图上的关卡装置（单关文件的 tokenInsts）：格子 -> 装置。"""
-    return {
-        i.location: Unit(i.token.name, UnitKind.DEVICE, i.token.costs, i.token.directional) for i in level.token_insts
-    }
+    return {i.location: _unit(i.token, UnitKind.DEVICE) for i in level.token_insts}
 
 
 def summons_of(resources: Resources) -> Callable[[str], tuple[Unit, ...]]:
@@ -821,24 +834,83 @@ def summons_of(resources: Resources) -> Callable[[str], tuple[Unit, ...]]:
                 tokens = resources.summons(form.char_id)
             except UnknownOperator:  # MAA 有、游戏数据里还没有的干员
                 continue
-            units += [Unit(t.name, UnitKind.SUMMON, t.costs, t.directional) for t in tokens]
+            units += [_unit(t, UnitKind.SUMMON) for t in tokens]
         return tuple(dict.fromkeys(units))
 
     return summons
 
 
-def _possible_cut(video: Video, out_dir: Path, samples: Sequence[Scanned], n: int, cut: SuspectedCut) -> PossibleCut:
-    """准入找到的可能剪掉了一段的位置，附上突变前后的画面，框出击杀数。"""
+def weak_cuts(
+    video: Video,
+    samples: Sequence[Scanned],
+    kill_jumps: Sequence[SuspectedCut],
+    finder: DeployFinder,
+    deployments: Sequence[DeployEvent],
+    skill_events: Sequence[SkillEvent],
+    departures: Sequence[Departure],
+    game: GameClock,
+    steps: Sequence[CostStep],
+) -> list[SuspectedCut]:
+    """跳剪的弱依据（见 jumpcut.py）：kill_jumps 是准入找到的连杀突变，去掉能用技能释放或单位被触发后消耗解释的；再加上
+    steps（按换算后的游戏时钟算的费用步）里解释不了的费用跳涨，和留下的连杀挨在一起的不重复列。按时间排列。"""
+    damaging = {u.name for u in finder.units if u.leave_damage}
+
+    def leave_damage(d: int) -> bool:
+        e = deployments[d]
+        return bool(e.name and e.kind) and e.name[0].value in damaging and e.kind[0].value != UnitKind.OPERATOR
+
+    def view(index: int) -> dict[tuple[int, int], tuple[float, float]] | None:
+        views = finder.geo.at(index)
+        return views[0].normal if len(views) == 1 and views[0].known else None
+
+    kept = []
+    for cut in kill_jumps:
+        a, b = samples[cut.before], samples[cut.after]
+
+        def near(d: int, a: Scanned = a, b: Scanned = b) -> bool:
+            location, normal = deployments[d].location, view(a.index)
+            if not location or normal is None or view(b.index) != normal:
+                return False
+            return at_change(tile_changes(video.frame(a.index), video.frame(b.index), normal), location[0].value)
+
+        why = explain_kill_jump(a.time, b.time, game, skill_events, departures, leave_damage, near)
+        if why is None:
+            kept.append(cut)
+        else:
+            _progress(f"{clock(a.time)}–{clock(b.time)} 击杀数一下子多了好几个：{why}，不列待确认项")
+    position = {s.time: k for k, s in enumerate(samples)}
+    jumps = []
+    for step in cost_jumps(steps, game):
+        if any(samples[c.before].time <= step.end and step.start <= samples[c.after].time for c in kept):
+            continue
+        span = f"{clock(step.start)}–{clock(step.end)} 之间"
+        note = f"{span}费用从 {step.before} 变成 {step.after}，技能、撤退返还和关卡机制都解释不了"
+        _progress(f"可能剪掉了一段：{note}")
+        jumps.append(SuspectedCut(position[step.start], position[step.end], note, cost=True))
+    return sorted([*kept, *jumps], key=lambda c: c.before)
+
+
+def _possible_cut(
+    video: Video,
+    out_dir: Path,
+    samples: Sequence[Scanned],
+    n: int,
+    cut: SuspectedCut,
+    cost_region: tuple[int, int, int, int],
+) -> PossibleCut:
+    """可能剪掉了一段的位置，附上前后的画面：连杀框出击杀数，费用跳涨框出费用。"""
     before, after = samples[cut.before], samples[cut.after]
+    region, what = (cost_region, "费用") if cut.cost else (KILLS_REGION, "击杀数")
+    change = "费用跳涨" if cut.cost else "突变"
     evidence = (
         Evidence(
-            _save_frame(video, out_dir, f"cut-{n:02d}-before.jpg", before, KILLS_REGION),
-            "突变前最后一张画面，框出击杀数",
+            _save_frame(video, out_dir, f"cut-{n:02d}-before.jpg", before, region),
+            f"{change}前最后一张画面，框出{what}",
             before.time,
         ),
         Evidence(
-            _save_frame(video, out_dir, f"cut-{n:02d}-after.jpg", after, KILLS_REGION),
-            "突变后第一张画面，框出击杀数",
+            _save_frame(video, out_dir, f"cut-{n:02d}-after.jpg", after, region),
+            f"{change}后第一张画面，框出{what}",
             after.time,
         ),
     )

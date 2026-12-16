@@ -94,6 +94,9 @@ class Token:
     # 攻击范围随朝向变化（按四个方向旋转后不完全相同）。这样的单位部署时会出现朝向选择界面；范围旋转后不变或没有攻击
     # 范围的单位（棋子、障碍物、自爆榴弹）没有朝向选择界面。
     directional: bool = False
+    # 离场时会造成伤害（被触发、爆炸或被击倒以后伤害周围的敌人，例如棋子、自爆榴弹、Mon3tr）：说明文字里有这样的写法
+    # （见 leave_damage）。这样的单位离场的那一刻可能一下子打倒好几个敌人。
+    leave_damage: bool = False
 
 
 @dataclass(frozen=True)
@@ -259,6 +262,23 @@ def reactivates(levels: Iterable[dict[str, Any]], trait: str) -> bool:
     """放过以后技能会自己再次生效：各等级的说明或干员的特性说明对得上 _REACTIVATES。"""
     texts = [_TAG.sub("", lv.get("description") or "") for lv in levels] + [trait]
     return any(_REACTIVATES.search(t) for t in texts)
+
+
+# 单位离场时会造成伤害的写法：同一句里先说怎样离场（被触发、爆炸、被击倒、自毁），后说伤害或摧毁。“棋子触发时……
+# 法术伤害”“爆炸后摧毁周围所有翻板”“Mon3tr在被击倒后……造成1200点真实伤害”。
+_LEAVE_DAMAGE = re.compile(r"(触发|爆炸|被击倒|被击破|被摧毁|自毁)[^。；\n]*?(伤害|摧毁)")
+_SENTENCE = re.compile(r"[。；\n]|\\n")
+
+
+def leave_damage(texts: Iterable[str], name: str | None = None) -> bool:
+    """说明文字 texts 表明单位离场时会造成伤害（见 _LEAVE_DAMAGE）。name 不为 None 时 texts 是主人（召唤它的干员）的说明，
+    只看提到 name 的句子。"""
+    return any(
+        _LEAVE_DAMAGE.search(sentence)
+        for text in texts
+        for sentence in _SENTENCE.split(_TAG.sub("", text))
+        if name is None or name in sentence
+    )
 
 
 # 单关文件 runes 里改部署费用参数的几种：键 -> (改哪一项, blackboard 里数值的键)。回费速度乘以 scale（回 1 点费用的时间
@@ -517,9 +537,10 @@ class Resources:
         """干员、召唤物或关卡装置各阶段的部署费用（游戏数据里的基础值）。"""
         return _phase_costs(self._character(char_id))
 
-    def _token(self, token_id: str) -> Token | None:
+    def _token(self, token_id: str, owner: str | None = None) -> Token | None:
         """召唤物或关卡装置的条目；两份数据都没有这个 id 时返回 None。攻击范围先取 MAA 单位数据的 rangeId，
-        没有时取游戏数据各阶段的 rangeId；攻击范围表里查不到的范围不算。"""
+        没有时取游戏数据各阶段的 rangeId；攻击范围表里查不到的范围不算。离场时会不会造成伤害看它自己的说明，召唤物
+        （owner 是主人的 char_id）还看主人的技能、天赋说明里提到它的句子（棋子的效果写在望的天赋和技能里）。"""
         entry = self._battle_data["chars"].get(token_id) or self._characters.get(token_id)
         if entry is None:
             return None
@@ -527,11 +548,15 @@ class Resources:
         range_ids = entry.get("rangeId") or [p.get("rangeId") for p in character.get("phases") or []]
         ranges = self._battle_data["ranges"]
         directional = any(range_turns(ranges[r]) for r in dict.fromkeys(range_ids) if r in ranges)
-        return Token(token_id, entry["name"], _phase_costs(character), directional)
+        own = [*self._texts(token_id), *([character["description"]] if character.get("description") else [])]
+        damage = leave_damage(own) or (
+            owner is not None and leave_damage(self._texts(owner), character.get("name") or entry["name"])
+        )
+        return Token(token_id, entry["name"], _phase_costs(character), directional, damage)
 
     def summons(self, char_id: str) -> list[Token]:
         """干员的召唤物（游戏数据的 displayTokenDict）。数据里查不到条目的召唤物不列出。"""
-        tokens = (self._token(t) for t in self._character(char_id).get("displayTokenDict") or {})
+        tokens = (self._token(t, char_id) for t in self._character(char_id).get("displayTokenDict") or {})
         return [t for t in tokens if t is not None]
 
     def stage_level(self, stage: StageInfo) -> StageLevel:
@@ -558,16 +583,20 @@ class Resources:
         normal, raid = cost_options(data, base), cost_options(data, base + _RAID_SUFFIX)
         return StageLevel(tuple(cards), tuple(insts), normal, raid, cost_devices)
 
-    def _mentions_cost(self, token_id: str) -> bool:
-        """召唤物或关卡装置的技能、天赋说明里提到部署费用（获得、消耗或返还都算）。"""
-        entry = self._characters.get(token_id) or {}
+    def _texts(self, char_id: str) -> list[str]:
+        """干员、召唤物或关卡装置的天赋（各候选）和技能（各等级）说明。"""
+        entry = self._characters.get(char_id) or {}
         texts = [c.get("description") for t in entry.get("talents") or [] for c in t.get("candidates") or []]
         texts += [
             level.get("description")
             for skill in entry.get("skills") or []
             for level in self._skill_table.get(skill.get("skillId"), {}).get("levels") or []
         ]
-        return any("费用" in _TAG.sub("", text) for text in texts if isinstance(text, str))
+        return [text for text in texts if isinstance(text, str)]
+
+    def _mentions_cost(self, token_id: str) -> bool:
+        """召唤物或关卡装置的技能、天赋说明里提到部署费用（获得、消耗或返还都算）。"""
+        return any("费用" in _TAG.sub("", text) for text in self._texts(token_id))
 
     def detector_model(self) -> Path:
         """干员检测器 operators_det.onnx。"""

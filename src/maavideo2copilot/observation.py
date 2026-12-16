@@ -104,6 +104,7 @@ class Unit:
     kind: UnitKind  # SUMMON 或 DEVICE
     costs: tuple[int, ...] = ()  # 数据里的部署费用（各阶段），用来和费用降幅比对
     directional: bool = False  # 攻击范围随朝向变化，部署时会出现朝向选择界面（见 resources.Token）
+    leave_damage: bool = False  # 离场时会造成伤害，例如棋子、自爆榴弹（见 resources.Token）
 
 
 @dataclass(frozen=True)
@@ -300,13 +301,14 @@ class GameClock:
 
 @dataclass(frozen=True)
 class PossibleCut:
-    """对局里可能剪掉了一段的位置：前后两张扫描画面之间画面整体突变、击杀数一下子多了好几个，又没有画面状态变化
-    可以解释。草稿在这里列一个核对型待确认项，问这里有没有少了动作。"""
+    """对局里可能剪掉了一段的位置：前后两张扫描画面之间画面整体突变、击杀数一下子多了好几个，技能释放和召唤物爆炸又
+    解释不了；或者费用一下子多了 2 点以上，技能、撤退返还和关卡机制都解释不了（见 analyze/jumpcut.py）。草稿在这里列
+    一个核对型待确认项，问这里有没有少了动作。"""
 
-    start: float  # 突变前最后一张画面的视频时间
-    end: float  # 突变后第一张画面的视频时间
+    start: float  # 变化前最后一张画面的视频时间
+    end: float  # 变化后第一张画面的视频时间
     reason: str  # 给用户看的说明：读数怎样变化
-    evidence: tuple[Evidence, ...]  # 突变前后的画面
+    evidence: tuple[Evidence, ...]  # 变化前后的画面
 
     def __post_init__(self):
         if not self.evidence:

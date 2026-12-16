@@ -214,6 +214,14 @@ def gamedata_files(tag: str) -> dict[str, bytes]:
         skills.update({s: {"levels": [{"name": s, **manual}]} for s in ids})
     for token_id, name, _, _, costs, _ in TOKENS:
         chars[token_id] = {"name": name, "skills": [], "phases": _phases(costs)}
+    # 凯尔希的天赋：Mon3tr 被击倒后伤害周围的敌人（召唤物离场时会造成伤害，写在主人的说明里）
+    chars["char_9108_kalts"]["talents"] = [
+        {
+            "candidates": [
+                {"description": "<@ba.kw>Mon3tr</>在被击倒后使周围8格内所有敌人晕眩3秒并对其造成1200点真实伤害"}
+            ]
+        }
+    ]
     # 德克萨斯：一技能自动触发、立即给费用；二技能手动、也给费用
     skills["skcom_charge_cost[3]"] = {
         "levels": [{"name": "冲锋号令·γ型", "skillType": "AUTO", "description": "立即获得<@ba.vup>{cost}</>点部署费用"}]
