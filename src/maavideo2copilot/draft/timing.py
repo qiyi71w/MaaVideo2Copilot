@@ -3,9 +3,10 @@
 
 - 条件满足的时刻以画面为准（由调用方给出）：部署是待部署区那张卡变为可部署，技能是头顶的技能就绪标记出现，撤退和
   提前结束技能是上一个动作结束。MAA 一个动作执行完才看下一个，所以条件满足早于上一个动作结束时按上一个动作结束算。
-- 择时动作的时机条件只用现有协议字段（ADR-0002）：先用击杀数（kills）或费用变化（cost_changes）定到执行前最近的一处，
-  再用前置延时（pre_delay，现实毫秒）补足。锚点只取上一个动作结束以后才达成的：之前就达成的条件 MAA 一看就满足。
-  cost_changes 以上一个动作结束时的费用为基准。一个锚点都没有时，从上一个动作结束算起全部用 pre_delay。
+- 择时动作的时机条件只用现有协议字段（ADR-0002）：击杀数（kills）和费用变化（cost_changes）能写的都写（MAA 先等费用
+  变化、再等击杀数，两个都满足才继续），再用前置延时（pre_delay，现实毫秒）从两者中较晚达成的那一刻补到执行。锚点
+  只取上一个动作结束以后才达成的：之前就达成的条件 MAA 一看就满足。cost_changes 以上一个动作结束时的费用为基准。
+  一个锚点都没有时，从上一个动作结束算起全部用 pre_delay。
 - pre_delay 按 MAA 执行到这一步时游戏时钟相对现实时间的比例换算：1 倍速 1、2 倍速 2，前一个动作是子弹时间时按慢放
   （约 1/5 速）。
 - 游戏时钟在变速分界附近说不准（GameClock.unsure）时，量出的延迟离界线不到误差秒数的，不拿延迟判断：有锚点就按择时
@@ -54,14 +55,15 @@ class Anchor:
 @dataclass(frozen=True)
 class Timing:
     """一步的即时与择时判断。previous 是上一个动作结束的视频时间，condition 是条件满足（不早于 previous）的视频时间，
-    delay 是 condition 到执行的游戏秒数；timed 为真时写 anchor 和 pre_delay（毫秒，没有补足的时间时为 None）。error 是
-    这段时间里游戏时钟可能差的秒数（变速分界附近），其余为 None。"""
+    delay 是 condition 到执行的游戏秒数；timed 为真时写 anchors（击杀数和费用变化里能写的，按达成先后）和 pre_delay
+    （毫秒，从最晚达成的锚点、没有锚点时从上一个动作结束算起；没有补足的时间时为 None）。error 是这段时间里游戏时钟
+    可能差的秒数（变速分界附近），其余为 None。"""
 
     previous: float
     condition: float
     delay: float
     timed: bool
-    anchor: Anchor | None
+    anchors: tuple[Anchor, ...]
     pre_delay: int | None
     error: float | None
 
@@ -69,7 +71,7 @@ class Timing:
         """写进动作的时机条件字段；即时动作为空。"""
         if not self.timed:
             return {}
-        result = {self.anchor.field: self.anchor.value} if self.anchor is not None else {}
+        result = {a.field: a.value for a in self.anchors}
         if self.pre_delay:
             result[PRE_DELAY] = self.pre_delay
         return result
@@ -161,20 +163,22 @@ def plan(
         condition = max(step.condition, previous)
         delay = round(_game(clock, step.start) - _game(clock, condition), 3)
         error = _error(clock, condition, step.start)
-        anchors = [
-            a for a in (kills_anchor(kills, previous, step.start), cost_anchor(costs, previous, step.start)) if a
-        ]
-        anchor = max(anchors, key=lambda a: a.time) if anchors else None
+        anchors = tuple(
+            sorted(
+                (a for a in (kills_anchor(kills, previous, step.start), cost_anchor(costs, previous, step.start)) if a),
+                key=lambda a: a.time,
+            )
+        )
         if error is not None and abs(delay - boundary) <= error:
-            timed = anchor is not None  # 时钟说不准：只用画面上的锚点
+            timed = bool(anchors)  # 时钟说不准：只用画面上的锚点
         else:
             timed = delay > boundary
         pre_delay = None
         if timed:
-            since = anchor.time if anchor is not None else previous
+            since = anchors[-1].time if anchors else previous  # 两个都要满足：从较晚达成的那一刻补
             rest = _game(clock, step.start) - _game(clock, since)
             pre_delay = round(rest / rate * 1000) if rest > 0 else None
-        result.append(Timing(previous, condition, delay, timed, anchor if timed else None, pre_delay, error))
+        result.append(Timing(previous, condition, delay, timed, anchors if timed else (), pre_delay, error))
         previous = max(previous, step.end)
     return result
 

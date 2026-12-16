@@ -818,10 +818,10 @@ def _timing_json(
     before = next((p for p in reversed(timeline[:k]) if _step(p, obs).end > -math.inf), None)
     pool = [*item[3], *(before[3] if before is not None else ())]
     picked = dict.fromkeys(min(pool, key=lambda e: abs(e.video_time - when)) for when in (t.condition, start) if pool)
-    anchor: AnchorJSON | None = None
-    if t.anchor is not None:
-        field = "kills" if t.anchor.field == "kills" else "cost_changes"
-        anchor = {"field": field, "value": t.anchor.value, "time": _time(clock, t.anchor.time)}
+    anchors: list[AnchorJSON] = [
+        {"field": "kills" if a.field == "kills" else "cost_changes", "value": a.value, "time": _time(clock, a.time)}
+        for a in t.anchors
+    ]
     return {
         "condition": "available"
         if isinstance(event, DeployEvent)
@@ -833,7 +833,7 @@ def _timing_json(
         "previous": _time(clock, t.previous),
         "delay": t.delay,
         "timed": t.timed,
-        "anchor": anchor,
+        "anchors": anchors,
         "pre_delay": t.pre_delay,
         "clock_error": t.error,
         "evidence": _evidence(tuple(picked)),

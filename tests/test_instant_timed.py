@@ -52,7 +52,8 @@ def test_deploy_waiting_long_after_the_card_is_ready_is_timed_on_the_last_kill()
     }
     timing = draft["action_timing"][0]
     assert (timing["condition"], timing["delay"], timing["timed"], timing["pre_delay"]) == ("available", 9.5, True, 700)
-    assert timing["anchor"]["field"] == "kills" and timing["anchor"]["time"]["video_time"] == 28.8
+    (anchor,) = timing["anchors"]  # 只有击杀数：费用没有读数
+    assert anchor["field"] == "kills" and anchor["time"]["video_time"] == 28.8
     assert timing["evidence"]
 
 
@@ -114,7 +115,25 @@ def test_anchor_reached_before_the_previous_action_ended_is_not_used():
     steps = [Step(10.0, 10.5, None), Step(20.0, 20.5, 12.0)]
     (_, timing) = plan(steps, 0.0, None, ((9.0, 5), (10.2, 6)), ((10.0, 120), (10.6, 130)), [1.0, 1.0])
     # 击杀数在 10.5 秒以前就到了 6；费用读数是三位数，不拿来当锚点
-    assert timing.anchor is None and timing.pre_delay == 9500
+    assert timing.anchors == () and timing.pre_delay == 9500
+
+
+@pytest.mark.parametrize(
+    ("kills", "costs", "fields"),
+    [
+        # 予愿安洁莉娜那样：击杀数 20 秒涨到 13 在前，费用 26 秒才涨到 +12：两个都写，pre_delay 从费用锚点算起
+        (((9.0, 10), (20.0, 13), (24.0, 13)), ((10.6, 5), (15.0, 8), (26.0, 17), (27.0, 17)), (13, 12)),
+        # 反过来：费用 18 秒先到 +5，击杀数 26 秒才涨到 13：pre_delay 从击杀数锚点算起
+        (((9.0, 10), (26.0, 13), (27.0, 13)), ((10.6, 5), (18.0, 10), (19.0, 10)), (13, 5)),
+    ],
+    ids=["击杀数在前", "费用在前"],
+)
+def test_timed_action_waits_on_both_kills_and_cost_then_pre_delay_from_the_later(kills, costs, fields):
+    # MAA 先等费用变化、再等击杀数，两个都满足才往下走：只写费用时，使用者清怪比作者慢会在击杀数不够时提前动手
+    steps = [Step(10.0, 10.5, None), Step(30.0, 30.5, 12.0)]
+    (_, timing) = plan(steps, 0.0, None, kills, costs, [1.0, 1.0])
+    assert timing.fields() == {"kills": fields[0], "cost_changes": fields[1], "pre_delay": 4000}
+    assert [a.time for a in timing.anchors] == sorted(a.time for a in timing.anchors)
 
 
 def tallulah_releases(*readies_and_selects):

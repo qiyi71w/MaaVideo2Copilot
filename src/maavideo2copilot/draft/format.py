@@ -146,7 +146,7 @@ class ActionTimingJSON(TypedDict):
     previous: TimeJSON  # 上一个动作结束的时刻
     delay: float  # 条件满足到执行的游戏秒数
     timed: bool  # 择时动作：延迟超过界线
-    anchor: AnchorJSON | None  # 择时动作的击杀数或费用变化条件；没有可用的锚点时为 null
+    anchors: list[AnchorJSON]  # 择时动作的击杀数和费用变化条件（能写的都写，按达成先后）；即时动作和没有锚点时为空
     pre_delay: int | None  # 择时动作的前置延时（毫秒）
     clock_error: float | None  # 这段时间落在变速分界附近时游戏时钟可能差的秒数，其余为 null
     evidence: list[EvidenceJSON]  # 条件满足时刻和执行时刻的画面
