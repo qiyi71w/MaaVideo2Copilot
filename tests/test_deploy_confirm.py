@@ -664,12 +664,16 @@ def test_remaining_count_up_takes_away_the_detector_confirmation(res, tmp_path):
     assert event.doubts == {Doubt.REMAINING_UP}
 
 
-def test_a_cost_drop_soon_after_a_deploy_does_not_reuse_its_drag(res, tmp_path):
+@pytest.mark.parametrize("on_last_side_frame", [False, True], ids=["after-the-drag", "on-the-last-side-frame"])
+def test_a_cost_drop_soon_after_a_deploy_does_not_reuse_its_drag(res, tmp_path, on_last_side_frame):
     # 拖冻河放下（费用 20 → 4），0.6 秒后关卡又扣了 3 点费用：后一次骤降离拖卡界面不到 _DRAG_GAP，但那段拖卡已经
-    # 在前一次骤降放下了，后一次骤降没有拖卡，不是部署
+    # 在前一次骤降放下了，后一次骤降没有拖卡，不是部署。前一次骤降的读数可能正好读在拖卡界面的最后一帧上（放下的
+    # 那一刻画面还是侧视机位），也算放下了
+    held = 14 if on_last_side_frame else 15
     frames = timeline(
         (20, F(cost=20, remaining=8)),
-        (15, side(20, "冻河", icon=False, diamond=(2, 1), remaining=8)),
+        (held, side(20, "冻河", icon=False, diamond=(2, 1), remaining=8)),
+        (15 - held, side(4, "冻河", icon=False, diamond=(2, 1), remaining=8)),
         (6, F(cost=4, remaining=7, boxes=((2, 1),))),
         (40, F(cost=1, remaining=7, boxes=((2, 1),))),
     )

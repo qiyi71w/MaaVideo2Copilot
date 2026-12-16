@@ -88,11 +88,16 @@ def test_two_units_opened_back_to_back_are_two_selects(res, tmp_path):
     assert [(r.select.deploy, r.select.start, r.select.end) for r in reads] == [(0, 1.0, 1.2), (1, 1.4, 1.6)]
 
 
-@pytest.mark.parametrize(("green", "selected"), [(True, False), (False, True)], ids=["picked-card", "field-unit"])
-def test_side_panel_with_the_deploy_highlight_is_a_picked_card_not_a_select(res, tmp_path, green, selected):
+@pytest.mark.parametrize(
+    ("green", "diamond", "selected"),
+    [(True, None, False), (False, None, True), (True, (0, 0), True)],
+    ids=["picked-card", "field-unit", "field-unit-on-green-map"],
+)
+def test_side_panel_with_the_deploy_highlight_is_a_picked_card_not_a_select(res, tmp_path, green, diamond, selected):
     # 场上有两个路障（分不清点的是哪一个也算点选）。30 秒拿起路障的卡又放回去：侧视机位和面板都和点开场上的路障
-    # 一样，但地图上是拿卡时可部署格的绿色高亮，也没有点选的菱形，不算点开场上单位
-    frames = g_frames((300, normal()), (7, g_side(10, "路障", green=green)), (100, normal()))
+    # 一样，但地图上是拿卡时可部署格的绿色高亮，也没有点选的菱形，不算点开场上单位。地图本身有大片绿色、但找到了
+    # 点选菱形的，仍是点开场上单位
+    frames = g_frames((300, normal()), (7, g_side(10, "路障", green=green, diamond=diamond)), (100, normal()))
     finder, samples, _ = skill_finder(res, frames, tmp_path)
     finder.units = list(finder.devices)
     device = cands((UnitKind.DEVICE, 1.0))
