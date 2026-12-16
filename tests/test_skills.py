@@ -623,6 +623,22 @@ def test_cost_skill_followed_by_a_cost_jump_is_a_release_even_without_a_marker()
     assert [e.released for e in skill_events([costly_], twice, {0: rs}, costs=COSTS)] == [22.3]
 
 
+def test_one_cost_jump_after_opening_two_cost_skill_units_is_only_the_later_ones_release():
+    # 先点开塔露拉、再点开冻河，之后只有一次跳升：只算冻河的释放，塔露拉不能只凭这次跳升算放了
+    units = [costly(), replace(costly(), name=cands(("冻河", 0.99)), location=cands(((1, 1), 0.99)))]
+    selects = [select_at(21.9, 22.0, d=0), select_at(22.1, 22.3, d=1)]
+    rs = idle(20.0, 26.0)
+    events = skill_events(units, selects, {0: rs, 1: rs}, costs=COSTS)
+    assert [(e.deploy, e.released, e.basis) for e in events] == [(1, 22.3, ReleaseBasis.COST)]
+    # 塔露拉点开以后就绪标记消失：按这个直接证据照旧算她的释放
+    ready = idle(19.0, 21.9, cls=READY) + idle(22.2, 26.0)
+    events = skill_events(units, selects, {0: ready, 1: rs}, costs=COSTS)
+    assert [(e.deploy, e.released, e.basis) for e in events] == [
+        (0, 22.0, ReleaseBasis.SELECT),
+        (1, 22.3, ReleaseBasis.COST),
+    ]
+
+
 @pytest.mark.parametrize(
     "case",
     ["not-a-cost-skill", "retreat-refund", "misread", "jump-long-after"],

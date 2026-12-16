@@ -13,7 +13,8 @@
   - 就绪的一段里有这名单位的点选，点选以后标记消失（或者换成深色），这次点选就是释放，释放时刻取面板消失的时刻。
     点开以后标记还在（最后一次就绪读数比面板消失晚 _RELEASE_LAG 秒以上）的点选没有放技能，可能还有充能时除外：
     那时看不出点没点技能，记为拿不准的点选。
-  - 会直接给费用的技能，点开以后费用随即跳升（见 cost_jumped），算一次释放，读没读到就绪标记都一样。
+  - 会直接给费用的技能，点开以后费用随即跳升（见 cost_jumped），算一次释放，读没读到就绪标记都一样。同一次跳升
+    只算给它之前最后一次点开的给费技能单位，接连点开了两名时前一名不算（见 _cost_releases）。
   - 没读到就绪标记（被挡住、或者标记整段落在扫描帧之间）的点选，点开以后接连读到深色标记、点开以前没有的，
     也算一次释放：不是技能正在生效时点开看看。
   - 点开的面板常常整段落在两张扫描帧之间、逐帧也没找到。没有释放的点选时，标记消失以后单位还在场上：接着读到
@@ -428,6 +429,28 @@ def _manual(
     events.append(SkillEvent(d, SkillTrigger.MANUAL, start, end, released, gives, select, unsure, items, basis))
 
 
+def _cost_releases(
+    deploys: Sequence[DeployEvent],
+    selects: Sequence[UnitSelect],
+    left: Callable[[int], bool],
+    present: Callable[[int, float], bool | None],
+    costs: Sequence[tuple[float, int]],
+) -> set[int]:
+    """点开以后费用随即跳升、按给费释放算的点选（selects 的下标）。费用读数是全场共用的，同一次跳升只算给它之前
+    最后一次点开的给费技能单位：接连点开同一名单位两次、或者接连点开两名给费技能单位，都只算一次。"""
+    jumps: dict[float, int] = {}
+    for k, s in enumerate(selects):
+        if s.deploy is None or s.stop or left(k):
+            continue
+        manual = _possible(deploys[s.deploy], SkillTrigger.MANUAL)
+        if not manual or not _agreed(m.gives_cost for m in manual):
+            continue
+        t = cost_jumped(costs, s)
+        if t is not None and present(s.deploy, s.end) is not False:
+            jumps[t] = k
+    return set(jumps.values())
+
+
 def skill_events(
     deploys: Sequence[DeployEvent],
     selects: Sequence[UnitSelect],
@@ -444,6 +467,7 @@ def skill_events(
     换成游戏时钟（技能机制按游戏秒比较）。面板上技能按钮显示 STOP 的点选（技能正在持续）不是释放，提前结束技能另见
     skill_stops。规则见模块说明。"""
     events: list[SkillEvent] = []
+    by_cost = _cost_releases(deploys, selects, left, present, costs)
     for d, event in enumerate(deploys):
         auto = _possible(event, SkillTrigger.AUTO)
         if auto:
@@ -456,14 +480,6 @@ def skill_events(
         ours = [(k, s) for k, s in enumerate(selects) if s.deploy == d]
         mine = [(k, s) for k, s in ours if not left(k) and not s.stop]
         retreats = [s for k, s in ours if left(k)]
-        # 给费技能点开以后费用跳升：同一次跳升只算给它之前最后一次点开（接连点开两次时不重复算）
-        jumps: dict[float, tuple[int, UnitSelect]] = {}
-        if manual and gives:
-            for k, s in mine:
-                t = cost_jumped(costs, s)
-                if t is not None and present(d, s.end) is not False:
-                    jumps[t] = (k, s)
-        by_cost = set(jumps.values())
         spans = ready_groups(rs, [s.end for _, s in mine])
         add = functools.partial(_manual, events, d, gives)
         used: set[int] = set()  # 已经归给一段就绪的点选：一次点选只算一次释放
@@ -483,7 +499,7 @@ def skill_events(
             elif active := [(k, s) for k, s in near if _active(rs, s.end, s.end + _ACTIVE_WITHIN)]:
                 # 点开以前读到就绪、点开以后标记换成深色：就绪标记随点开消失，看到了按技能的直接后果
                 released, basis = active[0], ReleaseBasis.SELECT
-            elif cost := [(k, s) for k, s in near if (k, s) in by_cost]:
+            elif cost := [(k, s) for k, s in near if k in by_cost]:
                 released, basis = cost[-1], ReleaseBasis.COST
             if not span.certain and released is None:
                 continue  # 只读到一次就绪、又没有点开放技能佐证的，按误读处理
@@ -520,7 +536,7 @@ def skill_events(
         for k, s in mine:
             if any(corroborates(s, span) for span in spans) or any(abs(s.end - t) <= _ACTIVE_WITHIN for t in done):
                 continue
-            if (k, s) in by_cost:
+            if k in by_cost:
                 add(None, s.end, ReleaseBasis.COST, k, items=s.evidence)
             elif any(s.start < o <= s.end + _ACTIVE_WITHIN for o in onsets):
                 # 点开以后开始一段深色标记，但点开以前没读到就绪：没看到按技能的直接后果（标记消失、费用跳升），
