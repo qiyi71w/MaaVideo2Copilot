@@ -314,9 +314,20 @@ def _timing(timing: ActionTimingJSON | None, action: Any) -> tuple[str, set[str]
         )
         line = f"子弹时间里：从子弹时间开始到执行过了 {_e(waited)}，{then}；时机条件写在子弹时间动作上"
         return f'<p class="timing-line">{line}</p>{unsure}', set()
-    if not timing.get("timed"):
-        return f'<p class="timing-line">即时：{_e(condition)}后 {_e(waited)}执行，不加条件</p>{unsure}', set()
     anchors = [a for a in timing.get("anchors") or () if isinstance(a, dict)]
+    if not timing.get("timed"):
+        if timing.get("condition") == "unknown":
+            head = "即时：看不出卡片什么时候可部署，按即时处理"
+        else:
+            head = f"即时：{_e(condition)}后 {_e(waited)}执行"
+        floor = next((a for a in anchors if a.get("field") == "kills"), None)
+        tail = (
+            f"，只写击杀数下限 <code>kills</code> {_e(floor.get('value'))}（执行那一刻的击杀数），"
+            "不写费用变化和 <code>pre_delay</code>"
+            if floor is not None
+            else "，不加条件"
+        )
+        return f'<p class="timing-line">{head}{tail}</p>{unsure}', set()
     wait = []
     for anchor in anchors:
         reached = anchor.get("time")

@@ -390,3 +390,205 @@ def test_unsure_current_tile_is_pending_with_the_registered_tile_among_candidate
     assert actions(draft)[1]["type"] == "SetUnitLocation"
     (item,) = items_at(draft, "/actions/1/location")
     assert [1, 1] in [c["value"] for c in item["candidates"]]
+
+
+def test_instant_deploy_carries_the_kills_at_its_execution_and_timed_deploy_is_unchanged():
+    # 塔露拉开局即时部署时击杀数是 0：不写；冻河的卡 29 秒可部署、29.5 秒拿起：即时，写那一刻的击杀数 5（28.6 秒的 9 是
+    # 一次误读，之后回落）；德克萨斯的卡 40 秒可部署、50 秒才拿起：择时照旧，击杀数在冻河之后没涨过，只有费用变化
+    deploys = [
+        timed_deploy(14.0, "塔露拉", drag=13.5, available=13.0),
+        timed_deploy(30.0, "冻河", drag=29.5, available=29.0, location=(2, 2)),
+        timed_deploy(51.0, "德克萨斯", drag=50.0, available=40.0, location=(3, 3)),
+    ]
+    kills = ((12.0, 0), (20.0, 3), (28.6, 9), (28.8, 5), (29.2, 5), (35.0, 5))
+    costs = ((30.0, 4), (45.0, 12), (46.0, 12))
+    draft = compile_(replace(observe(deploys), kills=kills, costs=costs))
+    assert "kills" not in actions(draft)[0]
+    assert actions(draft)[1]["kills"] == 5
+    assert not {"cost_changes", "pre_delay"} & set(actions(draft)[1])
+    timing = draft["action_timing"][1]
+    assert timing["timed"] is False and [(a["field"], a["value"]) for a in timing["anchors"]] == [("kills", 5)]
+    assert actions(draft)[2] == {"type": "Deploy", "name": "德克萨斯", "location": [3, 3], "direction": "Right"} | {
+        "cost_changes": 8,
+        "pre_delay": 5000,
+    }
+
+
+def test_deploy_without_a_known_available_time_is_instant_with_the_kills_floor():
+    # 认不出是哪张卡的再部署这类：看不出卡片什么时候可部署，按即时处理，同样写执行那一刻的击杀数
+    deploys = [timed_deploy(30.0, "自爆榴弹", drag=29.5, available=None)]
+    draft = compile_(replace(observe(deploys), kills=((12.0, 0), (25.0, 7), (26.0, 7))))
+    assert actions(draft)[0]["kills"] == 7 and "pre_delay" not in actions(draft)[0]
+    timing = draft["action_timing"][0]
+    assert (timing["condition"], timing["timed"], timing["delay"], timing["condition_time"]) == (
+        "unknown",
+        False,
+        None,
+        None,
+    )
+
+
+def pointers(draft) -> list[str]:
+    """草稿里所有指向动作的指针。"""
+    found = [p["pointer"] for p in draft["pending"]]
+    found += draft["skill_stops"]
+    found += [p for b in draft["bullet_times"] for p in (b["pointer"], b["next"])]
+    found += [p for r in draft["retreat_units"] for p in (r["retreat"], r["unit"])]
+    found += [p for e in draft["unit_events"] for p in (e["pointer"], e["unit"]) if p is not None]
+    found += [h["pointer"] for h in draft["hints"]]
+    return found
+
+
+def assert_no_dangling(draft):
+    n = len(actions(draft))
+    assert len(draft["action_timing"]) == len(draft["evidence"]) == len(draft["action_times"]) == n
+    for p in pointers(draft):
+        if p.startswith("/actions/"):
+            assert int(p.split("/")[2]) <= n, p
+    for p in draft["skill_stops"]:
+        assert actions(draft)[int(p.rsplit("/", 1)[1])]["type"] == "Skill"
+    for b in draft["bullet_times"]:
+        assert actions(draft)[int(b["pointer"].rsplit("/", 1)[1])]["type"] == "BulletTime"
+        assert int(b["next"].rsplit("/", 1)[1]) == int(b["pointer"].rsplit("/", 1)[1]) + 1
+    for r in draft["retreat_units"]:
+        assert actions(draft)[int(r["retreat"].rsplit("/", 1)[1])]["type"] == "Retreat"
+
+
+def stop_then_retreat(between=None, retreated=0):
+    """塔露拉 14 秒部署，60.2 秒点开按 STOP，61.2 秒点开撤下第 retreated 次部署的单位，80 秒再部署塔露拉；
+    between 是 STOP 和撤退之间的部署。击杀数 58 秒涨到 20，费用 50 秒比部署后涨了 25。"""
+    deploys = [timed_deploy(14.0, "塔露拉", drag=13.5, available=13.0)]
+    deploys.append(timed_deploy(20.0, "德克萨斯", drag=19.5, available=19.0, location=(2, 2)))
+    if between is not None:
+        deploys.append(timed_deploy(between, "冻河", drag=between - 0.1, available=between - 0.5, location=(3, 3)))
+    deploys.append(timed_deploy(80.0, "塔露拉", drag=79.5, available=79.0))
+    obs = observe(deploys)
+    retreat = Retreat(61.6, 1, retreated, cands(((1, 1), 0.99)), None, None, evidence(61.6, "撤退"))
+    return replace(
+        obs,
+        selects=(select(60.2, 60.8), select(61.2, 61.6, d=retreated)),
+        skill_stops=(SkillStop(0, 0, evidence(60.2, "技能按钮显示 STOP")),),
+        retreats=(retreat,),
+        kills=((12.0, 0), (40.0, 13), (41.0, 13), (58.0, 20), (59.0, 20), (79.0, 25), (80.0, 25)),
+        costs=((20.0, 5), (50.0, 30), (51.0, 30)),
+    )
+
+
+def test_stop_right_before_retreating_the_same_unit_is_written_as_the_retreat_only():
+    # 撤退本身就会结束技能：不写 STOP 的技能动作，STOP 的时机条件挪到撤退上（击杀数 20、费用变化 25，pre_delay 从
+    # 58 秒到点开按 STOP 的 60.2 秒）；再部署的塔露拉带部署那一刻的击杀数
+    draft = compile_(stop_then_retreat())
+    assert [a["type"] for a in actions(draft)] == ["Deploy", "Deploy", "Retreat", "Deploy", "SkillDaemon"]
+    assert actions(draft)[2] == {
+        "type": "Retreat",
+        "name": "塔露拉",
+        "kills": 20,
+        "cost_changes": 25,
+        "pre_delay": 2200,
+    }
+    assert actions(draft)[3]["kills"] == 25
+    assert draft["skill_stops"] == []
+    assert draft["retreat_units"] == [{"retreat": "/actions/2", "unit": "/actions/0"}]
+    assert draft["action_timing"][2]["execute"]["video_time"] == 60.2
+    # 按 STOP 的那次点选单列在撤退前面，说明为什么没写技能动作
+    (event,) = [e for e in draft["unit_events"] if e["kind"] == "select"]
+    assert (event["pointer"], event["video_time"]) == ("/actions/2", 60.2) and "STOP" in event["message"]
+    assert_no_dangling(draft)
+
+
+@pytest.mark.parametrize(("between", "retreated"), [(61.0, 0), (None, 1)], ids=["deploy-in-between", "other-unit"])
+def test_stop_followed_by_another_action_or_another_units_retreat_stays_a_skill_action(between, retreated):
+    draft = compile_(stop_then_retreat(between, retreated))
+    (stop,) = draft["skill_stops"]
+    at = int(stop.rsplit("/", 1)[1])
+    assert actions(draft)[at]["type"] == "Skill" and actions(draft)[at]["kills"] == 20
+    assert actions(draft)[at + 1]["type"] != "Retreat" or actions(draft)[at + 1]["name"] != "塔露拉"
+    assert all(e["kind"] != "select" for e in draft["unit_events"])
+    assert_no_dangling(draft)
+
+
+def test_retreat_standing_in_for_the_stop_shows_the_stop_frame_as_its_execution():
+    draft = compile_(stop_then_retreat())
+    notes = [e["note"] for e in draft["action_timing"][2]["evidence"]]
+    assert "技能按钮显示 STOP" in notes
+
+
+def test_kills_misread_for_a_frame_or_two_is_not_taken_for_the_floor():
+    # 110131 那样：5 被连着两帧误读成 155、165，又读回 5；执行那一刻的击杀数是 6
+    kills = ((12.0, 0), (20.0, 5), (20.2, 155), (20.4, 165), (20.6, 5), (29.0, 6))
+    deploys = [timed_deploy(30.0, "凯尔希·思衡托", drag=29.5, available=29.0)]
+    draft = compile_(replace(observe(deploys), kills=kills))
+    assert actions(draft)[0]["kills"] == 6
+
+
+@pytest.mark.parametrize(
+    "kills",
+    [
+        ((9.0, 5), (20.0, 5), (20.2, 500), (20.4, 507), (20.6, 6), (25.0, 6)),
+        # 误读落在上一个动作结束（10.5 秒）前：比较“涨没涨过”的基准也不取误读的 500
+        ((9.0, 5), (10.4, 500), (10.6, 5), (20.6, 6), (25.0, 6)),
+    ],
+    ids=["misread-before-execution", "misread-before-previous-ended"],
+)
+def test_kills_misread_for_a_frame_or_two_is_not_taken_for_a_timed_anchor(kills):
+    # 110131 遥那样：择时动作的击杀数锚点也不取误读的 500、507
+    steps = [Step(10.0, 10.5, None), Step(30.0, 30.5, 12.0)]
+    (_, timing) = plan(steps, 0.0, None, kills, (), [1.0, 1.0])
+    assert timing.timed and [(a.field, a.value, a.time) for a in timing.anchors] == [("kills", 6, 20.6)]
+
+
+def test_instant_retreat_carries_no_kills_floor():
+    # 击杀数下限只给即时部署：即时撤退照旧不带条件
+    obs = observe([timed_deploy(14.0, "塔露拉", drag=13.5, available=13.0)])
+    retreat = Retreat(16.4, 0, 0, cands(((1, 1), 0.99)), None, None, evidence(16.4, "撤退"))
+    obs = replace(obs, selects=(select(16.0, 16.4),), retreats=(retreat,), kills=((12.0, 0), (15.0, 3), (16.0, 3)))
+    draft = compile_(obs)
+    assert actions(draft)[1] == {"type": "Retreat", "name": "塔露拉"}
+    assert draft["action_timing"][1]["timed"] is False and draft["action_timing"][1]["anchors"] == []
+
+
+def angelina_stop_then_retreat(*, back_seen_before_retreat: bool, retreat_open: float = 0.4):
+    """予愿安洁莉娜 14 秒部署在 (1, 1)，40 秒飞在 (4, 2) 时按 STOP，之后落回部署格，45 秒点开撤退（面板开
+    retreat_open 秒）。back_seen_before_retreat：44 秒就确定她回去了（单独补一条设置单位坐标）；否则撤退前才看到她在
+    部署格（设置单位坐标挂在撤退前面）。"""
+    name = "予愿安洁莉娜"
+    obs = observe([timed_deploy(14.0, name, drag=13.5, available=13.0)])
+    retreat = Retreat(45.0 + retreat_open, 1, 0, cands(((1, 1), 0.99)), None, None, evidence(45.4, "撤退"))
+    back = 44.0 if back_seen_before_retreat else 45.0
+    return replace(
+        obs,
+        selects=(select(40.0, 40.4, name=name), select(45.0, 45.0 + retreat_open, name=name)),
+        skill_stops=(SkillStop(0, 0, evidence(40.0, "技能按钮显示 STOP")),),
+        retreats=(retreat,),
+        unit_moves=(
+            UnitMove(0, 40.0, cands(((4, 2), 0.99)), evidence(40.0, "当前格子")),
+            UnitMove(0, back, cands(((1, 1), 0.99)), evidence(back, "回到部署格")),
+        ),
+        kills=((12.0, 0), (30.0, 9), (31.0, 9)),
+    )
+
+
+@pytest.mark.parametrize("back_seen_before_retreat", [True, False], ids=["set-back-alone", "set-back-before-retreat"])
+def test_set_unit_location_added_by_the_tool_between_stop_and_retreat_still_merges(back_seen_before_retreat):
+    # 工具补的设置单位坐标不是作者的操作：STOP 和撤退仍然合并；登记先改到 (4, 2) 再改回 (1, 1)，撤退按最后的登记找她
+    name = "予愿安洁莉娜"
+    draft = compile_(angelina_stop_then_retreat(back_seen_before_retreat=back_seen_before_retreat))
+    assert [(a["type"], a.get("location")) for a in actions(draft)] == [
+        ("Deploy", [1, 1]),
+        ("SetUnitLocation", [4, 2]),
+        ("SetUnitLocation", [1, 1]),
+        ("Retreat", None),
+        ("SkillDaemon", None),
+    ]
+    assert actions(draft)[3] == {"type": "Retreat", "name": name, "kills": 9, "pre_delay": 10000}
+    assert draft["skill_stops"] == []
+    assert_no_dangling(draft)
+
+
+def test_bullet_time_between_stop_and_retreat_keeps_the_stop():
+    # 作者点开她以后在慢放里等了 2.5 秒才撤退：中间是子弹时间（作者的操作），STOP 照写技能动作
+    draft = compile_(angelina_stop_then_retreat(back_seen_before_retreat=True, retreat_open=2.5))
+    types = [a["type"] for a in actions(draft)]
+    assert types[types.index("Skill") :] == ["Skill", "SetUnitLocation", "BulletTime", "Retreat", "SkillDaemon"]
+    assert len(draft["skill_stops"]) == 1
+    assert_no_dangling(draft)
