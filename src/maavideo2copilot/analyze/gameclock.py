@@ -362,7 +362,8 @@ class ClockCheck:
     increments、seconds 是用到的回费次数和重建的游戏秒数。
 
     比例中途变了时 segments 是按变速点分出的各段（只有一个比例时为空），windows 是各个分界附近说不准变速时刻的视频
-    时间段，第 k 个是第 k 段和第 k+1 段之间的。problem 是某一段测不出比例时给用户看的原因（这时对局不受支持）。"""
+    时间段，第 k 个是第 k 段和第 k+1 段之间的；有一段的回费间隔少到定不出不确定窗时为空。problem 是某一段测不出比例时
+    给用户看的原因（这时对局不受支持）。"""
 
     ratio: float | None
     increments: int
@@ -475,15 +476,19 @@ def check_clock(
         )
         for k, piece in enumerate(measured)
     )
-    windows = tuple((a[-1 - _EDGE].start, b[_EDGE].time) for a, b in itertools.pairwise(pieces))
+    # 切出中间变过速的一段以后，前后某段可能只剩不到 _EDGE + 1 个回费间隔：定不出分界附近的不确定窗，也测不出比例
+    found = [len(p) if len(p) <= _EDGE else len(m) for p, m in zip(pieces, measured, strict=True)]
+    windows = ()
+    if all(len(p) > _EDGE for p in pieces):
+        windows = tuple((a[-1 - _EDGE].start, b[_EDGE].time) for a, b in itertools.pairwise(pieces))
     problem = None
-    short = [(s, piece) for s, piece in zip(segments, measured, strict=True) if len(piece) < _MIN_INCREMENTS]
+    short = [(s, n) for s, n in zip(segments, found, strict=True) if n < _MIN_INCREMENTS]
     if short:
-        s, piece = short[0]
+        s, n = short[0]
         shown = "、".join(f"{clock(x.start)} 起约 {x.ratio:.2f} 倍" for x in segments)
         problem = (
             f"游戏时钟和费用回复的比例在对局中途变了（{shown}），视频可能在剪辑时对其中一段加速或减速过；"
-            f"{clock(s.start)}–{clock(s.end)} 这一段{_why(steps, s.start, s.end, s.ratio)}，只有 {len(piece)} 次只有"
+            f"{clock(s.start)}–{clock(s.end)} 这一段{_why(steps, s.start, s.end, s.ratio)}，只有 {n} 次只有"
             f"自然回费的回费间隔（至少要 {_MIN_INCREMENTS} 次），测不出这一段的比例，换算不出游戏时间"
         )
     return ClockCheck(ratio, count, round(seconds, 1), segments, windows, problem)

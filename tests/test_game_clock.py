@@ -307,6 +307,19 @@ def test_speed_change_in_the_middle_only_gives_three_segments():
         assert game.error(min(f.time for f in run if f.time > window.end)) is None
 
 
+def test_segment_left_with_too_few_intervals_beside_a_middle_change_is_unsupported():
+    """切出中间那段以后，相邻某段只剩一两次回费间隔：定不出不确定窗，这一段按测不出比例处理，整局不受支持，不能出错。
+    2 倍速，开局 6 秒后有一段 4 秒的快回费，技能给费的时段比它早结束 0.3 秒；之后费用很快封顶，最后一段只剩 1 个间隔。"""
+    run = frames((60.0, Pace.RUN, 2))
+    game = gc.game_clock(run)
+    fast = run[0].time + 6.3
+    costs = readings(run, extra=lambda t: min(14, max(0, math.floor((t - fast) * 14 / 4))))
+    found = [gc.SourceSpan(10.5, 12.0, CostSource.DEPLOY), gc.SourceSpan(15.6, 20.0, CostSource.SKILL)]
+    result = gc.check_clock(gc.cost_steps(costs, game, OPTIONS, found), game, OPTIONS, run[0].time, run[-1].time)
+    assert len(result.segments) >= 2 and result.windows == ()
+    assert result.problem is not None and "测不出这一段的比例" in result.problem
+
+
 # ---- 费用来源 ----
 
 
