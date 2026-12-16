@@ -4,13 +4,14 @@ import copy
 from dataclasses import replace
 
 import pytest
-from test_draft_compiler import cands, compile_, deploy, evidence, items_at, observe
+from test_draft_compiler import cands, compile_, deploy, evidence, items_at, observe, possible_cut
 from test_summon_flow import choose, deploy_event, draft_of, finalize, rejected
 
-from maavideo2copilot.analyze.pipeline import pause_holds
+from maavideo2copilot.analyze.pipeline import FollowUp, pause_holds, unit_positions
 from maavideo2copilot.analyze.report import render_report
 from maavideo2copilot.draft.format import ACTION
 from maavideo2copilot.observation import (
+    Candidate,
     GameClock,
     ReleaseBasis,
     Retreat,
@@ -19,6 +20,7 @@ from maavideo2copilot.observation import (
     SkillTrigger,
     Unit,
     UnitKind,
+    UnitMove,
     UnitSelect,
 )
 from maavideo2copilot.resources import open_resources
@@ -67,12 +69,14 @@ def test_waiting_in_slow_motion_before_her_own_skill_puts_the_wait_on_the_bullet
     # 25 秒涨到 10 以后约 5 游戏秒才点开（时钟在 30 秒那一帧已是慢放，两帧之间以中点为界，差 0.04 秒）；技能只带慢放中
     # 的 pre_delay：3 秒慢放是 0.6 游戏秒，按 1/5 速是 3000 毫秒
     bullet = actions(draft)[1]
+    assert set(bullet) <= {"type", "name", "cost_changes", "pre_delay", "kills"}
     assert (bullet["type"], bullet["name"], bullet["cost_changes"], bullet["pre_delay"]) == (
         "BulletTime",
         "塔露拉",
         5,
         4960,
     )
+    assert set(actions(draft)[2]) == {"type", "name", "pre_delay"} and actions(draft)[2]["pre_delay"] == 3000
     assert draft["action_timing"][1]["condition"] == "ready" and draft["action_timing"][1]["timed"]
     assert draft["action_timing"][2]["condition"] == "bullet"
     assert draft["bullet_times"][0]["pointer"] == "/actions/1" and draft["bullet_times"][0]["next"] == "/actions/2"
@@ -163,9 +167,71 @@ def test_opened_without_a_following_action_is_no_bullet_time():
     assert [e["kind"] for e in draft["unit_events"]] == ["select"]
 
 
-def test_opening_a_summon_or_device_is_no_bullet_time():
-    draft = compile_(two_deploys(opened(30.0, 31.0), 31.1, kind=UnitKind.SUMMON))
+@pytest.mark.parametrize("kind", ["summon", "device", "uncertain"])
+def test_opening_a_summon_device_or_unit_of_uncertain_kind_is_no_bullet_time(kind):
+    if kind == "uncertain":
+        obs = two_deploys(opened(30.0, 31.0), 31.1)
+        unsure = replace(obs.deployments[0], kind=cands((UnitKind.OPERATOR, 0.55), (UnitKind.SUMMON, 0.45)))
+        obs = replace(obs, deployments=(unsure, *obs.deployments[1:]))
+    else:
+        obs = two_deploys(opened(30.0, 31.0), 31.1, kind=UnitKind.SUMMON if kind == "summon" else UnitKind.DEVICE)
+    draft = compile_(obs)
     assert "BulletTime" not in [a["type"] for a in actions(draft)]
+
+
+def test_timed_deploy_after_bullet_time_puts_the_condition_on_the_bullet_time():
+    """德克萨斯的卡 20 秒可部署，30 秒点开塔露拉、慢放 2 秒后拿起卡：等待（择时）写在子弹时间上，费用变化的基准是
+    部署塔露拉结束（14 秒）时的 5 费；部署只带慢放中的 pre_delay（2 秒慢放 0.4 游戏秒，按 1/5 速 2000 毫秒）。"""
+    obs, _ = tallulah()
+    texas = replace(deploy(33.0, "德克萨斯", location=(2, 2)), drag_start=32.0, available=20.0)
+    obs = replace(
+        obs,
+        deployments=(*obs.deployments, texas),
+        selects=(opened(30.0, 32.0),),
+        game_clock=clock((30.0, 32.0, SLOW)),
+        costs=((14.0, 5), (25.0, 10), (26.0, 10)),
+    )
+    draft = compile_(obs)
+    assert kinds(draft)[1:3] == [("BulletTime", "塔露拉"), ("Deploy", "德克萨斯")]
+    bullet, follower = actions(draft)[1:3]
+    assert bullet["cost_changes"] == 5
+    assert draft["action_timing"][1]["timed"] and draft["action_timing"][1]["condition"] == "available"
+    assert "cost_changes" not in follower and "kills" not in follower
+    assert follower["pre_delay"] == 2000
+    assert draft["action_timing"][2]["condition"] == "bullet"
+
+
+def test_retreating_her_at_once_then_deploying_in_the_same_pause_is_no_bullet_time():
+    """暂停里点开塔露拉、0.5 秒后撤退（撤退本身的操作），还在暂停，又部署德克萨斯：子弹时间的目标已经撤下，不写。"""
+    obs = two_deploys(opened(30.0, 30.5, hold=33.0), 31.5)
+    retreat = Retreat(30.5, 0, 0, cands(((1, 1), 0.99)), None, None, evidence(30.5, "撤退"))
+    obs = replace(obs, retreats=(retreat,), game_clock=clock((30.0, 30.2, SLOW), (30.2, 33.0, PAUSE)))
+    draft = compile_(obs)
+    assert kinds(draft)[1:3] == [("Retreat", "塔露拉"), ("Deploy", "德克萨斯")]
+    assert not draft["bullet_times"]
+
+
+class PositionFinder:
+    """只记下 unit_positions 问了哪名单位、哪个时刻的格子。"""
+
+    def __init__(self):
+        self.asked = []
+
+    def position(self, samples, events, d, when, name):
+        self.asked.append((d, when))
+
+
+@pytest.mark.parametrize("hold", [33.0, None], ids=["paused-then-deploy", "slow-motion-then-deploy"])
+def test_moving_operator_opened_before_a_deploy_gets_her_position_looked_up(hold):
+    """会自己移动的予愿安洁莉娜 30 秒点开、31.1 秒接着拿起德克萨斯的卡：子弹时间按名字写在这次部署前面，要先知道她
+    这时在哪一格（不在登记的格子上时写设置单位坐标）。暂停里部署和慢放里紧接着部署都要查；点开后没接部署的不查。"""
+    angel = deploy(14.0, "予愿安洁莉娜")
+    texas = replace(deploy(32.1, "德克萨斯", location=(2, 2)), drag_start=31.1)
+    selects = [replace(opened(30.0, 31.0, name="予愿安洁莉娜"), hold=hold), opened(50.0, 51.0, name="予愿安洁莉娜")]
+    found = FollowUp([angel, texas], selects, [], [], [], [], [], [])
+    finder = PositionFinder()
+    unit_positions(finder, [], found, {0})
+    assert finder.asked == [(0, 30.0)]
 
 
 def test_slow_motion_of_dragging_a_card_alone_is_no_bullet_time():
@@ -263,3 +329,51 @@ def test_bullet_time_before_a_skill_of_someone_else_is_rejected(res):
 
 def test_unsure_release_after_a_bullet_time_is_still_asked(res):
     assert items_at(kaltsit_draft(res, unsure=True), "/actions/2")
+
+
+def asked_name_draft(res, follower):
+    """凯尔希的部署名拿不准（能天使也像）。follower 为 retreat：30 秒点开她、33 秒才撤退；为 deploy：40 秒点开她、
+    暂停里接着放下障碍物。"""
+    unsure = replace(deploy_event("凯尔希", (2, 0)), name=(Candidate("凯尔希", 0.55), Candidate("能天使", 0.45)))
+    if follower == "retreat":
+        retreat = Retreat(33.0, 0, 0, cands(((2, 0), 0.99)), None, None, evidence(33.0, "撤退"))
+        return draft_of(res, [unsure], selects=(opened(30.0, 33.0, name="凯尔希"),), retreats=(retreat,))
+    block = replace(deploy_event("障碍物", (1, 1), UnitKind.DEVICE, direction=None, t=42.0), drag_start=41.0)
+    return draft_of(res, [unsure, block], selects=(opened(40.0, 40.4, name="凯尔希", hold=43.0),))
+
+
+@pytest.mark.parametrize("follower", ["retreat", "deploy"])
+def test_bullet_time_name_follows_the_name_chosen_for_the_deploy(res, follower):
+    """部署的名字待确认时，子弹时间的名字也列为待确认项，和那次部署填同一个值：用户给部署选了另一个名字，定稿后的
+    子弹时间（以及后面的撤退）点的是她。"""
+    draft = asked_name_draft(res, follower)
+    assert kinds(draft)[:3] == [
+        ("Deploy", "凯尔希"),
+        ("BulletTime", "凯尔希"),
+        ("Retreat", "凯尔希") if follower == "retreat" else ("Deploy", "障碍物"),
+    ]
+    asked = {p["pointer"] for p in draft["pending"]}
+    assert {"/actions/0/name", "/actions/1/name"} <= asked
+    draft = choose(draft)
+    for item in draft["pending"]:
+        if item["pointer"] in ("/actions/0/name", "/actions/1/name", "/actions/2/name"):
+            item["chosen"] = "能天使"
+    draft["copilot"]["opers"].append({"name": "能天使", "skill": 1, "skill_usage": 0})
+    copilot = finalize(draft)
+    names = [a.get("name") for a in copilot["actions"][:3]]
+    assert names == ["能天使", "能天使", "能天使" if follower == "retreat" else "障碍物"]
+
+
+@pytest.mark.parametrize("moved", [False, True], ids=["bullet", "set-location-then-bullet"])
+def test_review_for_a_possible_cut_never_splits_the_bullet_time_from_its_action(moved):
+    """画面突变的核对型待确认项（问这里有没有少了动作）不落在子弹时间这一块中间：补上的动作不能把子弹时间和它后面的
+    动作、或者它前面的设置单位坐标分开。"""
+    obs = two_deploys(opened(30.0, 31.0), 31.1)
+    if moved:
+        obs = replace(obs, unit_moves=(UnitMove(0, 30.0, cands(((4, 4), 0.99)), evidence(30.0, "位置")),))
+    size = 3 if moved else 2  # 这一块从动作 1 开始
+    for start in (29.9, 30.0, 30.5, 31.0, 31.05, 31.5, 32.1):
+        draft = compile_(replace(obs, possible_cuts=(possible_cut(start),)))
+        assert kinds(draft)[size - 1 : size + 1] == [("BulletTime", "塔露拉"), ("Deploy", "德克萨斯")]
+        (review,) = [p for p in draft["pending"] if p["kind"] == "review"]
+        assert int(review["pointer"].rsplit("/", 1)[1]) not in range(2, size + 1), start

@@ -74,7 +74,7 @@ from maavideo2copilot.analyze.skills import (
 )
 from maavideo2copilot.analyze.video import FRAME_HEIGHT, FRAME_WIDTH, UnsupportedVideo, Video
 from maavideo2copilot.draft import DEFAULT_THRESHOLDS, compile_draft, load_protocol
-from maavideo2copilot.draft.compiler import uncertainty
+from maavideo2copilot.draft.compiler import JOIN, uncertainty
 from maavideo2copilot.observation import (
     CameraMove,
     Candidate,
@@ -800,13 +800,17 @@ def unit_positions(
     for r in found.retreats:
         if r.deploy in moving:
             starts.append((r.deploy, found.selects[r.select].start if r.select is not None else r.video_time))
-    # 点开以后在暂停里做了别的动作（例如部署）的点选：子弹时间按名字写在那个动作前面，也要按当前格子
+    # 点开以后没按她自己的按钮、接着部署的点选（在慢放里紧接着拿起卡，或者在暂停里部署，条件同 draft 的子弹时间）：
+    # 子弹时间按名字写在那次部署前面，也要按当前格子
     used = {e.select for e in found.skill_events} | {s.select for s in found.skill_stops}
     used |= {r.select for r in found.retreats}
+    drags = [e.drag_start if e.drag_start is not None else e.video_time for e in found.deployments]
     starts += [
         (s.deploy, s.start)
         for k, s in enumerate(found.selects)
-        if s.deploy in moving and s.hold is not None and k not in used
+        if s.deploy in moving
+        and k not in used
+        and (s.hold is not None or any(s.start <= t < s.end + JOIN for t in drags))
     ]
     result = []
     for n, (d, when) in enumerate(sorted(starts, key=lambda item: item[1]), 1):

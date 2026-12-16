@@ -101,6 +101,7 @@ REDEPLOY_REASON = (
 )
 OCCUPIED_REASON = "这一格上 {} 部署的单位还没有看到撤退或离场，同一格不能再部署：对照视频确认格子"
 SAME_UNIT_REASON = "撤下的是 {} 部署的单位，和那次部署填同一个值"
+BULLET_UNIT_REASON = "子弹时间点开的是 {} 部署的单位，和那次部署填同一个值"
 RETREAT_WHICH_REASON = "同名的单位有几个同时在场，看不出撤下的是哪一格的：按视频选格子"
 RETREAT_PREPLACED_REASON = (
     "撤下的是本关预先摆在地图上的单位 {}；工具不专门支持撤下预置单位，对照证据图和视频决定保留还是删除"
@@ -378,8 +379,18 @@ def compile_draft(
             continue
         if not isinstance(event, DeployEvent):
             # 按名字写的技能、提前结束技能、技能用法、设置单位坐标：名字（同名冲突时连同职业 role）跟着这名干员的部署动作
-            target = actions[position[id(obs.deployments[event.deploy])]]
+            at = position[id(obs.deployments[event.deploy])]
+            target = actions[at]
             action["name"] = target.get("name")
+            if isinstance(event, _Bullet) and any(p["pointer"] == f"/actions/{at}/name" for p in b.pending):
+                # 部署的名字待确认时，子弹时间点开的也是那次部署的单位，名字和它填同一个值（同撤退）
+                action["name"] = b.field(
+                    f"{where}/name",
+                    obs.deployments[event.deploy].name,
+                    event.evidence,
+                    thresholds.name,
+                    extra_reasons=(BULLET_UNIT_REASON.format(f"/actions/{at}"),),
+                )
             if "role" in target:
                 action["role"] = target["role"]
             if isinstance(event, SkillStop):
@@ -494,9 +505,17 @@ def compile_draft(
             if Flag.UNCONFIRMED not in event.flags:
                 deployed.add(name)
 
+    def outside_bullet(n: int) -> int:
+        """补动作的位置不落在子弹时间这一块（前面的设置单位坐标、子弹时间、后面的动作）中间，落在里面时挪到这一块前面。"""
+        if n > 0 and isinstance(timeline[n - 1][4], _Bullet):
+            n -= 1
+        if 0 < n < len(timeline) and isinstance(timeline[n][4], _Bullet) and isinstance(timeline[n - 1][4], _Move):
+            n -= 1
+        return n
+
     for cut in obs.possible_cuts:
         # 指向突变后的第一个动作之前：突变前（含突变前那一刻）的动作都排在它前面
-        b.review(f"/actions/{sum(1 for item in timeline if item[0] <= cut.start)}", cut)
+        b.review(f"/actions/{outside_bullet(sum(1 for item in timeline if item[0] <= cut.start))}", cut)
 
     opers = []
     for i, (name, event) in enumerate(first_deploy.items()):
@@ -783,7 +802,8 @@ def _bullets(obs: DeploymentObservation, thresholds: Thresholds) -> list[_Bullet
     - 没按她自己的按钮：面板开着时（或者紧接着，隔着不到 JOIN 秒）拿起卡部署，写在这次部署前面。点开以后又暂停、
       面板关上时还在暂停（UnitSelect.hold）的，到恢复运行以前在暂停里开始的部署也算；先马上按了她自己的按钮、
       游戏还在暂停时，按下以后的部署也算。
-    子弹时间后面接技能或撤退时目标要相同（协议要求），所以下一个动作是别的单位的点选（点开别人放技能、撤退）时不写。"""
+    子弹时间后面接技能或撤退时目标要相同（协议要求），所以下一个动作是别的单位的点选（点开别人放技能、撤退）时不写。
+    目标已经撤下了也不写：暂停里点开她马上撤退、又在暂停里部署，MAA 在场上找不到她，会去点待部署区里还在冷却的卡。"""
     own: dict[int, Any] = {}
     for e in obs.skill_events:
         if e.select is not None and e.trigger == SkillTrigger.MANUAL and e.released is not None:
@@ -822,7 +842,7 @@ def _bullets(obs: DeploymentObservation, thresholds: Thresholds) -> list[_Bullet
                 )
                 result.append(_Bullet(s.deploy, k, mine, s.start, s.end, message, s.evidence))
                 continue
-            if s.hold is None:
+            if s.hold is None or isinstance(mine, Retreat):
                 continue
             begin, end = s.end, s.hold
             how = f"点开这名干员 {wait:.1f} 秒后{press}（算那个动作本身的操作），这时游戏还在暂停，又在暂停中部署"
