@@ -370,6 +370,8 @@ def compile_draft(
                 action["role"] = target["role"]
             if isinstance(event, SkillStop):
                 stops.append(where)
+            elif isinstance(event, SkillEvent) and event.unsure:
+                b.operation(where, f"{_unsure_release_reason(event)}；{UNSURE_RELEASE_ACTION}", event.evidence)
             elif isinstance(event, _Usage):
                 action.update(event.fields())
             elif isinstance(event, _Move):
@@ -658,10 +660,10 @@ class _Move:
 
 
 def _candidate_releases(obs: DeploymentObservation) -> dict[str, list[_Item]]:
-    """可以写成技能动作的释放，按干员名分组：手动触发的技能看到了释放（拿不准放没放的那几次不算）。"""
+    """可以写成技能动作的释放，按干员名分组：手动触发的技能看到了释放（含拿不准放没放的那几次，写出时列为操作型待确认项）。"""
     result: dict[str, list[_Item]] = {}
     for e in obs.skill_events:
-        if e.trigger != SkillTrigger.MANUAL or e.released is None or e.unsure:
+        if e.trigger != SkillTrigger.MANUAL or e.released is None:
             continue
         deploy = obs.deployments[e.deploy]
         if not deploy.name or (deploy.kind and _ranked(deploy.kind)[0].value != UnitKind.OPERATOR):
@@ -671,20 +673,33 @@ def _candidate_releases(obs: DeploymentObservation) -> dict[str, list[_Item]]:
     return result
 
 
+UNSURE_RELEASE_ACTION = "这里按放了写成技能动作：保留就是放了，删除就是没放"
+
+
+def _unsure_release_reason(e: SkillEvent) -> str:
+    """拿不准放没放的那次释放的依据（和干员表技能用法的待确认说明同一套）。"""
+    if e.basis == ReleaseBasis.VANISHED:
+        return SKILL_VANISHED_REASON
+    if e.basis == ReleaseBasis.ACTIVE:
+        return SKILL_SELECT_ACTIVE_REASON if e.select is not None else SKILL_ACTIVE_REASON
+    return SKILL_UNSURE_REASON
+
+
 def _skill_plan(
     candidates: dict[str, list[_Item]], probe: list[_Item], timings: list[Timing | None]
 ) -> tuple[list[_Item], dict[int, _Item], set[str]]:
     """按技能用法的规则定下要写的技能动作（docs/draft.md 的“技能与技能用法”）。probe 是放进了全部可写释放的动作
-    序列，timings 是它的即时与择时判断。有择时释放的干员，写到最后一次择时释放为止的每次释放；之后还有释放时，
-    紧接着那次技能动作写技能用法动作。返回（技能动作，技能事件（id）-> 紧跟其后的技能用法动作，有择时释放的干员名）。"""
+    序列，timings 是它的即时与择时判断。有择时释放的干员，写到最后一次择时释放为止的每次释放；拿不准放没放的释放也都
+    写成技能动作（列为待确认项，删掉就是没放），不并进技能用法动作的次数里。之后还有释放时，紧接着最后写出的那次
+    技能动作写技能用法动作。返回（技能动作，技能事件（id）-> 紧跟其后的技能用法动作，有择时释放的干员名）。"""
     timed = {id(item[4]) for item, t in zip(probe, timings, strict=True) if t is not None and t.timed}
     releases: list[_Item] = []
     usages: dict[int, _Item] = {}
     plans: set[str] = set()
     for name, items in candidates.items():
-        marks = [k for k, item in enumerate(items) if id(item[4]) in timed]
-        if not marks:
+        if not any(id(item[4]) in timed for item in items):
             continue
+        marks = [k for k, item in enumerate(items) if id(item[4]) in timed or item[4].unsure]
         plans.add(name)
         last = items[marks[-1]]
         releases += items[: marks[-1] + 1]

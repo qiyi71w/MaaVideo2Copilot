@@ -949,8 +949,9 @@ def _usage(
     """技能用法按对象比较释放效果，返回（逐个对象的结果，归入技能用法的草稿技能动作，归入技能用法的人写作业技能动作）。
 
     比较的对象：两边都按干员部署、草稿干员表里也有条目的干员（没有技能的干员除外），以及两边技能用法动作的其他对象。
-    释放效果按先后算（_segments）：干员条目和技能用法动作的各次设定，加上这个对象上没有对应上的技能动作；两边相同时，
-    这些技能动作归入技能用法、不单独计分。不同时技能动作照常按漏掉、多出计分，技能用法只比较设定的释放。
+    释放效果按先后算（_segments）：干员条目和技能用法动作的各次设定，加上这个对象上所有的技能动作（不管有没有和对面
+    对应上：对应关系只用来给技能动作计分，释放效果不随配对变化）；两边相同时，这个对象上没有对应上的技能动作归入技能
+    用法、不单独计分。不同时技能动作照常按漏掉、多出计分，技能用法只比较设定的释放。
     提前结束技能的技能动作（stops：草稿、人写作业各自的动作下标）不是一次释放，不算进释放效果，照常按目标比较。
     两边用的是同一个自动触发或被动技能（_unprompted）时，MAA 不会点它释放，释放效果一律算相同，这个干员身上没有对应上的
     技能动作也归入技能用法。"""
@@ -978,13 +979,17 @@ def _usage(
             phases[side][act.subject].append((act.index, act.usage))
             if act.subject not in subjects:
                 subjects.append(act.subject)
-    # 没有对应上的技能动作：(在这一类动作里的序号, 在动作列表里的下标)
-    Unmatched = dict[Any, list[tuple[int, int]]]
-    unmatched: tuple[Unmatched, Unmatched] = (defaultdict(list), defaultdict(list))
+    # 这个对象上的技能动作（提前结束的除外）：全部的下标，和没有对应上的（在这一类动作里的序号, 在动作列表里的下标）
+    Skills = dict[Any, list[tuple[int, int]]]
+    every: tuple[Skills, Skills] = (defaultdict(list), defaultdict(list))
+    unmatched: tuple[Skills, Skills] = (defaultdict(list), defaultdict(list))
     for side, side_acts in enumerate((tool_acts, ref_acts)):
         used = {pair[side] for pair in skill_pairs}
         for k, act in enumerate(side_acts[SKILL]):
-            if k not in used and act.index not in stops[side]:
+            if act.index in stops[side]:
+                continue
+            every[side][act.subject].append((k, act.index))
+            if k not in used:
                 unmatched[side][act.subject].append((k, act.index))
     results, absorbed_tool, absorbed_ref = [], set(), set()
     for subject in subjects:
@@ -996,8 +1001,8 @@ def _usage(
             same = absorbed = unprompted = True
         else:
             unprompted = False
-            reference_all = _effect(phases[1][subject], [index for _, index in missing])[0]
-            tool_all = _effect(tool_phases, [index for _, index in extra])
+            reference_all = _effect(phases[1][subject], [index for _, index in every[1][subject]])[0]
+            tool_all = _effect(tool_phases, [index for _, index in every[0][subject]])
             absorbed = any(_same_effect(v, reference_all) for v in tool_all)
             same = absorbed or any(_same_effect(v, reference_auto) for v in _effect(tool_phases, []))
         result = (PENDING_HIT if same else PENDING_MISS) if pending else (CORRECT if same else SILENT_ERROR)

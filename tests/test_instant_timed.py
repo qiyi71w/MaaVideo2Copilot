@@ -121,6 +121,17 @@ def test_one_instant_release_left_after_the_timed_one_is_used_once():
     assert actions(draft)[2] == {"type": "SkillUsage", "name": "塔露拉", "skill_usage": 2, "skill_times": 1}
 
 
+def test_unsure_release_of_an_operator_with_timed_releases_is_a_pending_skill_action():
+    # 有择时释放的干员干员表写不自动：拿不准放没放的那次不能悄悄丢掉，写成技能动作并列为操作型待确认项
+    obs = tallulah_releases((30.0, 35.0), (50.0, 50.2))
+    unsure = replace(obs.skill_events[1], unsure=True)
+    draft = compile_(replace(obs, skill_events=(obs.skill_events[0], unsure)))
+    assert [a["type"] for a in actions(draft)] == ["Deploy", "Skill", "Skill", "SkillDaemon"]
+    (item,) = items_at(draft, "/actions/2")
+    assert "删除就是没放" in item["reason"]
+    assert draft["copilot"]["opers"][0]["skill_usage"] == 0
+
+
 def test_instant_releases_only_keep_the_usage_and_write_no_skill_actions():
     draft = compile_(tallulah_releases((20.0, 20.3), (50.0, 50.2)))
     assert draft["copilot"]["opers"][0]["skill_usage"] == 1

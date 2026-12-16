@@ -772,6 +772,32 @@ def test_different_release_counts_do_not_normalize(written, reference_usage, ski
     assert "normalized" not in results(result, "Skill")
 
 
+@pytest.mark.parametrize(
+    ("tool", "reference"),
+    [((0, 5), (1, 4)), ((1, 4), (0, 5))],
+    ids=["工具不自动加五条-人写好了就用加四条", "工具好了就用加四条-人写不自动加五条"],
+)
+def test_release_effect_counts_every_skill_action_not_just_unmatched_ones(tool, reference):
+    # 释放效果按这个对象身上所有的技能动作算：配对掉四条以后只剩一条，也不能拿剩下的一条和“好了就用”比
+    (tool_usage, tool_skills), (ref_usage, ref_skills) = tool, reference
+    draft = raw_draft([deploy(X, [5, 3]), *[act("Skill", name=X)] * tool_skills], {X: tool_usage})
+    truth = raw_reference([deploy(X, [5, 3]), *[act("Skill", name=X)] * ref_skills], {X: ref_usage})
+    result = compare(draft.data, truth, PROTOCOL)
+    assert counts(result, "skill_usage") == {"correct": 1}
+    # 对应上的四条按目标计分，多出的一条归入技能用法
+    assert counts(result, "skill_action") == {"correct": 4}
+    assert sorted(results(result, "Skill")) == ["correct"] * 4 + ["normalized"]
+
+
+def test_paired_skill_actions_do_not_hide_a_different_release_count():
+    # 人写“好了就用 + 一条技能动作”，工具写“不自动 + 一条”：一条对应上了，释放次数仍然不同（好了就用和只放一次）
+    draft = raw_draft([deploy(X, [5, 3]), act("Skill", name=X)], {X: 0})
+    truth = raw_reference([deploy(X, [5, 3]), act("Skill", name=X)], {X: 1})
+    result = compare(draft.data, truth, PROTOCOL)
+    assert counts(result, "skill_usage") == {"silent_error": 1}
+    assert counts(result, "skill_action") == {"correct": 1}
+
+
 def test_mixed_sequence_compares_by_release_effect():
     # 工具：不自动 + 择时的技能动作 + 之后好了就用；人写：同一个择时技能动作，之后两次就绪就放。
     draft = raw_draft(
