@@ -351,6 +351,9 @@ class UnitSelect:
     evidence: tuple[Evidence, ...]
     # 面板上技能按钮显示 STOP：技能正在持续、按下就提前结束（见 screen.ScreenReader.skill_stop）
     stop: bool = False
+    # 作者点开以后又暂停了，面板关上时游戏还在暂停：恢复运行（第一张没有暂停的常规机位画面）的视频时间。这段暂停里
+    # 做的动作也在这次点选的慢放里（子弹时间）。没有暂停、或面板关上以前已经恢复运行时为 None
+    hold: float | None = None
 
 
 class ReleaseBasis(StrEnum):

@@ -599,6 +599,8 @@ def analyze(
         end.time,
         base.at,
     )
+    # 点开以后又暂停、面板关上时还在暂停的点选，记下恢复运行的时刻（子弹时间按它判断）
+    found = replace(found, selects=pause_holds(found.selects, [(t, screen) for t, screen, _ in states]))
     deployments, selects, skill_events = found.deployments, found.selects, found.skill_events
     unread, retreats, departures = found.unread, found.retreats, found.departures
     unsettled = moves.unsettled
@@ -791,11 +793,34 @@ def unit_positions(
     for r in found.retreats:
         if r.deploy in moving:
             starts.append((r.deploy, found.selects[r.select].start if r.select is not None else r.video_time))
+    # 点开以后在暂停里做了别的动作（例如部署）的点选：子弹时间按名字写在那个动作前面，也要按当前格子
+    used = {e.select for e in found.skill_events} | {s.select for s in found.skill_stops}
+    used |= {r.select for r in found.retreats}
+    starts += [
+        (s.deploy, s.start)
+        for k, s in enumerate(found.selects)
+        if s.deploy in moving and s.hold is not None and k not in used
+    ]
     result = []
     for n, (d, when) in enumerate(sorted(starts, key=lambda item: item[1]), 1):
         seen = finder.position(samples, found.deployments, d, when, f"position-{n:02d}.jpg")
         if seen is not None:
             result.append(UnitMove(d, when, *seen))
+    return result
+
+
+def pause_holds(selects: Sequence[UnitSelect], states: Sequence[tuple[float, Screen]]) -> list[UnitSelect]:
+    """给点开以后又暂停、面板关上时还在暂停的点选记下恢复运行的时刻（UnitSelect.hold）。states 是对局内各扫描帧的
+    (视频时间, 画面状态)，暂停已标出（admission.mark_pauses：常规机位变暗、侧视机位读到“暂停中”）。面板最后一张
+    画面或紧接着的下一张是暂停，就算面板关上时还在暂停；恢复运行是这以后第一张常规机位画面（暂停中的拖卡、点选等
+    侧视机位画面不算恢复）。"""
+    result = []
+    for s in selects:
+        inside = [screen for t, screen in states if s.start <= t <= s.end]
+        after = [(t, screen) for t, screen in states if t > s.end]
+        paused = (inside and inside[-1] == Screen.PAUSE) or (after and after[0][1] == Screen.PAUSE)
+        hold = next((t for t, screen in after if screen == Screen.BATTLE), None) if paused else None
+        result.append(replace(s, hold=hold))
     return result
 
 

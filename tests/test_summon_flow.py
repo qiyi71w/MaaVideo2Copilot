@@ -251,7 +251,7 @@ def test_repeated_summon_deploys_are_not_flagged_as_redeploys(res, tmp_path):
 EVIDENCE = (Evidence("stage-title.jpg", "开场标题", 10.0),)
 
 
-def draft_of(res, events, units=None, roster=(), retreats=(), departures=()):
+def draft_of(res, events, units=None, roster=(), retreats=(), departures=(), **extra):
     units = (
         units
         if units is not None
@@ -270,6 +270,7 @@ def draft_of(res, events, units=None, roster=(), retreats=(), departures=()):
         units=tuple(units),
         retreats=tuple(retreats),
         departures=tuple(departures),
+        **extra,
     )
     return compile_draft(obs, res.versions, load_protocol(res).minimum_required)
 

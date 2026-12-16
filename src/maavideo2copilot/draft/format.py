@@ -115,6 +115,14 @@ class RetreatUnitJSON(TypedDict):
     unit: str  # 撤下的单位的部署动作，/actions/M
 
 
+class BulletTimeJSON(TypedDict):
+    """子弹时间动作和紧跟其后的那个动作：定稿删掉后面那个动作时，子弹时间跟着删掉。报告用 message 说明为什么写。"""
+
+    pointer: str  # 子弹时间动作，/actions/N
+    next: str  # 紧跟其后的动作，/actions/N+1
+    message: str  # 作者点开干员以后在慢放（或暂停）里做了什么
+
+
 class ResourcesJSON(TypedDict):
     maa: str  # 完整提交 SHA
     gamedata: str
@@ -139,8 +147,9 @@ class AnchorJSON(TypedDict):
 class ActionTimingJSON(TypedDict):
     """部署、技能和撤退动作的即时与择时判断，供报告显示（时机条件本身写在动作里）。"""
 
-    # 条件满足的依据：available 待部署区那张卡变为可部署，ready 头顶出现技能就绪标记，previous 上一个动作结束
-    condition: Literal["available", "ready", "previous"]
+    # 条件满足的依据：available 待部署区那张卡变为可部署，ready 头顶出现技能就绪标记，previous 上一个动作结束；
+    # bullet：紧跟在子弹时间后面的动作，从子弹时间开始算，只带慢放中的 pre_delay（等待写在子弹时间动作上）
+    condition: Literal["available", "ready", "previous", "bullet"]
     condition_time: TimeJSON  # 条件满足的时刻：早于上一个动作结束时取上一个动作结束
     execute: TimeJSON  # 执行的时刻：拿起卡、点开单位
     previous: TimeJSON  # 上一个动作结束的时刻
@@ -197,6 +206,7 @@ class DraftJSON(TypedDict):
     departures: list[DepartureJSON]  # 离场列表
     retreat_units: list[RetreatUnitJSON]  # 撤退动作撤下的部署
     skill_stops: list[str]  # 提前结束技能的技能动作（/actions/N）：不算一次释放
+    bullet_times: list[BulletTimeJSON]  # 子弹时间动作和紧跟其后的动作
     action_timing: list[ActionTimingJSON | None]  # 每个动作的即时与择时判断，下标同 evidence；不判断的动作为 None
     action_times: list[TimeJSON]  # 每个动作的时刻，下标同 evidence
     game_clock: GameClockJSON | None  # 游戏时钟的核对结果；没有游戏时钟时为 None
