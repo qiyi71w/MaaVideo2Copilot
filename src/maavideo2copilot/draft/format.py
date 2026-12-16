@@ -137,7 +137,7 @@ class TimeJSON(TypedDict):
 
 
 class AnchorJSON(TypedDict):
-    """择时动作的时机条件：kills 或 cost_changes 写进作业的值，以及画面上达成它的时刻。"""
+    """时机条件：kills 或 cost_changes 写进作业的值，以及画面上达成它的时刻。"""
 
     field: Literal["kills", "cost_changes"]
     value: int
@@ -148,14 +148,17 @@ class ActionTimingJSON(TypedDict):
     """部署、技能和撤退动作的即时与择时判断，供报告显示（时机条件本身写在动作里）。"""
 
     # 条件满足的依据：available 待部署区那张卡变为可部署，ready 头顶出现技能就绪标记，previous 上一个动作结束；
-    # bullet：紧跟在子弹时间后面的动作，从子弹时间开始算，只带慢放中的 pre_delay（等待写在子弹时间动作上）
-    condition: Literal["available", "ready", "previous", "bullet"]
-    condition_time: TimeJSON  # 条件满足的时刻：早于上一个动作结束时取上一个动作结束
+    # bullet：紧跟在子弹时间后面的动作，从子弹时间开始算，只带慢放中的 pre_delay（等待写在子弹时间动作上）；
+    # unknown：看不出条件满足时刻、按即时处理的部署（或后面接部署的子弹时间）
+    condition: Literal["available", "ready", "previous", "bullet", "unknown"]
+    condition_time: TimeJSON | None  # 条件满足的时刻：早于上一个动作结束时取上一个动作结束；unknown 时为 null
     execute: TimeJSON  # 执行的时刻：拿起卡、点开单位
     previous: TimeJSON  # 上一个动作结束的时刻
-    delay: float  # 条件满足到执行的游戏秒数
+    delay: float | None  # 条件满足到执行的游戏秒数；unknown 时为 null
     timed: bool  # 择时动作：延迟超过界线
-    anchors: list[AnchorJSON]  # 择时动作的击杀数和费用变化条件（能写的都写，按达成先后）；即时动作和没有锚点时为空
+    # 写进动作的击杀数和费用变化条件（按达成先后）：择时动作是能写的锚点；即时部署只有击杀数下限（执行那一刻的击杀数，
+    # 为 0 时为空）；其余即时动作为空
+    anchors: list[AnchorJSON]
     pre_delay: int | None  # 择时动作的前置延时（毫秒）
     clock_error: float | None  # 这段时间落在变速分界附近时游戏时钟可能差的秒数，其余为 null
     evidence: list[EvidenceJSON]  # 条件满足时刻和执行时刻的画面

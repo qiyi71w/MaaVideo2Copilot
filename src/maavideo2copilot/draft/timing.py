@@ -11,6 +11,9 @@
   （约 1/5 速）。
 - 游戏时钟在变速分界附近说不准（GameClock.unsure）时，量出的延迟离界线不到误差秒数的，不拿延迟判断：有锚点就按择时
   写（锚点是画面上的读数，不受时钟误差影响），没有锚点就按即时处理。
+- 即时部署的击杀数下限：部署（以及后面接部署的子弹时间）判即时、或看不出条件满足时刻按即时处理时，也写执行那一刻
+  的击杀数（为 0 时不写），不写费用变化和 pre_delay。判即时时“条件满足”是卡片在视频里能部署的那一刻，使用者的卡片
+  费用不同，这一刻就会前后移动；击杀数让 MAA 不早于作者部署。
 """
 
 from collections.abc import Sequence
@@ -37,12 +40,14 @@ class Step:
     """动作序列里的一步。start、end 是执行（作者开始操作）和结束的视频时间；condition 是条件满足的视频时间，撤退这类
     “上一个动作结束”的条件给 PREVIOUS。condition 为 None 时不量延迟，按即时处理：倍速、设置单位坐标这类动作，以及
     看不出条件满足时刻的部署、技能。每一步的结束都是下一步的“上一个动作结束”。slow 为真：前一步是子弹时间，这一步
-    只带慢放中的 pre_delay（从子弹时间到执行），不量延迟、不加条件；等待写在子弹时间那一步上。"""
+    只带慢放中的 pre_delay（从子弹时间到执行），不量延迟、不加条件；等待写在子弹时间那一步上。floor 为真：这一步是
+    部署（或后面接部署的子弹时间），即时时写击杀数下限。"""
 
     start: float
     end: float
     condition: float | None
     slow: bool = False
+    floor: bool = False
 
 
 PREVIOUS = float("-inf")  # Step.condition 的取值：条件就是上一个动作结束
@@ -60,22 +65,21 @@ class Anchor:
 @dataclass(frozen=True)
 class Timing:
     """一步的即时与择时判断。previous 是上一个动作结束的视频时间，condition 是条件满足（不早于 previous）的视频时间，
-    delay 是 condition 到执行的游戏秒数；timed 为真时写 anchors（击杀数和费用变化里能写的，按达成先后）和 pre_delay
-    （毫秒，从最晚达成的锚点、没有锚点时从上一个动作结束算起；没有补足的时间时为 None）。error 是这段时间里游戏时钟
-    可能差的秒数（变速分界附近），其余为 None。"""
+    delay 是 condition 到执行的游戏秒数；看不出条件满足时刻、按即时处理的部署两者都是 None。timed 为真时 anchors 是
+    击杀数和费用变化里能写的（按达成先后），pre_delay 是毫秒，从最晚达成的锚点、没有锚点时从上一个动作结束算起；没有
+    补足的时间时为 None。即时部署的 anchors 只有击杀数下限（执行那一刻的击杀数，为 0 时为空），其余即时动作为空。
+    error 是这段时间里游戏时钟可能差的秒数（变速分界附近），其余为 None。"""
 
     previous: float
-    condition: float
-    delay: float
+    condition: float | None
+    delay: float | None
     timed: bool
     anchors: tuple[Anchor, ...]
     pre_delay: int | None
     error: float | None
 
     def fields(self) -> dict[str, int]:
-        """写进动作的时机条件字段；即时动作为空。"""
-        if not self.timed:
-            return {}
+        """写进动作的时机条件字段：择时动作的锚点和 pre_delay，即时部署的击杀数下限；其余即时动作为空。"""
         result = {a.field: a.value for a in self.anchors}
         if self.pre_delay:
             result[PRE_DELAY] = self.pre_delay
@@ -110,6 +114,17 @@ def kills_anchor(kills: Sequence[tuple[float, int]], previous: float, start: flo
     for n, (t, k) in enumerate(window):
         if k > best and _stable(window, n, True):
             best = k
+            anchor = Anchor(KILLS, k, t)
+    return anchor
+
+
+def kills_floor(kills: Sequence[tuple[float, int]], start: float) -> Anchor | None:
+    """执行（start）那一刻的击杀数：start 以前（含）涨到的最高稳定读数（之后不回落）；为 0 或没有读数时为 None。"""
+    anchor = None
+    for n, (t, k) in enumerate(kills):
+        if t > start:
+            break
+        if k > (anchor.value if anchor is not None else 0) and _stable(kills, n, True):
             anchor = Anchor(KILLS, k, t)
     return anchor
 
@@ -155,9 +170,9 @@ def plan(
     rates: Sequence[float],
     boundary: float = BOUNDARY,
 ) -> list[Timing | None]:
-    """动作序列各步的即时与择时判断（不量延迟的步为 None）。battle_start 是对局开始的视频时间（第一个动作的“上一个
-    动作结束”）；clock 是游戏时钟（None 时按视频时间）；kills、costs 是 (视频时间, 读数)；rates 是 MAA 执行到各步时游戏
-    时钟相对现实时间的比例（见 step_rates），boundary 是界线（游戏秒）。"""
+    """动作序列各步的即时与择时判断（不量延迟的步为 None，部署除外：要写击杀数下限）。battle_start 是对局开始的视频
+    时间（第一个动作的“上一个动作结束”）；clock 是游戏时钟（None 时按视频时间）；kills、costs 是 (视频时间, 读数)；
+    rates 是 MAA 执行到各步时游戏时钟相对现实时间的比例（见 step_rates），boundary 是界线（游戏秒）。"""
     result: list[Timing | None] = []
     previous = battle_start
     for step, rate in zip(steps, rates, strict=True):
@@ -170,7 +185,12 @@ def plan(
             previous = max(previous, step.end)
             continue
         if step.condition is None:
-            result.append(None)
+            # 看不出条件满足时刻：按即时处理；部署照样写击杀数下限
+            if step.floor:
+                floor = kills_floor(kills, step.start)
+                result.append(Timing(previous, None, None, False, (floor,) if floor else (), None, None))
+            else:
+                result.append(None)
             previous = max(previous, step.end)
             continue
         condition = max(step.condition, previous)
@@ -191,7 +211,10 @@ def plan(
             since = anchors[-1].time if anchors else previous  # 两个都要满足：从较晚达成的那一刻补
             rest = _game(clock, step.start) - _game(clock, since)
             pre_delay = round(rest / rate * 1000) if rest > 0 else None
-        result.append(Timing(previous, condition, delay, timed, anchors if timed else (), pre_delay, error))
+        else:
+            floor = kills_floor(kills, step.start) if step.floor else None
+            anchors = (floor,) if floor else ()
+        result.append(Timing(previous, condition, delay, timed, anchors, pre_delay, error))
         previous = max(previous, step.end)
     return result
 

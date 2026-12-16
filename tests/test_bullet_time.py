@@ -132,6 +132,46 @@ def test_waiting_before_retreating_or_stopping_her_skill_is_bullet_time_on_the_s
     assert actions(draft)[2]["pre_delay"] == 2500  # 2.5 秒慢放是 0.5 游戏秒
 
 
+def test_bullet_time_before_a_stop_moves_in_front_of_the_retreat_that_follows():
+    # 慢放里等了 2.5 秒才按 STOP，紧接着又点开她撤退：只写撤退，子弹时间照写、写在撤退前面，撤退带慢放中的 pre_delay
+    obs, _ = tallulah()
+    retreat = Retreat(43.4, 1, 0, cands(((1, 1), 0.99)), None, None, evidence(43.4, "撤退"))
+    obs = replace(
+        obs,
+        selects=(opened(40.0, 42.5), opened(43.0, 43.4)),
+        skill_stops=(SkillStop(0, 0, evidence(40.0, "STOP")),),
+        retreats=(retreat,),
+        game_clock=clock((40.0, 42.5, SLOW)),
+    )
+    draft = compile_(obs)
+    assert kinds(draft) == [
+        ("Deploy", "塔露拉"),
+        ("BulletTime", "塔露拉"),
+        ("Retreat", "塔露拉"),
+        ("SkillDaemon", None),
+    ]
+    assert actions(draft)[2]["pre_delay"] == 2500
+    assert draft["skill_stops"] == []
+    (bullet,) = draft["bullet_times"]
+    assert (bullet["pointer"], bullet["next"]) == ("/actions/1", "/actions/2") and "只写撤退" in bullet["message"]
+    assert draft["retreat_units"] == [{"retreat": "/actions/2", "unit": "/actions/0"}]
+    assert all(e["kind"] != "select" for e in draft["unit_events"])
+
+
+@pytest.mark.parametrize("available", [30.5, None], ids=["card-ready", "card-time-unknown"])
+def test_instant_deploy_after_bullet_time_puts_the_kills_floor_on_the_bullet_time(available):
+    # 等待写在子弹时间上：击杀数下限也写在子弹时间上，否则 MAA 会在慢放里干等击杀数
+    obs = two_deploys(opened(30.0, 31.0), 31.1)
+    texas = replace(obs.deployments[1], available=available)
+    obs = replace(obs, deployments=(obs.deployments[0], texas), kills=((12.0, 0), (25.0, 6), (26.0, 6)))
+    draft = compile_(obs)
+    assert kinds(draft)[1:3] == [("BulletTime", "塔露拉"), ("Deploy", "德克萨斯")]
+    bullet, follower = actions(draft)[1:3]
+    assert bullet["kills"] == 6 and not {"cost_changes", "pre_delay"} & set(bullet)
+    assert "kills" not in follower
+    assert draft["action_timing"][1]["timed"] is False
+
+
 def two_deploys(select, drag, *, kind=UnitKind.OPERATOR, extra=()):
     """塔露拉 14 秒部署，德克萨斯 drag 秒拿起卡、drag + 1 秒放下。"""
     obs, _ = tallulah(kind=kind)
