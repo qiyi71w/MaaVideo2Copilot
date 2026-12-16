@@ -15,7 +15,7 @@ from maavideo2copilot.analyze.detector import Box
 from maavideo2copilot.analyze.identity import Identifier, Identity
 from maavideo2copilot.analyze.ocr import Text
 from maavideo2copilot.analyze.pipeline import follow_up, stage_devices, summons_of
-from maavideo2copilot.analyze.screen import Card, PanelText, Screen
+from maavideo2copilot.analyze.screen import DRONE, Card, PanelText, Screen
 from maavideo2copilot.analyze.skills import (
     ACTIVE,
     IDLE,
@@ -691,6 +691,152 @@ def test_cost_jump_follow_up_after_opening_the_unit(res, tmp_path):
     event = replace(deploy(10.0, "冻河", location=(0, 0)), skills=COSTLY, skill=cands((1, 0.99)))
     _, _, skills, _ = follow(res, frames, tmp_path, [event])
     assert [(e.released, e.select) for e in skills] == [(22.2, 0)]
+
+
+# ---- 面板只开了一会儿就放的技能：待部署区随即多出召唤物卡 ----
+
+WANG, STONE = "char_9300_wang", "token_9301_wang_stone"
+PIECES = (Card(DRONE, 2, 8, False),)  # 技能放出来以后待部署区出现棋子卡 ×8
+
+
+@pytest.fixture
+def wang_res(fake):
+    """望那样的干员：召唤物是棋子，三技能（手动）放出来立即获得棋子，一、二技能不会。"""
+    maa, gamedata = maa_files("v1"), gamedata_files("v1")
+    battle = json.loads(maa[up.BATTLE_DATA])
+    chars, skills = json.loads(gamedata[up.CHARACTER_TABLE]), json.loads(gamedata[up.SKILL_TABLE])
+    battle["chars"][WANG] = {"name": "望", "position": "RANGED", "profession": "SUPPORT", "rangeId": ["x"]}
+    battle["chars"][STONE] = {"name": "棋子", "position": "MELEE", "profession": "TOKEN", "rangeId": ["x"]}
+    texts = {
+        "sk_wang_1": ("落子", "攻击力+30%"),
+        "sk_wang_2": ("连星", "攻击速度+20，技能结束后获得一枚棋子"),
+        "sk_wang_3": ("天下劫", "停止攻击但攻击范围扩大；立即获得{cnt}枚棋子\\n装有{trigger_time}发弹药"),
+    }
+    chars[WANG] = {
+        "name": "望",
+        "skills": [{"skillId": k} for k in texts],
+        "phases": _phases(),
+        "displayTokenDict": {STONE: True},
+    }
+    chars[STONE] = {"name": "棋子", "skills": [], "phases": _phases([2, 2, 2])}
+    for k, (name, description) in texts.items():
+        skills[k] = {"levels": [{"name": name, "skillType": "MANUAL", "description": description}]}
+    maa[up.BATTLE_DATA] = json.dumps(battle).encode()
+    gamedata[up.CHARACTER_TABLE] = json.dumps(chars).encode()
+    gamedata[up.SKILL_TABLE] = json.dumps(skills).encode()
+    return open_resources(fake.publish(MAA, maa), fake.publish(GAMEDATA, gamedata))
+
+
+def wang(res, skill=3):
+    identifier = Identifier(res)
+    identity = identifier.identify([PanelText(Text("望", 0.99), None, 90, ())] * 3)
+    event = deploy(10.0, "望", location=(0, 0))
+    return replace(event, skills=identifier.skill_infos(identity), skill=cands((skill, 0.99)))
+
+
+def brief_panel(panel=3, after=PIECES):
+    """22.0 秒点开望，面板上技能按钮显示 READY，开了 panel 帧（每帧 0.1 秒）；头顶一直没读到就绪标记；面板关上以后
+    待部署区是 after。"""
+    on = {"boxes": ((0, 0),)}
+    return g_frames(
+        (220, normal(cards=(), **on)), (panel, g_side(10, "望", ready=True)), (100, normal(cards=after, **on))
+    )
+
+
+def test_brief_panel_followed_by_new_summon_cards_is_a_release(wang_res, tmp_path):
+    # 面板只开了 0.2 秒（不到 READY_LOOK，没去读 READY），一关上待部署区就出现了棋子卡 ×8：按释放算
+    events, selects, skills, unread = follow(wang_res, brief_panel(), tmp_path, [wang(wang_res)])
+    assert [(s.start, s.ready) for s in selects] == [(22.0, None)]
+    assert [(e.ready_start, e.released, e.select, e.unsure) for e in skills] == [(None, selects[0].end, 0, False)]
+    assert skills[0].basis == ReleaseBasis.TOKEN
+    draft = compiled(events, selects, skills, unread)
+    oper = draft["copilot"]["opers"][0]
+    assert (oper["skill_usage"], oper["skill_times"]) == (2, 1)
+    assert "待部署区随即多出召唤物卡" in json.dumps(draft, ensure_ascii=False)
+
+
+@pytest.mark.parametrize("case", ["no-summon-cards", "skill-without-summons"])
+def test_brief_panel_with_ready_but_no_consequence_is_not_a_release(wang_res, tmp_path, case):
+    # 面板上同样显示 READY、只开了 0.2 秒，但看不到这次释放的直接后果：和以前一样不算释放
+    frames = brief_panel(after=()) if case == "no-summon-cards" else brief_panel()
+    event = wang(wang_res, 3 if case == "no-summon-cards" else 1)  # 一技能放出来不会多出棋子卡
+    _, selects, skills, _ = follow(wang_res, frames, tmp_path, [event])
+    assert [s.start for s in selects] == [22.0]
+    assert [e.released for e in skills] == []
+
+
+def test_long_panel_is_judged_as_before_even_with_new_summon_cards(wang_res, tmp_path):
+    # 面板开了 0.6 秒（超过 READY_LOOK）：照常去读 READY，释放仍按头顶的标记判断，多出的召唤物卡不当作依据
+    _, selects, skills, _ = follow(wang_res, brief_panel(panel=7), tmp_path, [wang(wang_res)])
+    assert [(s.start, s.ready) for s in selects] == [(22.0, 22.0)]
+    assert [e.released for e in skills] == []
+
+
+def summoner(skill=3):
+    skills = (SkillInfo(1, SkillTrigger.MANUAL), SkillInfo(3, SkillTrigger.MANUAL, gives_token=True))
+    return replace(deploy(10.0, "冻河", location=(0, 0)), skills=skills, skill=cands((skill, 0.99)))
+
+
+def test_summon_count_jump_on_a_card_already_waiting_is_also_a_release():
+    # 待部署区本来就有 3 枚，面板关上以后变成 8 枚；之后马上拖下一枚也不影响
+    tokens = [(21.6, 1, 3), (21.8, 1, 3), (22.4, 1, 8), (22.6, 1, 7), (22.8, 1, 7)]
+    (event,) = skill_events([summoner()], [select_at(22.0, 22.3)], {0: idle(18.0, 26.0)}, tokens=tokens)
+    assert (event.released, event.basis, event.select, event.unsure) == (22.3, ReleaseBasis.TOKEN, 0, False)
+
+
+NO_CARD = [(21.6, 0, 0), (21.8, 0, 0)]
+CARDS_AFTER = [(22.4, 1, 8), (22.6, 1, 8), (22.8, 1, 8)]
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "no-consequence",
+        "one-returned-summon",
+        "one-frame-misread",
+        "cards-long-after",
+        "no-reading-before",
+        "not-a-summoning-skill",
+        "unsure-skill-number",
+        "long-panel",
+        "stop",
+        "retreat",
+    ],
+)
+def test_brief_panel_without_its_own_summon_cards_is_not_a_release(case):
+    # 和以前一样：面板只开了一会儿、头顶没读到就绪标记，又看不到这次释放的直接后果，不算释放
+    event, select, tokens, retreat = summoner(), select_at(22.0, 22.3), NO_CARD + CARDS_AFTER, False
+    if case == "no-consequence":
+        tokens = NO_CARD + [(22.4, 0, 0), (22.6, 0, 0)]
+    elif case == "one-returned-summon":
+        tokens = [(21.8, 1, 3), (22.4, 1, 4), (22.6, 1, 4)]  # 场上一枚召唤物离场，卡退回来一枚
+    elif case == "one-frame-misread":
+        tokens = NO_CARD + [(22.4, 1, 8), (22.6, 0, 0), (22.8, 0, 0)]
+    elif case == "cards-long-after":
+        tokens = NO_CARD + [(22.4, 0, 0), (23.0, 0, 0), (23.4, 1, 8), (23.6, 1, 8)]
+    elif case == "no-reading-before":
+        tokens = [(20.0, 0, 0), *CARDS_AFTER]  # 点开以前 2 秒没读到待部署区，比不出多没多
+    elif case == "not-a-summoning-skill":
+        event = summoner(1)
+    elif case == "unsure-skill-number":
+        event = replace(summoner(), skill=cands((1, 0.5), (3, 0.4)))  # 也可能带着不放召唤物的一技能
+    elif case == "long-panel":
+        # 面板开着超过 READY_LOOK：长面板的判定不变，不看这项依据
+        select, tokens = select_at(21.4, 22.3), [(21.2, 0, 0), *CARDS_AFTER]
+    elif case == "stop":
+        select = replace(select, stop=True)
+    else:
+        retreat = True
+    events = skill_events([event], [select], {0: idle(18.0, 26.0)}, left=lambda k: retreat, tokens=tokens)
+    assert [e.released for e in events] == []
+
+
+def test_one_summon_jump_after_two_brief_selects_is_only_the_later_ones_release():
+    # 先后两次点开、只多出一次召唤物卡：只算离多出更近的后一次
+    selects = [select_at(21.5, 21.7), select_at(22.0, 22.3)]
+    tokens = [(21.3, 0, 0), (21.9, 0, 0), *CARDS_AFTER]
+    events = skill_events([summoner()], selects, {0: idle(18.0, 26.0)}, tokens=tokens)
+    assert [(e.released, e.select) for e in events] == [(22.3, 1)]
 
 
 def test_select_without_a_ready_marker_followed_by_the_skill_effect_is_a_release():

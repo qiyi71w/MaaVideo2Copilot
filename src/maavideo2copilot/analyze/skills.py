@@ -15,6 +15,9 @@
     那时看不出点没点技能，记为拿不准的点选。
   - 会直接给费用的技能，点开以后费用随即跳升（见 cost_jumped），算一次释放，读没读到就绪标记都一样。同一次跳升
     只算给它之前最后一次点开的给费技能单位，接连点开了两名时前一名不算（见 _cost_releases）。
+  - 放出来以后会立即多出召唤物卡的技能（例如望的三技能），面板只开了一会儿（不到 READY_LOOK，没去读 READY）、又没读到
+    就绪标记的点选，面板消失以后待部署区随即多出召唤物卡（见 token_jumped），算一次释放。依据同给费技能，也只算给
+    跳升之前最后一次点开的这类单位（见 _token_releases）。
   - 没读到就绪标记（被挡住、或者标记整段落在扫描帧之间）的点选，点开以后接连读到深色标记、点开以前没有的，
     也算一次释放：不是技能正在生效时点开看看。
   - 点开的面板常常整段落在两张扫描帧之间、逐帧也没找到。没有释放的点选时，标记消失以后单位还在场上：接着读到
@@ -46,6 +49,7 @@ import onnxruntime as ort
 
 from maavideo2copilot.analyze.identity import Identity
 from maavideo2copilot.analyze.ocr import session_options
+from maavideo2copilot.analyze.screen import DRONE, Card
 from maavideo2copilot.draft import DEFAULT_THRESHOLDS
 from maavideo2copilot.draft.compiler import Thresholds, uncertainty
 from maavideo2copilot.observation import (
@@ -89,6 +93,14 @@ _COST_JUMP = 3  # 相邻两次费用读数一下子多了这么多点，算给�
 _COST_GAP = 1.0  # 这两次费用读数最多相隔多久（秒）
 _COST_WITHIN = 1.0  # 点选面板消失以后这么多秒内的跳升才算这次点选放的（评估视频上 0.2 秒左右）
 _READABLE = 0.5  # 这名单位在场的常规机位扫描帧里，至少有这么多比例读得到标记位置，才算看得出放没放过技能
+# 点选面板开着超过这么久（视频秒）才找技能按钮什么时候显示 READY（见 analyze.deploy 的 _read_select）：更短的点选
+# 不会在慢放里等过子弹时间的界线（后期加速到 3 倍以内的视频也一样）
+READY_LOOK = 0.5
+# 待部署区的召唤物卡（职业图标是召唤物图标）一下子多出一张，或者数量合计多了这么多，算技能放出了召唤物：召唤物离场
+# 退回待部署区的卡一次只多 1 个
+_TOKEN_JUMP = 2
+_TOKEN_GAP = 1.0  # 点开以前最后一次、面板消失以后两次待部署区读数，相邻两次最多相隔多久（秒）
+_TOKEN_WITHIN = 1.0  # 面板消失以后这么多秒内多出的召唤物卡才算这次点选放的（评估视频上 0.2 秒左右）
 
 
 def marker_box(center: tuple[float, float]) -> Region:
@@ -267,6 +279,37 @@ def cost_jumped(costs: Sequence[tuple[float, int]], select: UnitSelect) -> float
             continue
         if all(c >= c1 - 1 for _, c in costs[k + 1 : k + 3]):
             return t1
+    return None
+
+
+TokenRead = tuple[float, int, int]  # (视频时间, 待部署区召唤物卡的张数, 这些卡的数量合计)
+
+
+def token_read(time: float, cards: Sequence[Card]) -> TokenRead:
+    """一张常规机位扫描帧上待部署区的召唤物卡（召唤物和关卡装置都是召唤物图标）：张数和数量合计（没有数量角标、
+    或角标读不出的卡算 1 个）。"""
+    drones = [c for c in cards if c.role == DRONE]
+    return time, len(drones), sum(c.count if c.count is not None else 1 for c in drones)
+
+
+def token_jumped(tokens: Sequence[TokenRead], select: UnitSelect) -> float | None:
+    """点开以后待部署区随即多出召唤物卡的时刻：和点开以前最后一次读数（离点开不超过 _TOKEN_GAP 秒）比，面板消失以后
+    _TOKEN_WITHIN 秒以内的一次读数和紧接着的下一次读数（相隔不超过 _TOKEN_GAP 秒，不是一帧误读）都多出了召唤物卡：
+    卡多了一张，或者数量合计多了 _TOKEN_JUMP 个以上。没有时为 None。tokens 是按时间排列的 token_read 读数。"""
+    before = [r for r in tokens if r[0] < select.start]
+    if not before or select.start - before[-1][0] > _TOKEN_GAP:
+        return None
+    _, cards, total = before[-1]
+
+    def more(r: TokenRead) -> bool:
+        return r[1] > cards or r[2] >= total + _TOKEN_JUMP
+
+    after = [r for r in tokens if r[0] > select.end]
+    for a, b in itertools.pairwise(after):
+        if a[0] > select.end + _TOKEN_WITHIN:
+            break
+        if b[0] - a[0] <= _TOKEN_GAP and more(a) and more(b):
+            return a[0]
     return None
 
 
@@ -451,6 +494,29 @@ def _cost_releases(
     return set(jumps.values())
 
 
+def _token_releases(
+    deploys: Sequence[DeployEvent],
+    selects: Sequence[UnitSelect],
+    left: Callable[[int], bool],
+    present: Callable[[int, float], bool | None],
+    tokens: Sequence[TokenRead],
+) -> set[int]:
+    """面板只开了一会儿（不到 READY_LOOK，没去读 READY）、点开以后待部署区随即多出召唤物卡、按释放算的点选（selects
+    的下标）：几技能的候选都是放出来会立即多出召唤物卡的手动技能。待部署区是全场共用的，同一次多出只算给它之前最后
+    一次点开的这类单位（同 _cost_releases）。面板开得更久的点选不看这项依据。"""
+    jumps: dict[float, int] = {}
+    for k, s in enumerate(selects):
+        if s.deploy is None or s.stop or left(k) or s.end - s.start > READY_LOOK:
+            continue
+        manual = _possible(deploys[s.deploy], SkillTrigger.MANUAL)
+        if not manual or not _agreed(m.gives_token for m in manual):
+            continue
+        t = token_jumped(tokens, s)
+        if t is not None and present(s.deploy, s.end) is not False:
+            jumps[t] = k
+    return set(jumps.values())
+
+
 def skill_events(
     deploys: Sequence[DeployEvent],
     selects: Sequence[UnitSelect],
@@ -460,14 +526,16 @@ def skill_events(
     present: Callable[[int, float], bool | None] = lambda d, t: None,
     costs: Sequence[tuple[float, int]] = (),
     game: Callable[[float], float] = lambda t: t,
+    tokens: Sequence[TokenRead] = (),
 ) -> list[SkillEvent]:
     """技能就绪和释放的事件，按时间排列。readings 是各部署（deployments 的下标）在场时常规机位扫描帧上的标记读数；
     left(k) 说第 k 次点选以后这名单位不在原来的格子上了（撤退）；ready_evidence 给出一段就绪的证据图；present(d, t)
     说 t 以后第 d 次部署的单位还在不在原来的格子上（看不出为 None）；costs 是 (视频时间, 费用) 读数；game 把视频时间
-    换成游戏时钟（技能机制按游戏秒比较）。面板上技能按钮显示 STOP 的点选（技能正在持续）不是释放，提前结束技能另见
-    skill_stops。规则见模块说明。"""
+    换成游戏时钟（技能机制按游戏秒比较）；tokens 是常规机位扫描帧上待部署区召唤物卡的读数（见 token_read）。面板上
+    技能按钮显示 STOP 的点选（技能正在持续）不是释放，提前结束技能另见 skill_stops。规则见模块说明。"""
     events: list[SkillEvent] = []
     by_cost = _cost_releases(deploys, selects, left, present, costs)
+    by_token = _token_releases(deploys, selects, left, present, tokens)
     for d, event in enumerate(deploys):
         auto = _possible(event, SkillTrigger.AUTO)
         if auto:
@@ -525,9 +593,9 @@ def skill_events(
                 # 标记消失、没看到点开或生效的画面：单位还在场上时按放了算，看不出在不在时不算；都要核对
                 add(span, span.end if stays else None, ReleaseBasis.VANISHED, unsure=True, items=items)
         # 不在任何一段就绪里的点选（没读到就绪标记，例如标记被挡住、或者整段落在扫描帧之间）：给费技能点开后费用
-        # 跳升，或者点开以后开始一段看得出是放了技能的深色标记（见 active_onsets），算一次释放。离已经算上的释放
-        # 不到 _ACTIVE_WITHIN 秒的是同一次（同一次点开被读成前后两次点选）。都没有、但技能早该又好了却很久没读到
-        # 就绪标记的（见 overdue），看不出放没放
+        # 跳升，面板只开了一会儿的点选点开后多出召唤物卡，或者点开以后开始一段看得出是放了技能的深色标记（见
+        # active_onsets），算一次释放。离已经算上的释放不到 _ACTIVE_WITHIN 秒的是同一次（同一次点开被读成前后两次
+        # 点选）。都没有、但技能早该又好了却很久没读到就绪标记的（见 overdue），看不出放没放
         mech = mechanics(event)
         onsets = active_onsets(rs, mech, game) if manual else []
         done = [e.released for e in events if e.deploy == d and e.released is not None]
@@ -536,6 +604,8 @@ def skill_events(
                 continue
             if k in by_cost:
                 add(None, s.end, ReleaseBasis.COST, k, items=s.evidence)
+            elif k in by_token:
+                add(None, s.end, ReleaseBasis.TOKEN, k, items=s.evidence)
             elif any(s.start < o <= s.end + _ACTIVE_WITHIN for o in onsets):
                 # 点开以后开始一段深色标记，但点开以前没读到就绪：没看到按技能的直接后果（标记消失、费用跳升），
                 # 也可能只是点开看了看、技能自己生效。按放了算，要核对
