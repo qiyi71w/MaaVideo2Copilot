@@ -128,9 +128,13 @@ _REQUIREMENTS = {
 }
 
 
-def _check_oper(where: str, oper: Any) -> list[str]:
+def _check_oper(where: str, oper: Any, human: bool = False) -> list[str]:
+    """干员条目的协议检查。human：人写作业（见 check_human_copilot），技能用法可以不写，role 写的不是职业名时 MAA 当作
+    没写，不算问题。"""
     if not isinstance(oper, dict):
         return [f"{where}：干员条目必须是对象"]
+    if human:
+        oper = {k: v for k, v in oper.items() if v is not None}
     issues = []
     if not _is_name(oper.get("name")):
         issues.append(f"{where}：name 必须是非空字符串")
@@ -139,7 +143,7 @@ def _check_oper(where: str, oper: Any) -> list[str]:
     if "skill" in oper and not (is_int(skill) and 0 <= skill <= 3):
         issues.append(f"{where}：几技能（skill）必须是 0–3 的整数，现在是 {skill!r}")
     usage = oper.get("skill_usage")
-    if not (is_int(usage) and 0 <= usage <= 3):
+    if not (human and "skill_usage" not in oper or is_int(usage) and 0 <= usage <= 3):
         issues.append(f"{where}：技能用法（skill_usage）必须是 0–3 的整数，现在是 {usage!r}")
     if "skill_times" in oper and not (is_int(oper["skill_times"]) and oper["skill_times"] >= 1):
         issues.append(f"{where}：技能使用次数（skill_times）必须是正整数，现在是 {oper['skill_times']!r}")
@@ -152,23 +156,28 @@ def _check_oper(where: str, oper: Any) -> list[str]:
         if key in requirements and not (is_int(value) and (allowed is None or value in allowed)):
             span = f" {allowed.start}–{allowed.stop - 1} 的" if allowed is not None else "一个"
             issues.append(f"{where}：练度要求 requirements.{key} 必须是{span}整数，现在是 {value!r}")
-    return issues + _role_issue(where, oper)
+    return issues if human else issues + _role_issue(where, oper)
 
 
-def _check_action(where: str, action: Any, protocol: CopilotProtocol) -> list[str]:
+def _check_action(where: str, action: Any, protocol: CopilotProtocol, human: bool = False) -> list[str]:
+    """动作的协议检查。human：人写作业（见 check_human_copilot），部署的必填字段留给比较时的语义检查（召唤物可以不写
+    朝向，标签更正可以把格子、朝向设成 null 表示不比较），role 写的不是职业名时当作没写。"""
     if not isinstance(action, dict):
         return [f"{where}：动作必须是对象"]
+    if human:
+        action = {k: v for k, v in action.items() if v is not None}
     issues = []
     kind = action_type(action, protocol)
     if kind is None:
         issues.append(f"{where}：动作类型 {action.get('type')!r} 不在作业协议里")
-    for required in REQUIRED_FIELDS.get(kind, ()):
+    for required in () if human and kind == "Deploy" else REQUIRED_FIELDS.get(kind, ()):
         options = required if isinstance(required, tuple) else (required,)
         if not any(action.get(f) is not None for f in options):
             issues.append(f"{where}：{kind} 动作缺少必填字段 {' 或 '.join(options)}")
     if "name" in action and not _is_name(action["name"]):
         issues.append(f"{where}：name 必须是非空字符串，现在是 {action['name']!r}")
-    issues += _role_issue(where, action)
+    if not human:
+        issues += _role_issue(where, action)
     if "location" in action and not is_location(action["location"]):
         issues.append(f"{where}：location 必须是两个整数 [列, 行]，现在是 {action['location']!r}")
     if "direction" in action and not (
@@ -231,6 +240,32 @@ def check_copilot(
         issues += _check_action(where, action, protocol)
     for where, action, following in zip(action_where, actions, actions[1:]):
         issues += _check_bullet(where, action, following, protocol)
+    return issues
+
+
+def check_human_copilot(copilot: Any, protocol: CopilotProtocol) -> list[str]:
+    """人写作业的结构和字段类型检查（评估拿它当参照之前）：动作列表、干员表和干员组是数组，各动作、各干员条目按协议
+    检查字段类型和非部署动作的必填字段（设置单位坐标要同时写 name 和 location）。值为 null 的字段当作没写（标签更正
+    用 null 表示不比较）；部署的必填字段、role 不是职业名（MAA 当作没写）、技能用法没写，由比较时的语义检查处理。"""
+    if not isinstance(copilot, dict):
+        return ["/：作业必须是对象"]
+    actions = copilot.get("actions")
+    if not isinstance(actions, list):
+        return ["/actions：必须是数组"]
+    issues = []
+    for key in ("opers", "groups"):
+        if copilot.get(key) is not None and not isinstance(copilot[key], list):
+            issues.append(f"/{key}：必须是数组")
+    for i, oper in enumerate(copilot.get("opers") if isinstance(copilot.get("opers"), list) else []):
+        issues += _check_oper(f"/opers/{i}", oper, human=True)
+    for g, group in enumerate(copilot.get("groups") if isinstance(copilot.get("groups"), list) else []):
+        if not (isinstance(group, dict) and _is_name(group.get("name")) and isinstance(group.get("opers"), list)):
+            issues.append(f"/groups/{g}：群组必须有非空的 name 和 opers 数组")
+            continue
+        for j, oper in enumerate(group["opers"]):
+            issues += _check_oper(f"/groups/{g}/opers/{j}", oper, human=True)
+    for i, action in enumerate(actions):
+        issues += _check_action(f"/actions/{i}", action, protocol, human=True)
     return issues
 
 

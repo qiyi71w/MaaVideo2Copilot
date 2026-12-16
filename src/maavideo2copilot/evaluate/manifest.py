@@ -12,7 +12,7 @@ from typing import Any
 
 from maavideo2copilot.draft.finalize import locate
 from maavideo2copilot.draft.protocol import CopilotProtocol, action_type, is_int
-from maavideo2copilot.evaluate.compare import InvalidReference, check_reference, operator_entries
+from maavideo2copilot.evaluate.compare import InvalidReference, check_reference, check_structure, operator_entries
 from maavideo2copilot.resources import Resources, UnknownOperator
 
 # 游戏数据技能表 skillType 里 MAA 不会点技能按钮释放的两种：自动触发和被动。
@@ -251,6 +251,7 @@ def prepare(
         except ManifestError as e:
             raise ManifestError(f"样本 {sample.id}：{e}") from None
         try:
+            check_structure(reference, protocol)  # 取召唤物名、技能表之前先确认结构
             names = frozenset(units(reference))
             no_skills = frozenset(skill_less(reference))
             check_reference(reference, protocol, names, no_skills, sample.unverifiable)

@@ -25,7 +25,7 @@ from maavideo2copilot.evaluate import (
     summary_lines,
 )
 from maavideo2copilot.evaluate import manifest as manifest_module
-from maavideo2copilot.evaluate.compare import InvalidReference, reference_deploys
+from maavideo2copilot.evaluate.compare import InvalidReference, check_reference, reference_deploys
 from maavideo2copilot.evaluate.run import OutputConflict
 from maavideo2copilot.resources import GAMEDATA, MAA, open_resources
 from maavideo2copilot.resources import upstream as up
@@ -601,6 +601,53 @@ def test_copilot_without_a_location_is_still_rejected(tmp_path):
         prepare(write_manifest(tmp_path, [], labelled), tmp_path / "videos", PROTOCOL)
     cases = prepare(write_manifest(tmp_path, [null("/actions/1/location")], labelled), tmp_path / "videos", PROTOCOL)
     assert cases[0].sample.unverifiable == {"/actions/1/location"}
+
+
+# ---- 人写作业先按作业协议检查结构 ----
+
+
+@pytest.mark.parametrize(
+    ("extra", "message"),
+    [
+        ({"type": "SetUnitLocation", "name": "塔露拉"}, r"/actions/2：SetUnitLocation 动作缺少必填字段 location"),
+        ({"type": "SetUnitLocation", "location": [5, 3]}, r"/actions/2：SetUnitLocation 动作缺少必填字段 name"),
+        ({"type": "Skill", "name": "塔露拉", "kills": True}, r"/actions/2：kills 必须是不小于 0 的整数"),
+        (
+            {"type": "Deploy", "name": "塔露拉", "location": [5, 3], "direction": "Up", "costs": "20"},
+            r"/actions/2：costs",
+        ),
+    ],
+    ids=["设置单位坐标缺格子", "设置单位坐标缺名字", "击杀数写成 true", "费用写成字符串"],
+)
+def test_reference_breaking_the_copilot_protocol_cannot_be_compared(extra, message):
+    truth = reference(A)
+    truth["actions"][-1:-1] = [extra]
+    with pytest.raises(InvalidReference, match=message):
+        compare(Draft(A).data, truth, PROTOCOL)
+
+
+def test_reference_whose_opers_is_not_an_array_is_rejected_before_reading_it(tmp_path):
+    # 干员表写成单个对象：在取召唤物名、技能表（要遍历干员表）之前就拒收，指出位置
+    labelled = reference(A)
+    labelled["opers"] = labelled["opers"][0]
+
+    def units(copilot):
+        return [oper["name"] for oper in copilot["opers"]]
+
+    with pytest.raises(ManifestError, match="/opers：必须是数组"):
+        prepare(write_manifest(tmp_path, [], labelled), tmp_path / "videos", PROTOCOL, units=units)
+
+
+def test_reference_with_legal_writings_still_passes_the_protocol_check():
+    # 费用条件（含负数的费用变化）、role 写的不是职业名（MAA 当作没写）、召唤物不写朝向、干员表不写技能用法
+    truth = reference(A, ("棋子", [2, 2], "Up"))
+    del truth["actions"][2]["direction"]
+    truth["actions"][2]["role"] = "Token"
+    truth["actions"][1] |= {"costs": 20, "cost_changes": -3}
+    del truth["opers"][1]
+    del truth["opers"][0]["skill_usage"]
+    deploys = check_reference(truth, PROTOCOL, units={"棋子"})
+    assert [(d.operator, d.direction) for d in deploys] == [("塔露拉", "Up"), ("棋子", "None")]
 
 
 # 攻击范围旋转对称的干员（塞雷娅）：工具没有问朝向时，朝向不同对执行没有影响，不比较。

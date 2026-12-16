@@ -14,7 +14,14 @@ from itertools import islice, product
 from typing import Any
 
 from maavideo2copilot.draft.format import ACTION, CATEGORY, DELETE, FIELD, REVIEW
-from maavideo2copilot.draft.protocol import CopilotProtocol, action_type, is_int, is_location, role_profession
+from maavideo2copilot.draft.protocol import (
+    CopilotProtocol,
+    action_type,
+    check_human_copilot,
+    is_int,
+    is_location,
+    role_profession,
+)
 from maavideo2copilot.draft.usage import EVERY, JUDGE, release_effect, same_release
 from maavideo2copilot.observation import UnitKind
 
@@ -205,10 +212,21 @@ def check_reference(
     skill_less: Collection[str] = (),
     unverifiable: Collection[str] = (),
 ) -> list[_RefDeploy]:
-    """检查人写作业能不能用来比较，返回其中的部署动作（见 reference_deploys）；不能比较时抛 InvalidReference。"""
+    """检查人写作业能不能用来比较，返回其中的部署动作（见 reference_deploys）；不能比较时抛 InvalidReference。先按
+    作业协议检查结构（check_structure），再做比较用的语义检查。"""
+    check_structure(copilot, protocol)
     deploys = reference_deploys(copilot, protocol, units, skill_less, unverifiable)
     _check_targeted(copilot, protocol)
     return deploys
+
+
+def check_structure(copilot: Any, protocol: CopilotProtocol) -> None:
+    """人写作业的结构和字段类型不符合作业协议时抛 InvalidReference，列出动作下标和字段（draft.protocol 的
+    check_human_copilot）。要在按干员表、动作取召唤物名之类的信息之前做。"""
+    issues = check_human_copilot(copilot, protocol)
+    if issues:
+        more = f"（另有 {len(issues) - 3} 处）" if len(issues) > 3 else ""
+        raise InvalidReference("不符合作业协议：" + "；".join(issues[:3]) + more)
 
 
 def _check_targeted(copilot: dict[str, Any], protocol: CopilotProtocol) -> None:
