@@ -155,7 +155,8 @@ class ActionTimingJSON(TypedDict):
     execute: TimeJSON  # 执行的时刻：拿起卡、点开单位
     previous: TimeJSON  # 上一个动作结束的时刻
     delay: float | None  # 条件满足到执行的游戏秒数；unknown 时为 null
-    timed: bool  # 择时动作：延迟超过界线
+    # 择时动作：延迟超过界线；游戏时钟说不准、延迟离界线不超过误差秒数时，不看延迟，有击杀数锚点才算择时
+    timed: bool
     # 写进动作的击杀数条件：择时动作是上一个动作结束以后涨过的击杀数（没涨过时为空，全部用 pre_delay）；即时部署是
     # 击杀数下限（执行那一刻的击杀数，为 0 时为空）；其余即时动作为空。生成的作业不写费用条件
     anchors: list[AnchorJSON]

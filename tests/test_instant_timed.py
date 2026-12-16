@@ -10,6 +10,7 @@ from maavideo2copilot.analyze.pipeline import FollowUp, unit_positions
 from maavideo2copilot.draft.timing import PREVIOUS, Step, plan, step_rates
 from maavideo2copilot.observation import (
     DeviceSkill,
+    GameClock,
     ReleaseBasis,
     Retreat,
     SkillEvent,
@@ -17,11 +18,43 @@ from maavideo2copilot.observation import (
     SkillTrigger,
     UnitMove,
     UnitSelect,
+    UnsureSpan,
 )
 
 
 def timed_deploy(t: float, name: str, *, drag: float, available: float | None, location=(1, 1)):
     return replace(deploy(t, name, location=location), drag_start=drag, available=available)
+
+
+def near_boundary_deploy(kills):
+    """塔露拉的卡 25.3 秒可部署、29.5 秒拿起（延迟 4.2 游戏秒），这段时间游戏时钟可能差 ±0.5 秒；费用 22 秒涨了 7。"""
+    clock = GameClock((12.0, 104.0), (1.0, 1.0), unsure=(UnsureSpan(20.0, 32.0, 0.5),))
+    obs = observe([timed_deploy(30.0, "塔露拉", drag=29.5, available=25.3)])
+    return replace(obs, game_clock=clock, kills=kills, costs=((12.0, 5), (22.0, 12), (23.0, 12)))
+
+
+def test_delay_within_the_clock_error_of_the_boundary_is_instant_when_kills_did_not_rise():
+    # 延迟离界线不超过时钟误差：不看延迟。击杀数开局就是 3、一直没涨，费用涨了也不算，按即时部署只写击杀数下限
+    draft = compile_(near_boundary_deploy(((12.0, 3), (20.0, 3), (29.0, 3))))
+    assert actions(draft)[0] == {
+        "type": "Deploy",
+        "name": "塔露拉",
+        "location": [1, 1],
+        "direction": "Right",
+        "kills": 3,
+    }
+    timing = draft["action_timing"][0]
+    assert (timing["timed"], timing["delay"], timing["clock_error"]) == (False, 4.2, 0.5)
+
+
+def test_delay_within_the_clock_error_of_the_boundary_is_timed_when_kills_rose():
+    # 对照：击杀数 22 秒涨到 4，按画面上的击杀数写成择时，pre_delay 从 22 秒补到拿起卡
+    draft = compile_(near_boundary_deploy(((12.0, 3), (22.0, 4), (23.0, 4))))
+    assert actions(draft)[0] == {"type": "Deploy", "name": "塔露拉", "location": [1, 1], "direction": "Right"} | {
+        "kills": 4,
+        "pre_delay": 7500,
+    }
+    assert draft["action_timing"][0]["timed"] is True
 
 
 def select(start: float, end: float, d: int = 0, name: str = "塔露拉") -> UnitSelect:
@@ -373,19 +406,18 @@ def test_unsure_current_tile_is_pending_with_the_registered_tile_among_candidate
 
 def test_instant_deploy_carries_the_kills_at_its_execution_and_timed_deploy_without_new_kills_is_pre_delay_only():
     # 塔露拉开局即时部署时击杀数是 0：不写；冻河的卡 29 秒可部署、29.5 秒拿起：即时，写那一刻的击杀数 5（28.6 秒的 9 是
-    # 一次误读，之后回落）；德克萨斯的卡 40 秒可部署、50 秒才拿起：择时，击杀数在冻河之后没涨过，费用涨过也不写，从冻河
-    # 部署结束（30 秒）起全部用 pre_delay
+    # 一次误读，之后回落），塔露拉之后费用涨过也不带费用条件；德克萨斯的卡 40 秒可部署、50 秒才拿起：择时，击杀数在冻河
+    # 之后没涨过，费用涨过也不写，从冻河部署结束（30 秒）起全部用 pre_delay
     deploys = [
         timed_deploy(14.0, "塔露拉", drag=13.5, available=13.0),
         timed_deploy(30.0, "冻河", drag=29.5, available=29.0, location=(2, 2)),
         timed_deploy(51.0, "德克萨斯", drag=50.0, available=40.0, location=(3, 3)),
     ]
     kills = ((12.0, 0), (20.0, 3), (28.6, 9), (28.8, 5), (29.2, 5), (35.0, 5))
-    costs = ((30.0, 4), (45.0, 12), (46.0, 12))
+    costs = ((14.0, 4), (20.0, 10), (21.0, 10), (30.0, 10), (45.0, 18), (46.0, 18))
     draft = compile_(replace(observe(deploys), kills=kills, costs=costs))
     assert "kills" not in actions(draft)[0]
-    assert actions(draft)[1]["kills"] == 5
-    assert "pre_delay" not in actions(draft)[1]
+    assert actions(draft)[1] == {"type": "Deploy", "name": "冻河", "location": [2, 2], "direction": "Right", "kills": 5}
     timing = draft["action_timing"][1]
     assert timing["timed"] is False and [(a["field"], a["value"]) for a in timing["anchors"]] == [("kills", 5)]
     assert actions(draft)[2] == {"type": "Deploy", "name": "德克萨斯", "location": [3, 3], "direction": "Right"} | {

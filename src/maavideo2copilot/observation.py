@@ -548,6 +548,6 @@ class DeploymentObservation:
     skill_stops: tuple[SkillStop, ...] = ()  # 提前结束技能，按时间排列
     unit_moves: tuple[UnitMove, ...] = ()  # 自己移动的单位在按名字的动作之前的当前格子
     device_skills: tuple[DeviceSkill, ...] = ()  # 点开预置装置放的技能
-    # 对局里扫描帧上的击杀数和费用读数（视频时间, 读数），按时间排列：择时动作的时机条件按它们选锚点
+    # 对局里扫描帧上的击杀数和费用读数（视频时间, 读数），按时间排列：择时动作的时机条件只按击杀数选锚点
     kills: tuple[tuple[float, int], ...] = ()
     costs: tuple[tuple[float, int], ...] = ()

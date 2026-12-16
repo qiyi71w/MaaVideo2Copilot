@@ -31,6 +31,7 @@ from maavideo2copilot.draft.format import (
     PendingJSON,
     UnitEventJSON,
 )
+from maavideo2copilot.draft.timing import BOUNDARY
 
 REPORT_FILE = "report.html"
 
@@ -350,9 +351,12 @@ def _timing(timing: ActionTimingJSON | None, action: Any) -> tuple[str, set[str]
     ]
     shown = timing.get("evidence") or []
     figures = _evidence(shown) if shown else ""
+    # 游戏时钟说不准、延迟离界线不超过误差时，择时由画面上的击杀数决定，不能说延迟一定超过了界线
+    near = _number(error) and _number(delay) and abs(delay - BOUNDARY) <= error
+    verdict = "离即时的界线不超过时钟误差，按画面上的击杀数写成择时" if near else "超过即时的界线"
     html_ = (
         f'<div class="timing"><p class="timing-line"><strong>择时</strong>：{_e(condition)}以后等了 {_e(waited)}'
-        f'才执行，超过即时的界线</p>{unsure}<dl class="timing-facts">{"".join(rows)}</dl>{figures}</div>'
+        f'才执行，{verdict}</p>{unsure}<dl class="timing-facts">{"".join(rows)}</dl>{figures}</div>'
     )
     return html_, {str(e.get("image")) for e in shown}
 

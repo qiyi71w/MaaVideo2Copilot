@@ -213,10 +213,22 @@ def test_opening_a_summon_device_or_unit_of_uncertain_kind_is_no_bullet_time(kin
     assert "BulletTime" not in [a["type"] for a in actions(draft)]
 
 
-def test_timed_deploy_after_bullet_time_puts_the_condition_on_the_bullet_time():
+@pytest.mark.parametrize(
+    ("kills", "condition"),
+    [
+        # 塔露拉部署结束（14 秒）时已经 2 杀、之后一直 2 杀：没涨过，从 14 秒起全部用 pre_delay（到 30 秒点开，差 0.04 秒）
+        (((12.0, 0), (13.0, 2), (13.5, 2), (30.0, 2)), {"pre_delay": 15960}),
+        # 14 秒以后、卡片 20 秒可部署以前涨到 3：写 3，pre_delay 从 17 秒补到点开
+        (((12.0, 0), (13.0, 2), (13.5, 2), (17.0, 3), (18.0, 3)), {"kills": 3, "pre_delay": 12960}),
+        # 卡片可部署以后 22 秒涨到 3：写 3，pre_delay 从 22 秒补到点开
+        (((12.0, 0), (13.0, 2), (13.5, 2), (22.0, 3), (23.0, 3)), {"kills": 3, "pre_delay": 7960}),
+    ],
+    ids=["kills-held-since-previous", "kills-rose-before-card-ready", "kills-rose-after-card-ready"],
+)
+def test_timed_deploy_after_bullet_time_puts_the_condition_on_the_bullet_time(kills, condition):
     """德克萨斯的卡 20 秒可部署，30 秒点开塔露拉、慢放 2 秒后拿起卡：等待（择时）写在子弹时间上。击杀数是否涨过以
-    部署塔露拉结束（14 秒）时的 2 为基准：22 秒涨到 3，写 3，pre_delay 从 22 秒补到点开；费用涨过也不写。部署只带
-    慢放中的 pre_delay（2 秒慢放 0.4 游戏秒，按 1/5 速 2000 毫秒）。"""
+    部署塔露拉结束（14 秒）时的击杀数为基准，不以对局开始时的 0 为基准；费用涨过也不写。部署只带慢放中的 pre_delay
+    （2 秒慢放 0.4 游戏秒，按 1/5 速 2000 毫秒）。"""
     obs, _ = tallulah()
     texas = replace(deploy(33.0, "德克萨斯", location=(2, 2)), drag_start=32.0, available=20.0)
     obs = replace(
@@ -224,13 +236,13 @@ def test_timed_deploy_after_bullet_time_puts_the_condition_on_the_bullet_time():
         deployments=(*obs.deployments, texas),
         selects=(opened(30.0, 32.0),),
         game_clock=clock((30.0, 32.0, SLOW)),
-        kills=((12.0, 0), (13.0, 2), (13.5, 2), (22.0, 3), (23.0, 3)),
+        kills=kills,
         costs=((14.0, 5), (25.0, 10), (26.0, 10)),
     )
     draft = compile_(obs)
     assert kinds(draft)[1:3] == [("BulletTime", "塔露拉"), ("Deploy", "德克萨斯")]
     bullet, follower = actions(draft)[1:3]
-    assert bullet == {"type": "BulletTime", "name": "塔露拉", "kills": 3, "pre_delay": 7960}
+    assert bullet == {"type": "BulletTime", "name": "塔露拉"} | condition
     assert draft["action_timing"][1]["timed"] and draft["action_timing"][1]["condition"] == "available"
     assert set(follower) == {"type", "name", "location", "direction", "pre_delay"}
     assert follower["pre_delay"] == 2000

@@ -472,3 +472,20 @@ def test_deploy_without_a_known_available_time_reads_as_instant_with_its_kills_f
     obs = replace(observe([timed_deploy(30.0, "自爆榴弹", drag=29.5, available=None)]), kills=((12.0, 0), (25.0, 7)))
     page = render(tmp_path, compile_(obs))
     assert "即时：看不出卡片什么时候可部署，按即时处理，只写击杀数下限 kills 7" in page.text["a1"]
+
+
+def test_timed_action_decided_by_kills_within_the_clock_error_does_not_claim_the_delay_passed_the_boundary(tmp_path):
+    from dataclasses import replace
+
+    from test_draft_compiler import compile_, observe
+    from test_instant_timed import near_boundary_deploy, timed_deploy
+
+    # 延迟 4.2 游戏秒、时钟可能差 ±0.5 秒：择时是画面上的击杀数决定的，不能说延迟超过了界线
+    page = render(tmp_path, compile_(near_boundary_deploy(((12.0, 3), (22.0, 4), (23.0, 4)))))
+    timed = page.text["a1"]
+    assert "卡片可部署以后等了 4.2 游戏秒才执行，离即时的界线不超过时钟误差，按画面上的击杀数写成择时" in timed
+    assert "超过即时的界线" not in timed
+    # 延迟明显超过界线的照旧
+    far = replace(observe([timed_deploy(30.0, "塔露拉", drag=29.5, available=20.0)]), kills=((12.0, 0), (28.8, 4)))
+    (tmp_path / "far").mkdir()
+    assert "等了 9.5 游戏秒才执行，超过即时的界线" in render(tmp_path / "far", compile_(far)).text["a1"]
