@@ -54,6 +54,7 @@ from maavideo2copilot.analyze.ocr import Text
 from maavideo2copilot.analyze.projection import tile_centers
 from maavideo2copilot.analyze.screen import (
     COST_REGION,
+    DEPLOY_HIGHLIGHT,
     DRONE,
     PANEL_LEVEL_REGION,
     REMAINING_REGION,
@@ -61,6 +62,7 @@ from maavideo2copilot.analyze.screen import (
     PanelText,
     Screen,
     ScreenReader,
+    deploy_highlight,
 )
 from maavideo2copilot.analyze.skills import (
     FOLLOW_UP,
@@ -670,6 +672,7 @@ class DeployFinder:
         self.units: list[Unit] = []  # find 用到的全部召唤物和关卡装置候选
         self.drags: list[tuple[int, int]] = []  # find 找到的各次部署的拖卡帧号范围（见 Deployment.drag）
         self._starts: dict[tuple[int, int], Sample | None] = {}  # _drag_start 的结果，按 (骤降前, 骤降后) 的帧号
+        self._drops: list[CostDrop] = []  # find 找到的费用骤降（不含没有骤降的部署候选），见 _drag_start
         # 已经算给某次部署的卡片变化：(拖卡前读卡片的帧号, 变化前的那张卡)。没有骤降的部署不再用它们
         self._claimed: set[tuple[int, Card]] = set()
 
@@ -703,6 +706,7 @@ class DeployFinder:
         self.drags = []
         self._starts = {}
         drops = find_cost_drops([s for s in samples if s.screen in (Screen.BATTLE, Screen.BATTLE_SIDE)])
+        self._drops = drops
         dragged = {start.index for d in drops if (start := self._drag_start(d, samples)) is not None}
         self._claimed = self._drop_claims(drops, samples)
         drops = sorted([*drops, *self._no_drop_deploys(samples, dragged)], key=lambda d: d.after.index)
@@ -852,20 +856,26 @@ class DeployFinder:
     def _drag_start(self, drop: CostDrop, samples: Sequence[Sample]) -> Sample | None:
         """骤降前最后一段连续侧视机位画面的第一帧；这段画面要在骤降前 _DRAG_GAP 秒内结束。
         这段画面和骤降之间隔着常规机位的扫描帧、而骤降前后没扫描的帧里又有侧视机位时，真正的拖卡是那几帧（拖得快，
-        落在两张扫描帧之间），前面那段是上一次操作：返回 None。"""
+        落在两张扫描帧之间），前面那段是上一次操作：返回 None。
+        一次拖卡只放下一次：这段画面结束以后、这次骤降以前已经有过一次骤降（find 找到的 _drops）时，这段拖卡是那次
+        骤降的，这次骤降没有拖卡，也返回 None。拖卡中途的骤降（侧视机位还没结束）不算。"""
         key = (drop.before.index, drop.after.index)
         if key not in self._starts:
-            start, gap = None, False
+            start, end, gap = None, None, False
             for s in reversed([s for s in samples if s.index <= drop.before.index]):
                 if drop.before.time - s.time > _DRAG_LOOKBACK:
                     break
                 if s.screen == Screen.BATTLE_SIDE:
-                    start = s
+                    start, end = s, end or s
                 elif start is not None or drop.before.time - s.time > _DRAG_GAP:
                     break
                 else:
                     gap = True
             if start is not None and gap and self._hidden_drag(drop):
+                start = None
+            if end is not None and any(
+                d is not drop and end.index <= d.after.index <= drop.before.index for d in self._drops
+            ):
                 start = None
             self._starts[key] = start
         return self._starts[key]
@@ -1267,6 +1277,9 @@ class DeployFinder:
         """一段点选画面（帧号，见 _panel_segments）：读面板上的名字和技能名，对到场上的部署，看攻击范围高亮定朝向。
         给了 want 时只要对到第 want 次部署的点选，别的不算、也不记。要看的画面按帧号重新读，读几帧有上限
         （_SELECT_PANELS、_HIGHLIGHT_SCAN），和面板开着多久无关。
+        拿起待部署区的卡（拿起又放回，或者拖卡开头没算进部署拖卡的一段）也是侧视机位和同样的面板：看过的帧里一帧
+        点选的菱形都没找到、地图上又有拿卡时的可部署格高亮（见 deploy_highlight）时，不算点选。菱形在浅色地图上
+        常常找不到，所以只没找到菱形还不够。
         点选时镜头移到被点开的单位上，侧视机位的格心整体平移：按这次部署的格子，把点选时的格子换算
         （StageGeometry.at）里的侧视格心平移到菱形中心上再看高亮，不另建投影。点选时有几种可能的视角（移镜过程中、
         或者移动后的视角估不出来）时，各视角看出的朝向一致才算。"""
@@ -1295,36 +1308,40 @@ class DeployFinder:
         if deploy is None and len(matches) < 2 and named not in {u.name for u in self.preplaced.values()}:
             print(f"  {when:.1f} 秒：侧视机位的面板对不上场上的单位，不算点选", file=sys.stderr)
             return None
+        # 先找出有菱形的帧（只记帧号）；看高亮时格心按最后一帧菱形的中心平移，再按帧号重读这些帧，每帧当场算出各视角
+        # 下的高亮打分，全部参与投票
+        looked = indices[::2]
+        looked = looked[:: max(1, -(-len(looked) // _HIGHLIGHT_SCAN))]
+        found, shares = [], []
+        for i, f in self.video.pick(looked):
+            if (u := find_direction_ui(f)) is not None:
+                found.append((i, u))
+            shares.append(deploy_highlight(f))
+        if not found and float(np.median(shares)) >= DEPLOY_HIGHLIGHT:
+            print(f"  {when:.1f} 秒：侧视机位上是拿卡时的可部署格高亮、没有点选的菱形，不算点选", file=sys.stderr)
+            return None
         where = events[deploy].location[0].value if deploy is not None and events[deploy].location else None
         facing, moved, ui = None, None, None
         views = self.geo.at(indices[0])
-        if where is not None and any(where in geo.side for geo in views):
-            looked = indices[::2]
-            looked = looked[:: max(1, -(-len(looked) // _HIGHLIGHT_SCAN))]
-            # 先找出有朝向选择界面的帧（只记帧号），格心按最后一帧界面的菱形中心平移；再按帧号重读这些帧，每帧当场
-            # 算出各视角下的高亮打分，全部参与投票
-            found = [(i, u) for i, f in self.video.pick(looked) if (u := find_direction_ui(f)) is not None]
-            if found:
-                ui = found[-1][1]
-                cx, cy = ui.center
-                ranges = self.identifier.attack_ranges(identity, self.roster)
-                grids = [
-                    {t: (x + cx - geo.side[where][0], y + cy - geo.side[where][1]) for t, (x, y) in geo.side.items()}
-                    if where in geo.side
-                    else None
-                    for geo in views
-                ]
-                scores: list[list[dict[Direction, float]]] = [[] for _ in grids]
-                if ranges:
-                    for _, f in self.video.pick(i for i, _ in found):
-                        for k, grid in enumerate(grids):
-                            if grid is not None:
-                                scores[k].append(highlight_scores(f, where, grid, ranges))
-                facings = {
-                    highlight_direction(s) if g is not None else None for g, s in zip(grids, scores, strict=True)
-                }
-                facing = facings.pop() if len(facings) == 1 else None
-                moved = next(g for g in grids if g is not None)
+        if found and where is not None and any(where in geo.side for geo in views):
+            ui = found[-1][1]
+            cx, cy = ui.center
+            ranges = self.identifier.attack_ranges(identity, self.roster)
+            grids = [
+                {t: (x + cx - geo.side[where][0], y + cy - geo.side[where][1]) for t, (x, y) in geo.side.items()}
+                if where in geo.side
+                else None
+                for geo in views
+            ]
+            scores: list[list[dict[Direction, float]]] = [[] for _ in grids]
+            if ranges:
+                for _, f in self.video.pick(i for i, _ in found):
+                    for k, grid in enumerate(grids):
+                        if grid is not None:
+                            scores[k].append(highlight_scores(f, where, grid, ranges))
+            facings = {highlight_direction(s) if g is not None else None for g, s in zip(grids, scores, strict=True)}
+            facing = facings.pop() if len(facings) == 1 else None
+            moved = next(g for g in grids if g is not None)
 
         shown_at = identity.shown if identity.shown is not None else 0
         index, text = panels[shown_at]

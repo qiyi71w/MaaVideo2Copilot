@@ -487,6 +487,15 @@ def test_name_and_skill_are_read_where_the_panel_actually_is(dy):
     assert panel.skill_region == (x0, y0 + dy, x1, y1 + dy)
 
 
+def test_a_bright_portrait_right_of_the_name_does_not_hide_the_name_line():
+    """点开场上干员时面板右边是不变暗的立绘：亮色占满名字那几行的右半边，名字行仍按名字本身找，名字读全。"""
+    dy = 15  # 面板偏低的布局：固定区域只裁到名字的上半截
+    img = panel_frame(dy)
+    img[176:229, 150:251] = 255  # 立绘上的白色头发
+    panel = ScreenReader(PanelOcr(), elite_icons=lambda frame: (), role_icons=NO_ICONS).panel(img)
+    assert panel.name.text == "冻河"
+
+
 def test_fixed_regions_are_used_when_no_text_line_is_found():
     reader = ScreenReader(PanelOcr(), elite_icons=lambda frame: (), role_icons=NO_ICONS)
     panel = reader.panel(FRAME)

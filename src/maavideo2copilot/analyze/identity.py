@@ -199,15 +199,18 @@ class Identifier:
     ) -> Identity:
         """panels 是拖卡时各帧的信息面板读数，按时间排列。one_card 为 False 表示读数可能来自不止一张卡
         （没找到朝向选择 UI，分不出哪些帧是真正拖下去的那张卡）：这时读数里有两个互不相像的名字都读得有把握，
-        就是换过卡，各名字的把握最多 _CONFLICT_CAP，名字列为待确认项。
+        就是换过卡，各名字的把握最多 _CONFLICT_CAP，名字列为待确认项。拖下去的那张卡最后显示，所以最后读得清的
+        名字排在最前（把握取各名字里最高的那个），读得多的前一张卡不会因为帧数多排到前面。
 
         units 是这次部署可能的召唤物和关卡装置，signals 和 roster（编队名单，没拍到时为空）用来区分跨类别同名。"""
         match = self._matcher(units)
         name_score = [p.name.score if p.name else 0.0 for p in panels]
         shown = max(reversed(range(len(panels))), key=lambda k: name_score[k]) if panels else None
         scores = _average((p.name for p in panels), match)
-        if not one_card and self._two_cards(panels, match):
+        last = None if one_card else self._two_cards(panels, match)
+        if last is not None:
             scores = {name: min(s, _CONFLICT_CAP) for name, s in scores.items()}
+            scores = {last: max(scores.values()), **{n: s for n, s in scores.items() if n != last}}
         name = _ranked(scores)
         if not name:
             return Identity((), (), (), (), shown)
@@ -315,17 +318,19 @@ class Identifier:
             )
         )
 
-    def _two_cards(self, panels: Sequence[PanelText], match: Callable[[str], dict[str, float]]) -> bool:
-        """读数里有没有两个互不相像（相似度低于 _MIN_SIMILARITY）、又都读得有把握的名字。
-        只是读丢了几个字（缄默德克萨斯 → 德克萨斯）的两个名字彼此相像，不算两张卡。"""
-        clear = set()
+    def _two_cards(self, panels: Sequence[PanelText], match: Callable[[str], dict[str, float]]) -> str | None:
+        """读数里有两个互不相像（相似度低于 _MIN_SIMILARITY）、又都读得有把握的名字时，返回最后读得有把握的那个；
+        没有时为 None。只是读丢了几个字（缄默德克萨斯 → 德克萨斯）的两个名字彼此相像，不算两张卡。"""
+        clear: dict[str, None] = {}
         for p in panels:
             similar = match(p.name.text) if p.name else {}
             if similar:
                 name, s = max(similar.items(), key=lambda item: item[1])
                 if p.name.score * s >= DEFAULT_THRESHOLDS.name.min_confidence:
-                    clear.add(name)
-        return any(similarity(a, b) < _MIN_SIMILARITY for a, b in combinations(sorted(clear), 2))
+                    clear.pop(name, None)
+                    clear[name] = None
+        two = any(similarity(a, b) < _MIN_SIMILARITY for a, b in combinations(sorted(clear), 2))
+        return next(reversed(clear)) if two else None
 
     def _skill_similarity(self, form: Operator, text: str) -> dict[int, float]:
         """读到的技能名与这个形态各技能的相似度（几技能 -> 相似度），只保留不低于 _MIN_SIMILARITY 的。"""

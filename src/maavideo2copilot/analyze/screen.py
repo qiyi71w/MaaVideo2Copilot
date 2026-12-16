@@ -80,8 +80,9 @@ PANEL_ELITE_REGION = (5, 205, 60, 255)  # 等级左边的精英化图标
 PANEL_SKILL_REGION = (88, 410, 440, 440)  # “技能”页签下的技能名
 # 有些视频的面板整体偏低、也略小：名字行的下沿在 y≈206（常见）、217 或 221，技能名行的下沿在 y≈432 或 424–426，
 # 固定区域只裁到名字的上半截。在下面的搜索范围里找文字行：上面是职业图标，下面是等级（名字）或技能标签（技能名），
-# 被搜索范围的上下边截断的行不算。
-PANEL_NAME_BAND = (10, 176, 250, 228)
+# 被搜索范围的上下边截断的行不算。名字左对齐、第一个字从 x≈17 起；点开场上干员时面板右边是不变暗的立绘，亮色
+# 会和名字连成一片、找不出名字行，所以名字行只在左边一两个字宽的范围里找，读名字仍按 PANEL_NAME_REGION 的宽度。
+PANEL_NAME_BAND = (10, 176, 60, 228)
 PANEL_SKILL_BAND = (88, 404, 440, 445)
 # 面板整体再低一些（下移 12–15 行）时，技能名行碰到 PANEL_SKILL_BAND 的下边被截断。这时往下多找一段：技能标签
 # （常见布局下约 438–454）比技能名亮、底色也可能是灰的，所以只认下沿不低于 _SKILL_LINE_LOWEST、高度不超过
@@ -540,6 +541,28 @@ def _red_share(image: np.ndarray) -> float:
     hsv = cv2.cvtColor(image, cv2.COLOR_BGR2HSV)
     hue, sat, val = hsv[..., 0], hsv[..., 1], hsv[..., 2]
     return float((((hue <= 8) | (hue >= 170)) & (sat >= 100) & (val >= 60)).mean())
+
+
+# 拿起待部署区的卡时，地图上能放的格子涂成绿色高亮（点开场上单位时没有）。只看地图中间、避开左侧面板和右下角的
+# 费用、待部署区。calibration 上点开场上单位的侧视画面里，这样的绿色最多约占 2%；拿起卡、还没放到格子上的画面
+# 四分之三在 1% 以上，中位数约 4%。DEPLOY_HIGHLIGHT 取点选最大值的两倍。
+_HIGHLIGHT_MAP = (440, 80, 1280, 600)
+_HIGHLIGHT_HUD = (1040, 470)  # 右下角从这一点往右、往下是费用和待部署区
+_HIGHLIGHT_HUE = (40, 80)
+_HIGHLIGHT_SAT = 120
+_HIGHLIGHT_VAL = 100
+DEPLOY_HIGHLIGHT = 0.04
+
+
+def deploy_highlight(frame: np.ndarray) -> float:
+    """侧视机位画面上拿卡时可部署格的绿色高亮占地图中间部分的比例（见 DEPLOY_HIGHLIGHT）。"""
+    x0, y0, x1, y1 = _HIGHLIGHT_MAP
+    hx, hy = _HIGHLIGHT_HUD
+    hsv = cv2.cvtColor(frame[y0:y1, x0:x1], cv2.COLOR_BGR2HSV)
+    hue, sat, val = hsv[..., 0], hsv[..., 1], hsv[..., 2]
+    green = (hue >= _HIGHLIGHT_HUE[0]) & (hue <= _HIGHLIGHT_HUE[1]) & (sat >= _HIGHLIGHT_SAT) & (val >= _HIGHLIGHT_VAL)
+    green[hy - y0 :, hx - x0 :] = False
+    return float(green.sum()) / (green.size - (y1 - hy) * (x1 - hx))
 
 
 _COOLDOWN_RED = 0.6  # 卡片中部的红色像素至少占这么多，算再部署冷却（立绘本身偏红的干员卡约 0.3–0.5）

@@ -328,6 +328,7 @@ class F:
     white: tuple = ()
     boxes: tuple = ()
     diamond: tuple[int, int] | None = None  # 侧视机位上朝向选择 UI 的菱形中心所在的格子
+    green: bool = False  # 侧视机位上拿卡时可部署格的绿色高亮
 
 
 def side(cost, name, icon=True, **kw):
@@ -354,8 +355,11 @@ class Timeline:
             for tile in f.white:
                 x, y = (round(v) for v in SCREEN[tile])
                 img[y - 40 : y + 10, x - 20 : x + 20] = 255
-        elif f.diamond is not None:
-            img = with_diamond(img, (f.diamond[0] + 4, f.diamond[1] + 3))
+        else:
+            if f.green:
+                img[200:500, 500:900] = (0, 200, 0)
+            if f.diamond is not None:
+                img = with_diamond(img, (f.diamond[0] + 4, f.diamond[1] + 3))
         img[0, 0] = (i % 256, i // 256, 7)
         return img
 
@@ -658,6 +662,18 @@ def test_remaining_count_up_takes_away_the_detector_confirmation(res, tmp_path):
     (event,) = run(res, drag("冻河", (20, 4), diamond=(2, 1), remaining=(8, 9), boxes=((2, 1),), icon=False), tmp_path)
     assert event.signals.remaining_change == 1 and Flag.UNCONFIRMED in event.flags
     assert event.doubts == {Doubt.REMAINING_UP}
+
+
+def test_a_cost_drop_soon_after_a_deploy_does_not_reuse_its_drag(res, tmp_path):
+    # 拖冻河放下（费用 20 → 4），0.6 秒后关卡又扣了 3 点费用：后一次骤降离拖卡界面不到 _DRAG_GAP，但那段拖卡已经
+    # 在前一次骤降放下了，后一次骤降没有拖卡，不是部署
+    frames = timeline(
+        (20, F(cost=20, remaining=8)),
+        (15, side(20, "冻河", icon=False, diamond=(2, 1), remaining=8)),
+        (6, F(cost=4, remaining=7, boxes=((2, 1),))),
+        (40, F(cost=1, remaining=7, boxes=((2, 1),))),
+    )
+    assert names(run(res, frames, tmp_path)) == ["冻河"]
 
 
 @pytest.mark.parametrize(
