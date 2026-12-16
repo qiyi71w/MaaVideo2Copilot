@@ -62,20 +62,14 @@ def kinds(draft):
 def test_waiting_in_slow_motion_before_her_own_skill_puts_the_wait_on_the_bullet_time():
     obs, ready = tallulah()
     obs = released(obs, ready, 30.0, 33.0)
-    # 拿起卡以前费用 5，25 秒涨到 10：时机条件写在子弹时间上，基准是作者开始等待前那个动作（部署）结束时的费用
+    # 部署以后费用 25 秒涨到 10，击杀数没涨过：子弹时间上不写费用条件，从作者开始等待前那个动作（部署）结束（14 秒）
+    # 起全部用 pre_delay
     obs = replace(obs, game_clock=clock((30.0, 33.0, SLOW)), costs=((14.0, 5), (25.0, 10), (26.0, 10)))
     draft = compile_(obs)
     assert kinds(draft) == [("Deploy", "塔露拉"), ("BulletTime", "塔露拉"), ("Skill", "塔露拉"), ("SkillDaemon", None)]
-    # 25 秒涨到 10 以后约 5 游戏秒才点开（时钟在 30 秒那一帧已是慢放，两帧之间以中点为界，差 0.04 秒）；技能只带慢放中
-    # 的 pre_delay：3 秒慢放是 0.6 游戏秒，按 1/5 速是 3000 毫秒
-    bullet = actions(draft)[1]
-    assert set(bullet) <= {"type", "name", "cost_changes", "pre_delay", "kills"}
-    assert (bullet["type"], bullet["name"], bullet["cost_changes"], bullet["pre_delay"]) == (
-        "BulletTime",
-        "塔露拉",
-        5,
-        4960,
-    )
+    # 14 秒以后约 16 游戏秒才点开（时钟在 30 秒那一帧已是慢放，两帧之间以中点为界，差 0.04 秒）；技能只带慢放中的
+    # pre_delay：3 秒慢放是 0.6 游戏秒，按 1/5 速是 3000 毫秒
+    assert actions(draft)[1] == {"type": "BulletTime", "name": "塔露拉", "pre_delay": 15960}
     assert set(actions(draft)[2]) == {"type", "name", "pre_delay"} and actions(draft)[2]["pre_delay"] == 3000
     assert draft["action_timing"][1]["condition"] == "ready" and draft["action_timing"][1]["timed"]
     assert draft["action_timing"][2]["condition"] == "bullet"
@@ -167,7 +161,7 @@ def test_instant_deploy_after_bullet_time_puts_the_kills_floor_on_the_bullet_tim
     draft = compile_(obs)
     assert kinds(draft)[1:3] == [("BulletTime", "塔露拉"), ("Deploy", "德克萨斯")]
     bullet, follower = actions(draft)[1:3]
-    assert bullet["kills"] == 6 and not {"cost_changes", "pre_delay"} & set(bullet)
+    assert set(bullet) == {"type", "name", "kills"} and bullet["kills"] == 6
     assert "kills" not in follower
     assert draft["action_timing"][1]["timed"] is False
 
@@ -220,8 +214,9 @@ def test_opening_a_summon_device_or_unit_of_uncertain_kind_is_no_bullet_time(kin
 
 
 def test_timed_deploy_after_bullet_time_puts_the_condition_on_the_bullet_time():
-    """德克萨斯的卡 20 秒可部署，30 秒点开塔露拉、慢放 2 秒后拿起卡：等待（择时）写在子弹时间上，费用变化的基准是
-    部署塔露拉结束（14 秒）时的 5 费；部署只带慢放中的 pre_delay（2 秒慢放 0.4 游戏秒，按 1/5 速 2000 毫秒）。"""
+    """德克萨斯的卡 20 秒可部署，30 秒点开塔露拉、慢放 2 秒后拿起卡：等待（择时）写在子弹时间上。击杀数是否涨过以
+    部署塔露拉结束（14 秒）时的 2 为基准：22 秒涨到 3，写 3，pre_delay 从 22 秒补到点开；费用涨过也不写。部署只带
+    慢放中的 pre_delay（2 秒慢放 0.4 游戏秒，按 1/5 速 2000 毫秒）。"""
     obs, _ = tallulah()
     texas = replace(deploy(33.0, "德克萨斯", location=(2, 2)), drag_start=32.0, available=20.0)
     obs = replace(
@@ -229,14 +224,15 @@ def test_timed_deploy_after_bullet_time_puts_the_condition_on_the_bullet_time():
         deployments=(*obs.deployments, texas),
         selects=(opened(30.0, 32.0),),
         game_clock=clock((30.0, 32.0, SLOW)),
+        kills=((12.0, 0), (13.0, 2), (13.5, 2), (22.0, 3), (23.0, 3)),
         costs=((14.0, 5), (25.0, 10), (26.0, 10)),
     )
     draft = compile_(obs)
     assert kinds(draft)[1:3] == [("BulletTime", "塔露拉"), ("Deploy", "德克萨斯")]
     bullet, follower = actions(draft)[1:3]
-    assert bullet["cost_changes"] == 5
+    assert bullet == {"type": "BulletTime", "name": "塔露拉", "kills": 3, "pre_delay": 7960}
     assert draft["action_timing"][1]["timed"] and draft["action_timing"][1]["condition"] == "available"
-    assert "cost_changes" not in follower and "kills" not in follower
+    assert set(follower) == {"type", "name", "location", "direction", "pre_delay"}
     assert follower["pre_delay"] == 2000
     assert draft["action_timing"][2]["condition"] == "bullet"
 

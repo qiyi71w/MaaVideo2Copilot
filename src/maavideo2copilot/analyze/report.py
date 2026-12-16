@@ -46,7 +46,7 @@ _ACTION_TYPES = {
 }
 # 即时与择时：条件满足的依据（ActionTimingJSON.condition）
 _CONDITIONS = {"available": "卡片可部署", "ready": "技能就绪", "previous": "上一个动作结束", "bullet": "子弹时间开始"}
-_ANCHORS = {"kills": "击杀数达到 {}", "cost_changes": "费用变化 {:+d}"}
+_ANCHORS = {"kills": "击杀数达到 {}"}
 _LEAVE_REASONS = {"defeated": "被击倒", "expired": "到时消失", "consumed": "被触发后消耗"}
 _FIELDS = {
     "name": "干员",
@@ -323,7 +323,7 @@ def _timing(timing: ActionTimingJSON | None, action: Any) -> tuple[str, set[str]
         floor = next((a for a in anchors if a.get("field") == "kills"), None)
         tail = (
             f"，只写击杀数下限 <code>kills</code> {_e(floor.get('value'))}（执行那一刻的击杀数），"
-            "不写费用变化和 <code>pre_delay</code>"
+            "不写 <code>pre_delay</code>"
             if floor is not None
             else "，不加条件"
         )
@@ -340,7 +340,7 @@ def _timing(timing: ActionTimingJSON | None, action: Any) -> tuple[str, set[str]
         wait.append(f"<code>{_e(anchor.get('field'))}</code> {_e(text)}{at}")
     pre_delay = action.get("pre_delay") if isinstance(action, dict) else None
     if _number(pre_delay):
-        since = ("都达成后" if len(wait) > 1 else "达成后") if wait else "从上一个动作结束算起，"
+        since = "达成后" if wait else "从上一个动作结束算起，"
         wait.append(f"{since}再等 <code>pre_delay</code> {_e(pre_delay)} 毫秒")
     conditions = "，".join(wait) or '<span class="quiet">没有</span>'
     rows = [

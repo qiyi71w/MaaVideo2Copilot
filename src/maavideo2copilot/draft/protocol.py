@@ -8,7 +8,7 @@ from typing import Any
 from maavideo2copilot.resources import ResourceError, Resources
 
 # 时机条件和前置延时：字段 -> 允许的最小值（None 表示可以是任意整数，例如 cost_changes 可以是负数）。生成的作业只写
-# kills、cost_changes 和 pre_delay（ADR-0002），人写的其他条件也按协议检查。
+# kills 和 pre_delay（ADR-0002），人写的其他条件也按协议检查。
 TIMING_FIELDS: dict[str, int | None] = {
     "kills": 0,
     "costs": 0,

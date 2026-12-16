@@ -137,9 +137,9 @@ class TimeJSON(TypedDict):
 
 
 class AnchorJSON(TypedDict):
-    """时机条件：kills 或 cost_changes 写进作业的值，以及画面上达成它的时刻。"""
+    """时机条件：写进作业的击杀数（kills），以及画面上达到它的时刻。"""
 
-    field: Literal["kills", "cost_changes"]
+    field: Literal["kills"]
     value: int
     time: TimeJSON
 
@@ -156,8 +156,8 @@ class ActionTimingJSON(TypedDict):
     previous: TimeJSON  # 上一个动作结束的时刻
     delay: float | None  # 条件满足到执行的游戏秒数；unknown 时为 null
     timed: bool  # 择时动作：延迟超过界线
-    # 写进动作的击杀数和费用变化条件（按达成先后）：择时动作是能写的锚点；即时部署只有击杀数下限（执行那一刻的击杀数，
-    # 为 0 时为空）；其余即时动作为空
+    # 写进动作的击杀数条件：择时动作是上一个动作结束以后涨过的击杀数（没涨过时为空，全部用 pre_delay）；即时部署是
+    # 击杀数下限（执行那一刻的击杀数，为 0 时为空）；其余即时动作为空。生成的作业不写费用条件
     anchors: list[AnchorJSON]
     pre_delay: int | None  # 择时动作的前置延时（毫秒）
     clock_error: float | None  # 这段时间落在变速分界附近时游戏时钟可能差的秒数，其余为 null

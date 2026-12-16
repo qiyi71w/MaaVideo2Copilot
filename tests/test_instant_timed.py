@@ -7,7 +7,7 @@ import pytest
 from test_draft_compiler import cands, compile_, deploy, evidence, items_at, observe
 
 from maavideo2copilot.analyze.pipeline import FollowUp, unit_positions
-from maavideo2copilot.draft.timing import PREVIOUS, Step, cost_anchor, plan, step_rates
+from maavideo2copilot.draft.timing import PREVIOUS, Step, plan, step_rates
 from maavideo2copilot.observation import (
     DeviceSkill,
     ReleaseBasis,
@@ -53,7 +53,7 @@ def test_deploy_waiting_long_after_the_card_is_ready_is_timed_on_the_last_kill()
     }
     timing = draft["action_timing"][0]
     assert (timing["condition"], timing["delay"], timing["timed"], timing["pre_delay"]) == ("available", 9.5, True, 700)
-    (anchor,) = timing["anchors"]  # 只有击杀数：费用没有读数
+    (anchor,) = timing["anchors"]
     assert anchor["field"] == "kills" and anchor["time"]["video_time"] == 28.8
     assert timing["evidence"]
 
@@ -64,77 +64,56 @@ def test_deploy_right_after_the_card_is_ready_is_instant():
     assert draft["action_timing"][0]["timed"] is False
 
 
-def test_cost_changes_count_from_the_previous_action_and_pre_delay_follows_the_speed():
+def test_timed_deploy_without_new_kills_is_all_pre_delay_from_the_previous_action_even_when_cost_rose():
     deploys = [
         timed_deploy(18.0, "塔露拉", drag=17.8, available=None),
         timed_deploy(40.0, "冻河", drag=39.0, available=30.0, location=(2, 2)),
     ]
-    # 15 秒的读数在上一个动作结束（18 秒）以前，不算基准；基准是 18 秒的 2
+    # 塔露拉部署（18 秒）以后费用涨过，击杀数没涨过：不写费用条件，从上一个动作结束（18 秒）到拿起卡（39 秒）全部用
+    # pre_delay；2 倍速下 21 游戏秒是 10.5 现实秒
     costs = ((15.0, 30), (18.0, 2), (25.0, 9), (35.0, 15))
     draft = compile_(replace(observe(deploys, initial=2), costs=costs))
     assert actions(draft)[0]["type"] == "SpeedUp"
-    deploy_two = actions(draft)[2]
-    # 2 倍速下剩下的 4 游戏秒是 2 现实秒
-    assert (deploy_two["cost_changes"], deploy_two["pre_delay"]) == (13, 2000)
-    assert "kills" not in deploy_two
+    assert actions(draft)[2] == {"type": "Deploy", "name": "冻河", "location": [2, 2], "direction": "Right"} | {
+        "pre_delay": 10500
+    }
+    assert draft["action_timing"][2]["timed"] and draft["action_timing"][2]["anchors"] == []
 
 
 def test_without_any_anchor_the_wait_is_all_pre_delay_from_the_previous_action():
     draft = compile_(observe([timed_deploy(30.0, "塔露拉", drag=29.5, available=20.0)]))
     assert actions(draft)[0]["pre_delay"] == 17500  # 对局开始 12 秒到拖卡 29.5 秒
-    assert "kills" not in actions(draft)[0] and "cost_changes" not in actions(draft)[0]
+    assert "kills" not in actions(draft)[0]
 
 
 def test_slow_motion_after_a_bullet_time_stretches_pre_delay():
     assert step_rates(["SpeedUp", "BulletTime", "Skill", "Deploy"]) == [1.0, 2.0, 0.2, 2.0]
     steps = [Step(10.0, 10.5, None), Step(15.5, 16.0, PREVIOUS)]
-    (_, timing) = plan(steps, 0.0, None, (), (), [2.0, 0.2])
+    (_, timing) = plan(steps, 0.0, None, (), [2.0, 0.2])
     # 条件是上一个动作结束（10.5 秒），5 游戏秒在约 1/5 速的慢放里是 25 现实秒
     assert (timing.timed, timing.delay, timing.pre_delay) == (True, 5.0, 25000)
 
 
-@pytest.mark.parametrize(
-    "costs",
-    [
-        [(0.0, 25), (1.0, 20), (2.0, 12), (3.0, 6), (3.5, 6), (4.0, 6)],
-        [(0.0, -10), (1.0, -8), (2.0, -5), (2.5, -5), (3.0, -5)],
-        [(0.0, -1), (1.0, 0), (1.5, 0), (2.0, 0)],
-    ],
-    ids=["跌到目标值不小于0", "负费用里涨", "目标值贴着0"],
-)
-def test_cost_anchor_that_maa_would_meet_at_once_is_not_written(costs):
-    # MAA 按目标值（基准 + cost_changes）的正负定方向：方向对不上的锚点一看就满足，不能写
-    assert cost_anchor(costs, 0.0, 5.0) is None
-
-
-def test_cost_anchor_in_the_direction_maa_waits_for_is_kept():
-    assert cost_anchor([(0.0, 5), (1.0, 8), (1.5, 8), (2.0, 8)], 0.0, 5.0).value == 3
-    assert cost_anchor([(0.0, 2), (1.0, -3), (1.5, -3), (2.0, -3)], 0.0, 5.0).value == -5
-
-
-def test_anchor_reached_before_the_previous_action_ended_is_not_used():
+def test_kills_reached_before_the_previous_action_ended_is_not_used():
     steps = [Step(10.0, 10.5, None), Step(20.0, 20.5, 12.0)]
-    (_, timing) = plan(steps, 0.0, None, ((9.0, 5), (10.2, 6)), ((10.0, 120), (10.6, 130)), [1.0, 1.0])
-    # 击杀数在 10.5 秒以前就到了 6；费用读数是三位数，不拿来当锚点
-    assert timing.anchors == () and timing.pre_delay == 9500
+    (_, timing) = plan(steps, 0.0, None, ((9.0, 5), (10.2, 6)), [1.0, 1.0])
+    # 击杀数在 10.5 秒以前就到了 6
+    assert timing.kills is None and timing.pre_delay == 9500
 
 
-@pytest.mark.parametrize(
-    ("kills", "costs", "fields"),
-    [
-        # 予愿安洁莉娜那样：击杀数 20 秒涨到 13 在前，费用 26 秒才涨到 +12：两个都写，pre_delay 从费用锚点算起
-        (((9.0, 10), (20.0, 13), (24.0, 13)), ((10.6, 5), (15.0, 8), (26.0, 17), (27.0, 17)), (13, 12)),
-        # 反过来：费用 18 秒先到 +5，击杀数 26 秒才涨到 13：pre_delay 从击杀数锚点算起
-        (((9.0, 10), (26.0, 13), (27.0, 13)), ((10.6, 5), (18.0, 10), (19.0, 10)), (13, 5)),
-    ],
-    ids=["击杀数在前", "费用在前"],
-)
-def test_timed_action_waits_on_both_kills_and_cost_then_pre_delay_from_the_later(kills, costs, fields):
-    # MAA 先等费用变化、再等击杀数，两个都满足才往下走：只写费用时，使用者清怪比作者慢会在击杀数不够时提前动手
-    steps = [Step(10.0, 10.5, None), Step(30.0, 30.5, 12.0)]
-    (_, timing) = plan(steps, 0.0, None, kills, costs, [1.0, 1.0])
-    assert timing.fields() == {"kills": fields[0], "cost_changes": fields[1], "pre_delay": 4000}
-    assert [a.time for a in timing.anchors] == sorted(a.time for a in timing.anchors)
+def test_timed_deploy_waits_on_kills_then_pre_delay_from_the_kills_even_when_cost_rose_later():
+    # 击杀数 22 秒涨到 5，费用 26 秒才又涨了 20：只写击杀数，pre_delay 从击杀数达到（22 秒）补到拿起卡（29.5 秒）
+    obs = replace(
+        observe([timed_deploy(30.0, "塔露拉", drag=29.5, available=20.0)]),
+        kills=((12.0, 0), (22.0, 5), (24.0, 5)),
+        costs=((12.0, 10), (26.0, 30), (27.0, 30)),
+    )
+    draft = compile_(obs)
+    assert actions(draft)[0] == {"type": "Deploy", "name": "塔露拉", "location": [1, 1], "direction": "Right"} | {
+        "kills": 5,
+        "pre_delay": 7500,
+    }
+    assert [(a["field"], a["value"]) for a in draft["action_timing"][0]["anchors"]] == [("kills", 5)]
 
 
 def tallulah_releases(*readies_and_selects):
@@ -392,9 +371,10 @@ def test_unsure_current_tile_is_pending_with_the_registered_tile_among_candidate
     assert [1, 1] in [c["value"] for c in item["candidates"]]
 
 
-def test_instant_deploy_carries_the_kills_at_its_execution_and_timed_deploy_is_unchanged():
+def test_instant_deploy_carries_the_kills_at_its_execution_and_timed_deploy_without_new_kills_is_pre_delay_only():
     # 塔露拉开局即时部署时击杀数是 0：不写；冻河的卡 29 秒可部署、29.5 秒拿起：即时，写那一刻的击杀数 5（28.6 秒的 9 是
-    # 一次误读，之后回落）；德克萨斯的卡 40 秒可部署、50 秒才拿起：择时照旧，击杀数在冻河之后没涨过，只有费用变化
+    # 一次误读，之后回落）；德克萨斯的卡 40 秒可部署、50 秒才拿起：择时，击杀数在冻河之后没涨过，费用涨过也不写，从冻河
+    # 部署结束（30 秒）起全部用 pre_delay
     deploys = [
         timed_deploy(14.0, "塔露拉", drag=13.5, available=13.0),
         timed_deploy(30.0, "冻河", drag=29.5, available=29.0, location=(2, 2)),
@@ -405,12 +385,11 @@ def test_instant_deploy_carries_the_kills_at_its_execution_and_timed_deploy_is_u
     draft = compile_(replace(observe(deploys), kills=kills, costs=costs))
     assert "kills" not in actions(draft)[0]
     assert actions(draft)[1]["kills"] == 5
-    assert not {"cost_changes", "pre_delay"} & set(actions(draft)[1])
+    assert "pre_delay" not in actions(draft)[1]
     timing = draft["action_timing"][1]
     assert timing["timed"] is False and [(a["field"], a["value"]) for a in timing["anchors"]] == [("kills", 5)]
     assert actions(draft)[2] == {"type": "Deploy", "name": "德克萨斯", "location": [3, 3], "direction": "Right"} | {
-        "cost_changes": 8,
-        "pre_delay": 5000,
+        "pre_delay": 20000
     }
 
 
@@ -456,7 +435,7 @@ def assert_no_dangling(draft):
 
 def stop_then_retreat(between=None, retreated=0):
     """塔露拉 14 秒部署，60.2 秒点开按 STOP，61.2 秒点开撤下第 retreated 次部署的单位，80 秒再部署塔露拉；
-    between 是 STOP 和撤退之间的部署。击杀数 58 秒涨到 20，费用 50 秒比部署后涨了 25。"""
+    between 是 STOP 和撤退之间的部署。击杀数 58 秒涨到 20，费用 50 秒比部署后涨了 25（不写费用条件）。"""
     deploys = [timed_deploy(14.0, "塔露拉", drag=13.5, available=13.0)]
     deploys.append(timed_deploy(20.0, "德克萨斯", drag=19.5, available=19.0, location=(2, 2)))
     if between is not None:
@@ -475,17 +454,11 @@ def stop_then_retreat(between=None, retreated=0):
 
 
 def test_stop_right_before_retreating_the_same_unit_is_written_as_the_retreat_only():
-    # 撤退本身就会结束技能：不写 STOP 的技能动作，STOP 的时机条件挪到撤退上（击杀数 20、费用变化 25，pre_delay 从
-    # 58 秒到点开按 STOP 的 60.2 秒）；再部署的塔露拉带部署那一刻的击杀数
+    # 撤退本身就会结束技能：不写 STOP 的技能动作，STOP 的时机条件挪到撤退上，只有击杀数 20 和 pre_delay（从 58 秒到
+    # 点开按 STOP 的 60.2 秒），费用涨过也不写；再部署的塔露拉带部署那一刻的击杀数
     draft = compile_(stop_then_retreat())
     assert [a["type"] for a in actions(draft)] == ["Deploy", "Deploy", "Retreat", "Deploy", "SkillDaemon"]
-    assert actions(draft)[2] == {
-        "type": "Retreat",
-        "name": "塔露拉",
-        "kills": 20,
-        "cost_changes": 25,
-        "pre_delay": 2200,
-    }
+    assert actions(draft)[2] == {"type": "Retreat", "name": "塔露拉", "kills": 20, "pre_delay": 2200}
     assert actions(draft)[3]["kills"] == 25
     assert draft["skill_stops"] == []
     assert draft["retreat_units"] == [{"retreat": "/actions/2", "unit": "/actions/0"}]
@@ -533,8 +506,8 @@ def test_kills_misread_for_a_frame_or_two_is_not_taken_for_the_floor():
 def test_kills_misread_for_a_frame_or_two_is_not_taken_for_a_timed_anchor(kills):
     # 110131 遥那样：择时动作的击杀数锚点也不取误读的 500、507
     steps = [Step(10.0, 10.5, None), Step(30.0, 30.5, 12.0)]
-    (_, timing) = plan(steps, 0.0, None, kills, (), [1.0, 1.0])
-    assert timing.timed and [(a.field, a.value, a.time) for a in timing.anchors] == [("kills", 6, 20.6)]
+    (_, timing) = plan(steps, 0.0, None, kills, [1.0, 1.0])
+    assert timing.timed and (timing.kills.value, timing.kills.time) == (6, 20.6)
 
 
 def test_instant_retreat_carries_no_kills_floor():

@@ -987,7 +987,7 @@ def _steps(timeline: list[_Item], obs: DeploymentObservation, stopped: dict[int,
 
 def _plan(timeline: list[_Item], steps: list[Step], obs: DeploymentObservation) -> list[Timing | None]:
     rates = step_rates([item[2]["type"] for item in timeline])
-    return plan(steps, obs.battle.start, obs.game_clock, obs.kills, obs.costs, rates)
+    return plan(steps, obs.battle.start, obs.game_clock, obs.kills, rates)
 
 
 def _timings(timeline: list[_Item], obs: DeploymentObservation) -> list[Timing | None]:
@@ -1077,10 +1077,9 @@ def _timing_json(
     pool = [*item[3], *(stop.evidence if stop is not None else ()), *(before[3] if before is not None else ())]
     moments = [when for when in (t.condition, start) if when is not None]
     picked = dict.fromkeys(min(pool, key=lambda e: abs(e.video_time - when)) for when in moments if pool)
-    anchors: list[AnchorJSON] = [
-        {"field": "kills" if a.field == "kills" else "cost_changes", "value": a.value, "time": _time(clock, a.time)}
-        for a in t.anchors
-    ]
+    anchors: list[AnchorJSON] = (
+        [{"field": "kills", "value": t.kills.value, "time": _time(clock, t.kills.time)}] if t.kills else []
+    )
     return {
         "condition": "bullet"
         if steps[k].slow
