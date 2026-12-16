@@ -637,7 +637,7 @@ def _difficulty_pending(b: _Builder, decision: DifficultyDecision) -> None:
 
 def _card_line(card: CardCost) -> str:
     """一张卡的费用和数据的比较，例如“塔露拉的卡 46 费，数据里 23 费（精二，潜能最多减 2 费），普通下应是 21–23 费，
-    差 23 费，突袭下应是 42–46 费，对得上”。"""
+    差 23 费，突袭下应是 42、44、46 费，对得上”。"""
     notes = [_ELITES[card.elite]] if card.elite is not None and card.elite < len(_ELITES) else []
     if card.potential:
         notes.append(f"潜能最多减 {card.potential} 费")

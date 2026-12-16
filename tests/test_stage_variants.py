@@ -13,8 +13,8 @@ from test_summon_flow import AnalyzedReader, AnalyzedVideo, fake_models, rejecte
 from maavideo2copilot.analyze import pipeline
 from maavideo2copilot.analyze.screen import Card, Reading, Screen
 from maavideo2copilot.draft.format import FIELD
-from maavideo2copilot.observation import Source
-from maavideo2copilot.resources import GAMEDATA, MAA, open_resources
+from maavideo2copilot.observation import Difficulty, Source
+from maavideo2copilot.resources import GAMEDATA, MAA, CostOptions, open_resources
 from maavideo2copilot.resources import upstream as up
 
 CODE, NAME = "12-15", "千疮百孔"
@@ -22,14 +22,17 @@ VARIANTS = ("easy_12-13", "main_12-13", "tough_12-13")
 OTHER = ("main_12-14", "12-16", "伤痕")  # 另一个代号的关卡
 
 
-def build(fake, stages, missing=(), other_map=(), template=None):
+def build(fake, stages, missing=(), other_map=(), template=None, runes=()):
     """stages：(关卡 id, 代号, 关卡名)。missing 里的关卡在游戏数据里没有单关文件；other_map 里的关卡地图和别的不同。
-    template 是关卡标志模板，默认是随机花纹（合成画面上找不到它）。"""
+    template 是关卡标志模板，默认是随机花纹（合成画面上找不到它）。突袭关（id 以 #f# 结尾）和普通关共用单关文件；
+    runes 写进单关文件。"""
     maa = maa_files("v1")
     index = json.loads(maa[up.STAGE_INDEX])
     gamedata = gamedata_files("v1")
+    level = json.loads(gamedata[LEVEL_FILE])
+    level["runes"] = list(runes)
     for stage_id, code, name in stages:
-        level_id = f"obt/main/level_{stage_id}"
+        level_id = f"obt/main/level_{stage_id.removesuffix('#f#')}"
         filename = f"{stage_id}-{level_id.replace('/', '-')}.json"
         index[stage_id] = {
             "stageId": stage_id,
@@ -44,7 +47,7 @@ def build(fake, stages, missing=(), other_map=(), template=None):
             up.TILE_DIR + (RAID_STAGE_FILE if stage_id in other_map else NORMAL_STAGE_FILE)
         ]
         if stage_id not in missing:
-            gamedata[up.LEVEL_DIR + level_id + ".json"] = gamedata[LEVEL_FILE]
+            gamedata[up.LEVEL_DIR + level_id + ".json"] = json.dumps(level, ensure_ascii=False).encode()
     maa[up.STAGE_INDEX] = json.dumps(index, ensure_ascii=False).encode()
     if template is None:
         template = np.random.default_rng(0).integers(0, 256, (48, 54, 3), dtype=np.uint8)
@@ -190,3 +193,52 @@ def test_story_variant_finalizes_without_its_stage_level_file(res, tmp_path, mon
     # 剧情关没有单关文件，核对不了待部署区的关卡装置：部署障碍物按问题报告并写明原因，定稿不报错退出
     (issue,) = rejected(draft)
     assert "障碍物" in issue and "游戏数据里没有关卡 easy_12-13 的单关文件，核对不了本关的关卡装置" in issue
+
+
+# 没拍到开战前画面的一关（VariantReader 只有开场标题、战斗和结算画面）
+SINGLE = ("x_01", "X-1", "试验场")
+RAID = ("x_01#f#", "X-1", "试验场")
+
+
+def single(fake, tmp_path, monkeypatch, stages, runes=()):
+    res = build(fake, stages, runes=runes)
+    reader = VariantReader(lambda i: SINGLE[1:], settled_code=SINGLE[1])
+    return analyze(res, tmp_path, monkeypatch, reader=reader)
+
+
+def test_unseen_difficulty_of_a_stage_without_a_raid_version_is_normal_and_not_asked(fake, tmp_path, monkeypatch):
+    # 关卡总表里没有 x_01#f#：定稿不接受这一关选突袭，按数据约束直接写普通
+    draft = single(fake, tmp_path, monkeypatch, [SINGLE])
+    assert draft["copilot"]["stage_name"] == "x_01"
+    assert not [p for p in draft["pending"] if p["pointer"] == "/difficulty"]
+    assert draft["copilot"]["difficulty"] == 1
+    assert draft["difficulty_basis"] == {"note": "没有拍到本关的开战前画面，本关没有突袭版本，按普通", "evidence": []}
+
+
+def test_unseen_difficulty_of_a_stage_with_a_raid_version_is_asked(fake, tmp_path, monkeypatch):
+    draft = single(fake, tmp_path, monkeypatch, [SINGLE, RAID])
+    (item,) = [p for p in draft["pending"] if p["pointer"] == "/difficulty"]
+    assert [c["value"] for c in item["candidates"]] == [1, 2]
+    assert draft["copilot"]["difficulty"] == 1
+
+
+def test_game_clock_uses_the_cost_options_of_the_first_difficulty_candidate(fake, tmp_path, monkeypatch):
+    # 突袭下回费快一倍（只对突袭生效的 rune）。卡片费用让突袭排在前面时，游戏时钟按突袭的费用参数核对，不是两种难度
+    # 合起来说不准的参数
+    recovery = {
+        "key": "global_cost_recovery_mul",
+        "difficultyMask": "FOUR_STAR",
+        "blackboard": [{"key": "scale", "value": 2.0}],
+    }
+    seen = []
+    real = pipeline.cost_steps
+
+    def spy(costs, base, options, spans):
+        seen.append(options)
+        return real(costs, base, options, spans)
+
+    monkeypatch.setattr(pipeline, "rank_difficulties", lambda cards: (Difficulty.RAID, Difficulty.NORMAL))
+    monkeypatch.setattr(pipeline, "cost_steps", spy)
+    draft = single(fake, tmp_path, monkeypatch, [SINGLE, RAID], runes=[recovery])
+    assert draft["copilot"]["difficulty"] == 2
+    assert seen == [CostOptions(10, 99, 0.5)]

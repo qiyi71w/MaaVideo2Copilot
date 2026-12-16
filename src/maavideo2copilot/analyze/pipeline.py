@@ -457,11 +457,14 @@ def judge_difficulty(
     return Difficulty.NORMAL, DifficultyBasis.NORMAL_PRE_BATTLE, last
 
 
-def difficulty_pending(
-    resources: Resources, level: StageLevel, deployments: Sequence[DeployEvent]
+def unseen_difficulty(
+    resources: Resources, stage_id: str, level: StageLevel, deployments: Sequence[DeployEvent]
 ) -> DifficultyDecision:
-    """没拍到本关开战前画面时的难度：列为待确认项，候选是普通和突袭，按待部署区卡片费用和数据的比较排先后（见
-    analyze.difficulty），草稿先填排在前面的。"""
+    """没拍到本关开战前画面时的难度。stage_id 是草稿写的关卡。本关没有突袭版本（关卡总表里没有 stage_id#f#）时按数据
+    约束写普通，不列待确认项：定稿不接受没有突袭版本的关卡选突袭。有突袭版本时列为待确认项，候选是普通和突袭，按待
+    部署区卡片费用和数据的比较排先后（见 analyze.difficulty），草稿先填排在前面的。"""
+    if not resources.find_stages(stage_id.removesuffix(_RAID_SUFFIX) + _RAID_SUFFIX):
+        return DifficultyDecision(Difficulty.NORMAL, DifficultyBasis.NO_RAID_VERSION)
     cards = card_costs(resources, level, deployments)
     order = rank_difficulties(cards)
     return DifficultyDecision(order[0], DifficultyBasis.NO_PRE_BATTLE, (), order, tuple(cards))
@@ -613,9 +616,12 @@ def analyze(
     deployments, selects, skill_events = found.deployments, found.selects, found.skill_events
     unread, retreats, departures = found.unread, found.retreats, found.departures
     if level is None:
-        decision = difficulty_pending(resources, stage.level, deployments)
-        shown = "、".join(f"{c.name} {c.seen} 费" for c in decision.cards) or "没有"
-        _progress(f"难度：没拍到本关的开战前画面，列为待确认项；比较过的卡片费用：{shown}")
+        decision = unseen_difficulty(resources, top, stage.level, deployments)
+        if decision.candidates:
+            shown = "、".join(f"{c.name} {c.seen} 费" for c in decision.cards) or "没有"
+            _progress(f"难度：没拍到本关的开战前画面，列为待确认项；比较过的卡片费用：{shown}")
+        else:
+            _progress("难度：没拍到本关的开战前画面，本关没有突袭版本，写普通")
     else:
         decision = DifficultyDecision(level, basis, difficulty_evidence)
     unsettled = moves.unsettled

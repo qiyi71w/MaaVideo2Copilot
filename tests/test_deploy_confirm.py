@@ -199,6 +199,8 @@ def test_card_count_down_confirms_a_deploy_the_detector_missed(res, tmp_path):
     assert Flag.UNCONFIRMED not in event.flags
     cards = next(e for e in event.evidence if e.image == "deploy-01-cards.jpg")
     assert "×10 → ×9" in cards.note and (tmp_path / cards.image).is_file()
+    # 拖下去的那张卡记在部署事件上：拖卡前卡上的费用，证据是同一张前后对比图（没拍到开战前画面时比较难度用）
+    assert event.card is not None and event.card.cost == 5 and event.card.evidence == cards
 
 
 def test_remaining_count_down_confirms_a_deploy(res, tmp_path):

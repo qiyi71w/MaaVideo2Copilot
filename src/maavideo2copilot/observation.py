@@ -37,6 +37,7 @@ class DifficultyBasis(StrEnum):
     RAID_BUTTON = "拍到了“开始突袭”的画面"
     NORMAL_PRE_BATTLE = "拍到了普通的开战前画面"
     NO_PRE_BATTLE = "没有拍到本关的开战前画面，难度列为待确认项"
+    NO_RAID_VERSION = "没有拍到本关的开战前画面，本关没有突袭版本，按普通"
     ARGUMENT = "由参数 --difficulty 指定"
 
 

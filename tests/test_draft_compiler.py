@@ -383,7 +383,7 @@ def card(name, seen, data, normal, raid, *, elite=2, potential=2) -> CardCost:
     )
 
 
-TALULAH_RAID = card("塔露拉", 46, (23,), range(21, 24), range(42, 47))
+TALULAH_RAID = card("塔露拉", 46, (23,), range(21, 24), (42, 44, 46))
 ANGELINA = card("予愿安洁莉娜", 18, (18,), range(17, 19), range(17, 19), potential=1)
 
 
@@ -400,7 +400,10 @@ def test_unseen_difficulty_is_pending_with_raid_first_when_cards_say_so():
     assert all(c["confidence"] is None for c in item["candidates"])
     assert "没有拍到本关的开战前画面" in item["reason"] and "另一种模式下打" in item["reason"]
     assert "突袭排在前面" in item["reason"]
-    assert "塔露拉的卡 46 费，数据里 23 费（精二，潜能最多减 2 费），普通下应是 21–23 费，差 23 费" in item["reason"]
+    assert (
+        "塔露拉的卡 46 费，数据里 23 费（精二，潜能最多减 2 费），普通下应是 21–23 费，差 23 费，"
+        "突袭下应是 42、44、46 费，对得上" in item["reason"]
+    )
     assert "予愿安洁莉娜" not in item["reason"]  # 两种难度下都对得上的卡不提
     assert [e["image"] for e in item["evidence"]] == ["塔露拉-cards.jpg"]
     assert draft["difficulty_basis"] == {"note": "没有拍到本关的开战前画面，难度列为待确认项", "evidence": []}
@@ -411,7 +414,7 @@ def test_unseen_difficulty_is_pending_with_raid_first_when_cards_say_so():
     [
         ((), "没有读到能和游戏数据比较的卡片费用，普通排在前面"),
         ((ANGELINA,), "读到的卡片费用在普通和突袭下都一样，看不出难度，普通排在前面"),
-        ((card("塔露拉", 22, (23,), range(21, 24), range(42, 47)),), "待部署区的卡片费用更像普通，普通排在前面"),
+        ((card("塔露拉", 22, (23,), range(21, 24), (42, 44, 46)),), "待部署区的卡片费用更像普通，普通排在前面"),
     ],
     ids=["no-cards", "same-both", "fits-normal"],
 )
