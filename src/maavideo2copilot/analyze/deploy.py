@@ -1492,14 +1492,14 @@ class DeployFinder:
         return result
 
     def position(
-        self, samples: Sequence[Sample], events: Sequence[DeployEvent], d: int, when: float, name: str
+        self, samples: Sequence[Sample], events: Sequence[DeployEvent], d: int, when: float, name: str | None
     ) -> tuple[tuple[Candidate[Tile], ...], tuple[Evidence, ...]] | None:
         """第 d 次部署的单位在 when（按名字的技能、撤退动作开始）以前所在的格子：看 when 以前 _POSITION_LOOK 秒内最后
         几张（_POSITION_FRAMES）常规机位画面上的检测框。部署格在一半以上的画面上框到单位：还在部署格。否则看别的格子：
         至少两张画面框到、又不是这时场上别的单位的部署格，只有一个这样的格子时就是它；不止一个时给出这几个和部署格作为
         候选，由草稿列为待确认项。按格心区域哪里都没框到时，再看对不上任何格子的框（飞在空中的单位画得偏）按框的中心
         最近的格子，给出这些格子和部署格作为候选（待确认）。画面不够（不到两张、视角拿不准）或者哪里都没框到（检测框
-        常常框不到起飞的单位）时看不出，为 None。name 是证据图的文件名。"""
+        常常框不到起飞的单位）时看不出，为 None。name 是证据图的文件名；为 None 时不存图，证据为空。"""
         event = events[d]
         if not event.location:
             return None
@@ -1549,6 +1549,8 @@ class DeployFinder:
             note = f"{away}，框偏离格心区域（可能飞在空中），按框的中心对到最近的格子，突出这一格"
         else:
             return None
+        if name is None:
+            return location, ()
         i, frame, boxes, geo = last
         top = location[0].value
         img = evidence.draw_grid(frame, geo.normal, geo.tiles, top, [c.value for c in location[1:]], boxes=boxes)

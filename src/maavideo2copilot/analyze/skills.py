@@ -21,6 +21,9 @@
   - 接连读到深色标记（见 active_onsets）、前后又没有已经算上的释放：就绪标记和点开都落在扫描帧之间，也算一次释放。
     哪些深色标记段算释放先看游戏数据的技能机制（见 mechanics）：技力回不满时不可能又放了一次，会自己再次生效的技能
     （过载、替身干员）在上一次的持续时间里再出现的不算，段长和持续时间对得上的算；说不准时按画面上的就绪读数。
+  - 没读到就绪标记、点开后也看不到直接后果的点选，按技能机制技能早该又好了（离上一次读到就绪、确定的释放、深色标记
+    持续得够长的拿不准的释放或部署，超过最长持续时间加最慢回满）的，就绪标记没读到不说明技能没好（标记没画出来、
+    或者读不出）：看不出放没放，按放了算、要核对（ReleaseBasis.UNSEEN，见 overdue）。
   - 撤退的点选、单位离场时标记消失都不算释放。撤退和被打倒时“剩余可放置角色”加 1，读得出时按它判断单位还在
     不在（技能特效可能让检测框一时框不到单位），读不出时看检测框（见 DeployFinder.left_after、stays）。
   - 中间只有读不到的帧、没读到标记不在的两段就绪是同一段：标记没有被看到消失过。
@@ -358,6 +361,57 @@ def _too_soon(gap: float, mech: Mechanics) -> bool:
     return mech.recharge is not None and gap < mech.duration[0] + mech.recharge[0] - _MECHANICS_SLACK
 
 
+def overdue(
+    readings: Sequence[Reading],
+    select: UnitSelect,
+    deployed: float,
+    released: Sequence[float],
+    mech: Mechanics | None,
+    game: Callable[[float], float] = lambda t: t,
+    effects: Sequence[float] = (),
+) -> bool:
+    """点开这名单位时，按技能机制技能早该又好了，就绪标记却很久没读到：从上一次读到就绪、上一次确定的释放（released）、
+    上一次看得出技能真的生效过的拿不准的释放（effects 是拿不准的释放和深色标记段的开始时刻，从那里起的深色标记要
+    持续到最短持续时间减 _MECHANICS_SLACK；只闪一两次的不算，那可能根本没放）或者部署（deployed）起，到点开已经超过
+    技能最迟回满的游戏秒数（放过以后按最长持续时间加最慢回满，部署以后只算最慢回满）再加 _MECHANICS_SLACK。这时没读到
+    就绪标记不能说明技能没好（标记没画出来、或者读不出），点开后看不到直接后果也就看不出放没放。机制说不准（技力不随
+    时间回复、持续时间不定）时为 False。"""
+    if mech is None or mech.recharge is None:
+        return False
+    lasted = [
+        t
+        for t in effects
+        if t < select.start
+        and (mech.duration is None or _lasted(readings, t, mech.duration[0] - _MECHANICS_SLACK, game))
+    ]
+    seen = [t for t, c in readings if c == READY and t < select.start] + [t for t in released if t < select.start]
+    seen += lasted
+    if seen and max(seen) >= deployed:
+        if mech.duration is None:
+            return False
+        since, longest = max(seen), mech.duration[1] + mech.recharge[1]
+    else:
+        since, longest = deployed, mech.recharge[1]
+    return game(select.start) - game(since) > longest + _MECHANICS_SLACK
+
+
+def _lasted(readings: Sequence[Reading], start: float, least: float, game: Callable[[float], float]) -> bool:
+    """start 起 _ACTIVE_WITHIN 秒内开始的一段深色标记（相隔不超过 _ACTIVE_GAP 秒、中间没有就绪）持续到 least 游戏秒
+    以上：技能真的生效过。"""
+    first = last = None
+    for t, c in readings:
+        if t < start or (first is None and t > start + _ACTIVE_WITHIN):
+            continue
+        if c == READY and first is not None:
+            break
+        if c == ACTIVE:
+            if last is not None and t - last > _ACTIVE_GAP:
+                break
+            first = t if first is None else first
+            last = t
+    return first is not None and game(last) - game(first) >= least
+
+
 def _manual(
     events: list[SkillEvent],
     d: int,
@@ -458,7 +512,8 @@ def skill_events(
                 add(span, span.end if stays else None, ReleaseBasis.VANISHED, unsure=True, items=items)
         # 不在任何一段就绪里的点选（没读到就绪标记，例如标记被挡住、或者整段落在扫描帧之间）：给费技能点开后费用
         # 跳升，或者点开以后开始一段看得出是放了技能的深色标记（见 active_onsets），算一次释放。离已经算上的释放
-        # 不到 _ACTIVE_WITHIN 秒的是同一次（同一次点开被读成前后两次点选）
+        # 不到 _ACTIVE_WITHIN 秒的是同一次（同一次点开被读成前后两次点选）。都没有、但技能早该又好了却很久没读到
+        # 就绪标记的（见 overdue），看不出放没放
         mech = mechanics(event)
         onsets = active_onsets(rs, mech, game) if manual else []
         done = [e.released for e in events if e.deploy == d and e.released is not None]
@@ -471,6 +526,16 @@ def skill_events(
                 # 点开以后开始一段深色标记，但点开以前没读到就绪：没看到按技能的直接后果（标记消失、费用跳升），
                 # 也可能只是点开看了看、技能自己生效。按放了算，要核对
                 add(None, s.end, ReleaseBasis.ACTIVE, k, True, s.evidence)
+            elif overdue(
+                rs,
+                s,
+                event.video_time,
+                [e.released for e in events if e.deploy == d and e.released is not None and not e.unsure],
+                mech,
+                game,
+                [*onsets, *(e.released for e in events if e.deploy == d and e.unsure and e.released is not None)],
+            ):
+                add(None, s.end, ReleaseBasis.UNSEEN, k, True, s.evidence)
             else:
                 continue
             done.append(s.end)

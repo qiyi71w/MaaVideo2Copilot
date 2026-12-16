@@ -316,9 +316,9 @@ def _timing(timing: ActionTimingJSON | None, action: Any) -> tuple[str, set[str]
         return f'<p class="timing-line">{line}</p>{unsure}', set()
     if not timing.get("timed"):
         return f'<p class="timing-line">即时：{_e(condition)}后 {_e(waited)}执行，不加条件</p>{unsure}', set()
-    anchor = timing.get("anchor")
+    anchors = [a for a in timing.get("anchors") or () if isinstance(a, dict)]
     wait = []
-    if isinstance(anchor, dict):
+    for anchor in anchors:
         reached = anchor.get("time")
         at = (
             f'（游戏时钟 <span class="time">{_e(clock(reached["game_time"]))}</span> 达成）'
@@ -329,7 +329,7 @@ def _timing(timing: ActionTimingJSON | None, action: Any) -> tuple[str, set[str]
         wait.append(f"<code>{_e(anchor.get('field'))}</code> {_e(text)}{at}")
     pre_delay = action.get("pre_delay") if isinstance(action, dict) else None
     if _number(pre_delay):
-        since = "达成后" if wait else "从上一个动作结束算起，"
+        since = ("都达成后" if len(wait) > 1 else "达成后") if wait else "从上一个动作结束算起，"
         wait.append(f"{since}再等 <code>pre_delay</code> {_e(pre_delay)} 毫秒")
     conditions = "，".join(wait) or '<span class="quiet">没有</span>'
     rows = [
