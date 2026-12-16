@@ -873,6 +873,29 @@ def test_skill_that_reactivates_by_itself_is_not_another_release():
     assert active_onsets(later, again) == [28.0, 72.0]  # 过了持续时间，又是作者放的
 
 
+def test_select_long_after_the_skill_must_have_recharged_without_a_marker_is_asked():
+    # 电弧那样：28 秒点开放了技能，之后头顶一直没读到就绪标记（画面上没有标记），但持续 25 秒、技力最慢 40 秒，
+    # 最迟 65 游戏秒以后技能一定又好了。之后很久才点开她、点开后也看不到直接后果：看不出放没放，按放了算、要核对
+    lasting = (SkillInfo(2, SkillTrigger.MANUAL, duration=(25.0, 25.0), recharge=(12.5, 40.0)),)
+    rs = readings(idle(20.0, 24.0), steady(24.0, 28.0), idle(28.4, 150.0))
+    selects = [select_at(27.5, 28.0), select_at(60.0, 60.4), select_at(120.0, 120.4)]
+    events = skill_events([operator(lasting)], selects, {0: rs})
+    # 60 秒那次离上一次释放 32 游戏秒，技能还可能没好，没有标记不说明什么：只是点开看了看
+    assert [(e.released, e.select, e.unsure, e.basis) for e in events] == [
+        (28.0, 0, False, ReleaseBasis.SELECT),
+        (120.4, 2, True, ReleaseBasis.UNSEEN),
+    ]
+    draft = compiled([operator(lasting)], selects, events)
+    (item,) = items_at(draft, "/opers/0/skill_usage")
+    assert "很久没读到" in item["reason"]
+    # 按游戏秒量：同样的视频时间、2 倍速时只过了一半，还不够久
+    halved = skill_events([operator(lasting)], selects, {0: rs}, game=lambda t: t / 2)
+    assert [e.released for e in halved] == [28.0]
+    # 技能机制说不准（持续时间不定、例如弹药技能）时不推断
+    ammo = (SkillInfo(2, SkillTrigger.MANUAL, recharge=(12.5, 40.0)),)
+    assert [e.released for e in skill_events([operator(ammo)], selects, {0: rs})] == [28.0]
+
+
 def test_pressing_stop_while_the_skill_lasts_is_an_early_stop_not_a_release():
     # 28 秒放的技能，36 秒点开按 STOP，面板消失以后技能就结束了
     rs = readings(idle(20.0, 24.0), steady(24.0, 28.0), steady(28.0, 36.0, ACTIVE), idle(36.4, 50.0))

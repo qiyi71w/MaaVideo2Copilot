@@ -362,6 +362,9 @@ class ReleaseBasis(StrEnum):
     ACTIVE = "active"
     COST = "cost"  # 会直接给费用的技能，点开这名单位以后费用随即跳升
     VANISHED = "vanished"  # 就绪标记消失，没有看到点开或生效的画面：只是可能放了，要核对
+    # 点开这名单位时，按技能机制技能早该又好了，就绪标记却很久没读到（画面上没有标记、或者读不出），点开后也看不到
+    # 按技能的直接后果：看不出放没放，按放了算，要核对
+    UNSEEN = "unseen"
 
 
 @dataclass(frozen=True)

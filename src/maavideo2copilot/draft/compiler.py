@@ -148,6 +148,10 @@ SKILL_SELECT_ACTIVE_REASON = (
     "点开过这名干员、之后头顶开始一段技能生效的标记，但点开以前没读到就绪标记，没看到按技能的直接后果：按放了一次算，"
     "也可能只是点开看了看、技能自己生效了"
 )
+SKILL_UNSEEN_REASON = (
+    "点开过这名干员，按技能机制技能早该又好了，头顶却很久没读到就绪标记，点开后也没看到按技能的直接后果：看不出那次"
+    "放没放技能，按放了一次算"
+)
 CUT_REASON = (
     "这里可能剪掉了一段视频，可能少了动作；技能和召唤物爆炸也会这样，工具还分不出来。对照前后画面和视频："
     '没有漏掉动作时选 "none_missing"；漏掉了动作时，把它们按作业里动作的写法依次写进这一项的 actions，再选 "inserted"'
@@ -529,6 +533,7 @@ def compile_draft(
                     if any(e.unsure and e.basis == ReleaseBasis.ACTIVE and e.select is not None for e in manual)
                     else []
                 ),
+                *([SKILL_UNSEEN_REASON] if any(e.basis == ReleaseBasis.UNSEEN for e in manual) else []),
             ]
         )
         quiet = not released and not doubts and _skill_free(event, unsure_at, position, thresholds)
@@ -684,6 +689,8 @@ def _unsure_release_reason(e: SkillEvent) -> str:
         return SKILL_VANISHED_REASON
     if e.basis == ReleaseBasis.ACTIVE:
         return SKILL_SELECT_ACTIVE_REASON if e.select is not None else SKILL_ACTIVE_REASON
+    if e.basis == ReleaseBasis.UNSEEN:
+        return SKILL_UNSEEN_REASON
     return SKILL_UNSURE_REASON
 
 
@@ -1015,6 +1022,11 @@ def _skill_message(event: SkillEvent) -> str:
         )
     if event.unsure and event.basis == ReleaseBasis.ACTIVE:
         return f"可能放了技能：头顶换成技能生效的标记，但逐帧补看也没找到点开这名单位，也可能是技能自己又生效了{cost}"
+    if event.basis == ReleaseBasis.UNSEEN:
+        return (
+            "可能放了技能：点开了这名单位，按技能机制技能早该又好了，头顶却很久没读到就绪标记，点开后也没看到按技能的"
+            f"直接后果，要核对{cost}"
+        )
     if event.unsure:
         return f"点开这名单位时技能是就绪的，之后就绪标记还在（技能还有充能），看不出放没放技能{cost}"
     if event.basis == ReleaseBasis.COST:
