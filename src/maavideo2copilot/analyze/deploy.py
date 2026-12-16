@@ -131,7 +131,7 @@ _SELECT_CLOSE = 0.8
 _STOP_FRAMES = 3  # 一次点选最多在几帧面板上找技能按钮的 STOP
 # 面板开着超过这么久（视频秒）才找技能按钮什么时候显示 READY：更短的点选不会在慢放里等过子弹时间的界线（后期加速到
 # 3 倍以内的视频也一样）
-_READY_LOOK = 0.5
+READY_LOOK = 0.5
 _SEEN_SPAN = 20.0  # 部署的格子拿不准时，往后最多看多长时间的检测框（秒）
 _SEEN_FRAMES = 8  # 往后看的检测框最多取几张画面
 # 放下以后过这么久开始看头顶的就绪标记（秒），跳过费用骤降那一帧：放下时就已就绪的技能（初始技力不低于技力消耗）
@@ -1344,7 +1344,7 @@ class DeployFinder:
             self.reader.skill_stop(f, u.center if (u := find_direction_ui(f)) is not None else None)
             for _, f in middle[:_STOP_FRAMES]
         )
-        ready = self._panel_ready(indices) if self.video.time(indices[-1]) - when > _READY_LOOK else None
+        ready = self._panel_ready(indices) if self.video.time(indices[-1]) - when > READY_LOOK else None
         note = f"点开场上单位：信息面板上的名字{shown(text.name)}，技能名{shown(text.skill)}"
         if where is not None:
             note += f"，这名单位部署在格子 [{where[0]}, {where[1]}]"

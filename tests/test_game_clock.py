@@ -328,8 +328,11 @@ def select(start: float, end: float, d: int | None, name: str = "桃金娘") -> 
     return UnitSelect(start, end, d, (Candidate(name, 0.99),), (), None, seen(start))
 
 
-def spans(deploys=(), selects=(), skills=(), retreats=(), departures=(), unread=(), devices=frozenset(), end=200.0):
-    return gc.source_spans(deploys, selects, skills, retreats, departures, unread, devices, end)
+def spans(
+    deploys=(), selects=(), skills=(), retreats=(), departures=(), unread=(), devices=frozenset(), end=200.0, game=None
+):
+    game = game or gc.game_clock(frames((end, Pace.RUN, 1), start=0.0))
+    return gc.source_spans(deploys, selects, skills, retreats, departures, unread, devices, end, game)
 
 
 def sources_at(steps: list[gc.CostStep], t: float) -> frozenset[CostSource]:
@@ -374,6 +377,98 @@ def test_unread_ready_marker_of_a_manual_cost_skill_counts_for_the_whole_time_on
     run = frames((60.0, Pace.RUN, 1))
     steps = gc.cost_steps(readings(run), gc.game_clock(run), OPTIONS, spans([myrtle], unread=[0]))
     assert CostSource.SKILL in sources_at(steps, 50.0)
+
+
+# 桃金娘一技能：8 秒里逐渐回复 14 点费用
+SUPPORT = SkillInfo(1, SkillTrigger.MANUAL, gives_cost=True, duration=(8.0, 8.0))
+
+
+def support_costs(run, released: float) -> list[tuple[float, int]]:
+    """released 起放了桃金娘一技能时每一帧读到的费用（1 倍速）。"""
+    return readings(run, extra=lambda t: min(14, max(0, math.floor((t - released) * 14 / 8))))
+
+
+def test_select_that_may_have_released_a_cost_skill_unrecognized_is_left_out_of_the_check():
+    """点开桃金娘放了一技能，技能识别没把这次点选认成释放，也没有没放的直接证据：从点开到技能最长的持续时间结束算
+    给费技能状态不明。不排除的话，回费变快的那一段会被当成中途变速，而且测不出比例，整局不受支持。"""
+    run = frames((80.0, Pace.RUN, 1))
+    game = gc.game_clock(run)
+    released = 30.0
+    costs = support_costs(run, released)
+    assert check(run, costs).problem is not None  # 不排除就会误判
+    found = spans([deploy(11.0, skills=[SUPPORT])], [select(released - 0.4, released, 0)], game=game)
+    steps = gc.cost_steps(costs, game, OPTIONS, found)
+    assert CostSource.UNSURE_SKILL in sources_at(steps, 37.0)
+    assert sources_at(steps, 39.0) == {CostSource.REGEN}
+    result = gc.check_clock(steps, game, OPTIONS, run[0].time, run[-1].time)
+    assert single(result) and result.ratio == pytest.approx(1.0, abs=0.03)
+
+
+def test_select_with_direct_evidence_of_no_release_is_not_an_unsure_cost_skill():
+    """点开带给费技能的单位，有没放的直接证据时不算给费技能状态不明：技能按钮显示 STOP（技能正在持续）、面板开得够久
+    却没读到 READY（没就绪）、就绪标记从点开以前一直亮到面板关上以后；撤退的点选、已经认成释放的点选也不算。不给费的
+    技能不算。"""
+    myrtle = deploy(11.0, skills=[SUPPORT])
+    short = select(29.6, 30.0, 0)
+    assert any(s.source == CostSource.UNSURE_SKILL for s in spans([myrtle], [short]))
+    stopped = UnitSelect(29.6, 30.0, 0, short.name, (), None, short.evidence, stop=True)
+    looked = select(29.0, 30.0, 0)
+    lit = SkillEvent(0, SkillTrigger.MANUAL, 25.0, 40.0, None, True)
+    retreat = Retreat(30.0, 0, 0, (Candidate((3, 3), 0.99),), 6, 6, seen(30.0))
+    released = SkillEvent(0, SkillTrigger.MANUAL, 25.0, 30.2, 30.0, True, 0)
+    quiet = deploy(11.0, skills=[SkillInfo(1, SkillTrigger.MANUAL, duration=(8.0, 8.0))])
+    cases = [
+        spans([myrtle], [stopped]),
+        spans([myrtle], [looked]),
+        spans([myrtle], [short], [lit]),
+        spans([myrtle], [short], retreats=[retreat]),
+        spans([myrtle], [short], [released]),
+        spans([quiet], [short]),
+    ]
+    for found in cases:
+        assert all(s.source != CostSource.UNSURE_SKILL for s in found)
+    # 面板开得够久、读到了 READY：就绪了，可能放了
+    ready = UnitSelect(29.0, 30.0, 0, short.name, (), None, short.evidence, ready=29.0)
+    assert any(s.source == CostSource.UNSURE_SKILL for s in spans([myrtle], [ready]))
+
+
+def test_real_speed_change_without_a_cost_skill_on_the_field_is_still_split():
+    """真的中途变速，场上点开的单位不带给费技能：照常分段，分界和各段比例都和不看点选时一样。"""
+    run = frames((50.0, Pace.RUN, 1), (30.0, Pace.RUN, 2), (40.0, Pace.RUN, 2))
+    game = gc.game_clock(run)
+    costs = readings(run, factor=lambda t: 1.0 if t < 60.0 else 1.6)
+    quiet = deploy(15.0, "能天使", [SkillInfo(2, SkillTrigger.MANUAL, duration=(15.0, 15.0))])
+    found = spans([quiet], [select(59.6, 60.0, 0, "能天使")], game=game, end=run[-1].time)
+    result = gc.check_clock(gc.cost_steps(costs, game, OPTIONS, found), game, OPTIONS, run[0].time, run[-1].time)
+    plain = gc.check_clock(
+        gc.cost_steps(costs, game, OPTIONS, spans([quiet], game=game, end=run[-1].time)),
+        game,
+        OPTIONS,
+        run[0].time,
+        run[-1].time,
+    )
+    assert result.problem is None and len(result.segments) == 2
+    assert result.segments == plain.segments and result.windows == plain.windows
+
+
+def test_cost_skill_release_with_direct_evidence_keeps_the_skill_source():
+    """给费技能有直接证据放了（点开以后就绪标记消失）：照旧从释放前 1 秒算技能给费，到这名单位下一次就绪；不另算给费
+    技能状态不明，核对的结果不变。"""
+    run = frames((80.0, Pace.RUN, 1))
+    game = gc.game_clock(run)
+    released = 30.0
+    myrtle = deploy(11.0, skills=[SUPPORT])
+    events = [
+        SkillEvent(0, SkillTrigger.MANUAL, 25.0, 30.2, released, True, 0),
+        SkillEvent(0, SkillTrigger.MANUAL, 60.0, None, None, True),
+    ]
+    found = spans([myrtle], [select(released - 0.4, released, 0)], events, game=game, end=run[-1].time)
+    assert [s for s in found if s.source != CostSource.DEPLOY] == [
+        gc.SourceSpan(released - 1.0, 60.0, CostSource.SKILL)
+    ]
+    steps = gc.cost_steps(support_costs(run, released), game, OPTIONS, found)
+    result = gc.check_clock(steps, game, OPTIONS, run[0].time, run[-1].time)
+    assert single(result) and result.ratio == pytest.approx(1.0, abs=0.03)
 
 
 def test_operator_retreat_refund_and_deploy_are_sources_but_summon_retreat_is_not():

@@ -7,9 +7,10 @@
   各状态下游戏时钟相对视频时间的比例（RUN_RATES、SLOW_RATES）在样本上用自然回费实测。
 - 费用来源（见 CostSource、source_spans、cost_steps）：相邻两次费用读数之间，哪些来源可能改变了费用。自然回费按关卡的
   回费速度（单关文件 options 的 costIncreaseTime，见 resources.CostOptions）和游戏时钟算；其余来源按已经识别出的事件
-  划出时间段：部署、会直接给费用的技能（自动触发的整段在场时间都算）、干员撤退的返还、点开技能或天赋提到费用的关卡
-  装置（关卡机制）。费用到了上限时自然回费停住。只有自然回费的一步（CostStep.natural）才拿来核对游戏时钟；查不到来源的
-  费用变化（例如读到费用跳涨、却没有任何来源）不参加核对，交给跳剪的弱依据判断。
+  划出时间段：部署、会直接给费用的技能（自动触发的整段在场时间都算）、点开过带给费技能的单位却认不出放没放（给费技能
+  状态不明）、干员撤退的返还、点开技能或天赋提到费用的关卡装置（关卡机制）。费用到了上限时自然回费停住。只有自然回费
+  的一步（CostStep.natural）才拿来核对游戏时钟；查不到来源的费用变化（例如读到费用跳涨、却没有任何来源）不参加核对，
+  交给跳剪的弱依据判断。
 - 核对与后期变速（见 check_clock）：在只有自然回费、读数也接得上的一段段区间里，找出每次回费（费用加 1）的时刻，量
   相邻两次回费之间按画面状态重建的游戏秒数。回费推出的游戏秒数和重建的游戏秒数之比（ratio）离 1 足够远时，认为视频
   剪辑时变过速，游戏时钟按这个比例换算。比例在对局中途变了（某一时刻前后两段各自的比例相差超过 _CHANGE）时分段：
@@ -18,6 +19,7 @@
   按画面状态算进游戏时钟，不算后期变速。
 """
 
+import bisect
 import itertools
 import math
 from collections.abc import Sequence
@@ -25,6 +27,7 @@ from dataclasses import dataclass
 from enum import StrEnum
 
 from maavideo2copilot.analyze.admission import clock
+from maavideo2copilot.analyze.deploy import READY_LOOK
 from maavideo2copilot.analyze.screen import Screen
 from maavideo2copilot.observation import (
     ClockSegment,
@@ -33,6 +36,7 @@ from maavideo2copilot.observation import (
     GameClock,
     Retreat,
     SkillEvent,
+    SkillInfo,
     SkillTrigger,
     UnitKind,
     UnitSelect,
@@ -155,6 +159,8 @@ class CostSource(StrEnum):
     SKILL = "skill"  # 技能直接给的费用，包括自动触发的技能
     REFUND = "refund"  # 干员撤退返还
     STAGE = "stage"  # 关卡机制：点开技能或天赋提到费用的关卡装置
+    # 给费技能状态不明：点开过带着手动给费技能的单位，认不出这次放没放技能，也没有没放的直接证据
+    UNSURE_SKILL = "unsure_skill"
 
 
 @dataclass(frozen=True)
@@ -205,14 +211,19 @@ def source_spans(
     skill_unread: Sequence[int],
     cost_devices: frozenset[str],
     end: float,
+    game: GameClock,
 ) -> list[SourceSpan]:
-    """自然回费以外的费用来源各自可能起作用的时间段（视频时间），end 是对局结束的视频时间：
+    """自然回费以外的费用来源各自可能起作用的时间段（视频时间），end 是对局结束的视频时间，game 是按画面状态重建的
+    游戏时钟（技能持续的游戏秒数按它换成视频时间）：
 
     - 部署：部署时刻前 _DEPLOY_BEFORE 秒到后 _DEPLOY_AFTER 秒。
     - 技能（只看会直接给费用、或者给不给说不准的技能）：自动触发的读不出释放时刻，从部署到这名单位撤退、离场或对局
       结束都算；手动技能从释放前 _SKILL_BEFORE 秒到这名单位下一次就绪（持续给费的技能放完才会再就绪）、离场或对局结束；
       就绪标记消失、没看到释放的（看不出放没放）从标记消失算起；就绪标记大半时间读不到的部署，带着手动给费技能时整段
       在场时间都算。
+    - 给费技能状态不明（见 _unsure_cost_skill）：点开过带着手动给费技能的单位，技能识别没把这次点选认成释放、也没认成
+      拿不准的释放，又没有没放的直接证据，就可能放了而没认出来。从点开到技能可能的最长持续时间（游戏数据）结束；持续
+      时间说不准时到这名单位下一次就绪；都不晚于这名单位离场或对局结束。
     - 撤退返还：撤下的可能是干员的撤退，从点开到面板消失以后 _REFUND_AFTER 秒。召唤物和关卡装置撤退不返还。
     - 关卡机制：点开技能或天赋提到费用的关卡装置（cost_devices，例如指挥终端的技能消耗费用），从点开到面板消失以后
       _STAGE_AFTER 秒。点开的是不是这样的装置，看对应部署的名字和面板上读到的名字；对不到部署、面板上又没读出名字的
@@ -227,6 +238,11 @@ def source_spans(
     def leaves(d: int) -> float:
         return min(left.get(d, end), end)
 
+    def ready_again(d: int, start: float) -> list[float]:
+        return [
+            x.ready_start for x in skill_events if x.deploy == d and x.ready_start is not None and x.ready_start > start
+        ]
+
     for e in skill_events:
         if e.gives_cost is False:
             continue
@@ -236,15 +252,23 @@ def source_spans(
         start = e.released if e.released is not None else e.ready_end if e.unsure else None
         if start is None:
             continue
-        again = [
-            x.ready_start
-            for x in skill_events
-            if x.deploy == e.deploy and x.ready_start is not None and x.ready_start > start
-        ]
-        spans.append(SourceSpan(start - _SKILL_BEFORE, min([*again, leaves(e.deploy)]), CostSource.SKILL))
+        until = min([*ready_again(e.deploy, start), leaves(e.deploy)])
+        spans.append(SourceSpan(start - _SKILL_BEFORE, until, CostSource.SKILL))
     for d in skill_unread:
         if any(s.trigger == SkillTrigger.MANUAL and s.gives_cost for s in deployments[d].skills):
             spans.append(SourceSpan(deployments[d].video_time, leaves(d), CostSource.SKILL))
+    judged = {e.select for e in skill_events} | {r.select for r in retreats}
+    for k, s in enumerate(selects):
+        if s.deploy is None or k in judged:
+            continue
+        skills = _unsure_cost_skill(deployments[s.deploy], s, skill_events)
+        if not skills:
+            continue
+        until = min([*ready_again(s.deploy, s.end), leaves(s.deploy)])
+        if all(x.duration is not None for x in skills):
+            longest = max(x.duration[1] for x in skills if x.duration is not None)
+            until = min(until, _video_after(game, s.end, longest))
+        spans.append(SourceSpan(s.start, until, CostSource.UNSURE_SKILL))
     for r in retreats:
         operator = r.deploy is not None and any(c.value == UnitKind.OPERATOR for c in deployments[r.deploy].kind)
         if operator:
@@ -258,6 +282,35 @@ def source_spans(
             if any(n in cost_devices for n in names) or not names:
                 spans.append(SourceSpan(s.start, s.end + _STAGE_AFTER, CostSource.STAGE))
     return sorted(spans, key=lambda s: (s.start, s.end))
+
+
+def _unsure_cost_skill(event: DeployEvent, select: UnitSelect, skill_events: Sequence[SkillEvent]) -> list[SkillInfo]:
+    """点开这次部署的单位（select，技能识别没把它认成释放或拿不准的释放、也不是撤退）时，可能放了又没认出来的手动
+    给费技能：几技能的候选里（没有候选时是全部技能）会直接给费用的手动技能。有没放的直接证据时为空：
+
+    - 技能按钮显示 STOP：技能正在持续，这次点开不是释放；
+    - 面板开着超过 deploy.READY_LOOK 秒（技能识别找过 READY）却没读到 READY：技能没就绪，放不了；
+    - 这名单位的一段就绪标记从点开以前一直亮到面板关上以后：点开以后没按技能。"""
+    numbers = {c.value for c in event.skill} or {s.number for s in event.skills}
+    skills = [s for s in event.skills if s.number in numbers and s.trigger == SkillTrigger.MANUAL and s.gives_cost]
+    if not skills or select.stop or (select.ready is None and select.end - select.start > READY_LOOK):
+        return []
+    lit = any(
+        e.deploy == select.deploy
+        and e.trigger == SkillTrigger.MANUAL
+        and e.ready_start is not None
+        and e.ready_start <= select.start
+        and (e.ready_end is None or e.ready_end > select.end)
+        for e in skill_events
+    )
+    return [] if lit else skills
+
+
+def _video_after(game: GameClock, start: float, seconds: float) -> float:
+    """视频时间 start 以后，游戏时钟 game 走过 seconds 游戏秒的那一张扫描帧的视频时间；对局里走不到时是最后一张。"""
+    target = game.at(start) + seconds
+    k = bisect.bisect_left(game.times, target, key=game.at)
+    return game.times[min(k, len(game.times) - 1)]
 
 
 def cost_steps(
@@ -440,6 +493,7 @@ _HINDRANCES = {
     CostSource.CAP: "费用封顶",
     CostSource.DEPLOY: "部署花费",
     CostSource.SKILL: "技能给费",
+    CostSource.UNSURE_SKILL: "给费技能状态不明",
     CostSource.REFUND: "撤退返还",
     CostSource.STAGE: "关卡机制",
 }

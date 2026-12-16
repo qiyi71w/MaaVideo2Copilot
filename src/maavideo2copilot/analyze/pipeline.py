@@ -643,7 +643,7 @@ def analyze(
             "移动，这以后部署的格子无从换算"
         )
     spans = source_spans(
-        deployments, selects, skill_events, retreats, departures, unread, stage.level.cost_devices, end.time
+        deployments, selects, skill_events, retreats, departures, unread, stage.level.cost_devices, end.time, base
     )
     costs = [(s.time, s.cost) for s in scanned if s.cost is not None]
     # 费用参数按对局打的难度取（突袭和普通可能差一条 rune）；没拍到开战前画面时按排在前面的候选，--difficulty 兼容
