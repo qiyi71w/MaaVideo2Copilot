@@ -5,7 +5,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 from decimal import Decimal
 from enum import Enum
-from itertools import pairwise
+from itertools import islice
 from typing import Any, TypeVar
 
 from maavideo2copilot.draft.format import (
@@ -365,14 +365,18 @@ def compile_draft(
             (bullet.start, 1, {"type": "BulletTime"}, bullet.evidence, bullet)
         )
     timeline = _sequence(opening, [*base, *releases, *loose], before, usages)
-    # STOP 后紧接着撤退同一个单位：不写这次技能动作，STOP 的时机条件挪到撤退上（见 _steps）；STOP 前面的设置单位坐标
-    # 和子弹时间改写在撤退前面
+    # STOP 后紧接着撤退同一个单位：不写这次技能动作，STOP 的时机条件挪到撤退上（见 _steps）。STOP 前面的设置单位坐标
+    # 留在 STOP 的时刻（之后补的改回部署格的设置单位坐标仍排在它后面）；STOP 前面的子弹时间改写在撤退前面，排在撤退
+    # 自己的设置单位坐标之后，紧挨着撤退
     stopped = _stops_before_retreat(timeline)
     dropped = {id(stop) for stop in stopped.values()}
     if stopped:
+        moved: list[_Item] = []
         for key, stop in stopped.items():
-            before[key] = before.pop(id(stop), [])
-        kept = [item for item in (*base, *releases, *loose) if id(item[4]) not in dropped]
+            ahead_of_stop = before.pop(id(stop), [])
+            moved += [item for item in ahead_of_stop if isinstance(item[4], _Move)]
+            before[key] = before.get(key, []) + [item for item in ahead_of_stop if isinstance(item[4], _Bullet)]
+        kept = [item for item in (*base, *releases, *loose, *moved) if id(item[4]) not in dropped]
         timeline = _sequence(opening, kept, before, usages)
 
     actions: list[dict[str, Any]] = []
@@ -611,7 +615,7 @@ def compile_draft(
     for action, timing in zip(actions, timings, strict=True):
         if timing is not None:
             action.update(timing.fields())
-    action_timing = [_timing_json(obs, timeline, steps, k, t) for k, t in enumerate(timings)]
+    action_timing = [_timing_json(obs, timeline, steps, k, t, stopped) for k, t in enumerate(timings)]
     actions.append({"type": "SkillDaemon"})
     evidence.append(_evidence((obs.battle_end,)))
     unit_kinds.append(None)
@@ -1028,14 +1032,19 @@ def _unit_moves(
 
 
 def _stops_before_retreat(timeline: list[_Item]) -> dict[int, SkillStop]:
-    """STOP 后紧接着撤退同一个单位（中间没有别的动作，撤退前面也没有设置单位坐标、子弹时间）：撤退（id）-> 那次
-    提前结束技能。撤退本身就会结束技能；MAA 的技能动作点下去时技能已经结束的话，会一直等下一次就绪，后面的动作都
-    执行不到，所以只写撤退。"""
-    return {
-        id(after[4]): item[4]
-        for item, after in pairwise(timeline)
-        if isinstance(item[4], SkillStop) and isinstance(after[4], Retreat) and after[4].deploy == item[4].deploy
-    }
+    """STOP 后紧接着撤退同一个单位：撤退（id）-> 那次提前结束技能。中间只许有工具给这名单位补的设置单位坐标（不是
+    作者的操作），隔着子弹时间或作者的其他操作时不算。撤退本身就会结束技能；MAA 的技能动作点下去时技能已经结束的话，
+    会一直等下一次就绪，后面的动作都执行不到，所以只写撤退。"""
+    result: dict[int, SkillStop] = {}
+    for k, item in enumerate(timeline):
+        stop = item[4]
+        if not isinstance(stop, SkillStop):
+            continue
+        rest = (later[4] for later in islice(timeline, k + 1, None))
+        after = next((e for e in rest if not (isinstance(e, _Move) and e.deploy == stop.deploy)), None)
+        if isinstance(after, Retreat) and after.deploy == stop.deploy:
+            result[id(after)] = stop
+    return result
 
 
 def _named(event: Any) -> bool:
@@ -1044,11 +1053,17 @@ def _named(event: Any) -> bool:
 
 
 def _timing_json(
-    obs: DeploymentObservation, timeline: list[_Item], steps: list[Step], k: int, t: Timing | None
+    obs: DeploymentObservation,
+    timeline: list[_Item],
+    steps: list[Step],
+    k: int,
+    t: Timing | None,
+    stopped: dict[int, SkillStop],
 ) -> ActionTimingJSON | None:
     """第 k 个动作的即时与择时判断（报告用）；证据取这个动作和上一个动作的证据里离条件满足、执行最近的画面。
     上一个动作不算随它立即执行的设置单位坐标、技能用法动作（见 _step）。子弹时间的条件满足是后一个动作的；子弹时间
-    后面的动作的“条件”是子弹时间开始（bullet）；看不出条件满足时刻、按即时处理的部署是 unknown。"""
+    后面的动作的“条件”是子弹时间开始（bullet）；看不出条件满足时刻、按即时处理的部署是 unknown。替 STOP 执行的撤退
+    （stopped）按 STOP 的点开算执行，那次 STOP 的画面也是候选。"""
     if t is None:
         return None
     item = timeline[k]
@@ -1056,7 +1071,8 @@ def _timing_json(
     start = steps[k].start
     clock = obs.game_clock
     before = next((timeline[j] for j in range(k - 1, -1, -1) if steps[j].end > -math.inf), None)
-    pool = [*item[3], *(before[3] if before is not None else ())]
+    stop = stopped.get(id(item[4]))
+    pool = [*item[3], *(stop.evidence if stop is not None else ()), *(before[3] if before is not None else ())]
     moments = [when for when in (t.condition, start) if when is not None]
     picked = dict.fromkeys(min(pool, key=lambda e: abs(e.video_time - when)) for when in moments if pool)
     anchors: list[AnchorJSON] = [

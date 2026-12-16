@@ -459,5 +459,16 @@ def test_timed_action_shows_its_wait_condition_and_both_frames(tmp_path):
         "evidence/0029.5.png",
         "evidence/0030.0.png",
     ]
-    assert "即时：卡片可部署后 0.3 游戏秒执行" in page.text["a2"]
+    assert "即时：卡片可部署后 0.3 游戏秒执行，只写击杀数下限 kills 4" in page.text["a2"]
     assert "提前结束技能 塔露拉" in page.text["a3"]
+
+
+def test_deploy_without_a_known_available_time_reads_as_instant_with_its_kills_floor(tmp_path):
+    from dataclasses import replace
+
+    from test_draft_compiler import compile_, observe
+    from test_instant_timed import timed_deploy
+
+    obs = replace(observe([timed_deploy(30.0, "自爆榴弹", drag=29.5, available=None)]), kills=((12.0, 0), (25.0, 7)))
+    page = render(tmp_path, compile_(obs))
+    assert "即时：看不出卡片什么时候可部署，按即时处理，只写击杀数下限 kills 7" in page.text["a1"]

@@ -16,6 +16,7 @@
   费用不同，这一刻就会前后移动；击杀数让 MAA 不早于作者部署。
 """
 
+from bisect import bisect_right
 from collections.abc import Sequence
 from dataclasses import dataclass
 
@@ -104,29 +105,34 @@ def _stable(readings: Sequence[tuple[float, int]], k: int, rising: bool) -> bool
     return readings[k + 1][1] >= readings[k][1] if rising else readings[k + 1][1] <= readings[k][1]
 
 
-def kills_anchor(kills: Sequence[tuple[float, int]], previous: float, start: float) -> Anchor | None:
-    """上一个动作结束（previous）以后、执行（start）以前最后一次击杀数涨到新高的时刻：kills 写这个值，MAA 等到击杀数
-    不少于它。读数要稳定（之后不回落）。previous 时已经达到的值不算。"""
-    before = [k for t, k in kills if t <= previous]
-    best = before[-1] if before else 0
-    window = [(t, k) for t, k in kills if previous < t <= start]
+def kills_at(kills: Sequence[tuple[float, int]], start: float, after: float = float("-inf")) -> Anchor | None:
+    """执行（start）那一刻的击杀数：after 以后、start 以前（含）的最高读数，并且从这次读数到 start 的读数都不比它低、
+    紧接着的下一次读数（可以在 start 以后）也不比它低；time 是最早达到这个值的那一次。一两帧的误读（例如把 5 读成
+    155、165，随后又读回 5）因此不会被当成击杀数。没有这样的读数时为 None。"""
     anchor = None
-    for n, (t, k) in enumerate(window):
-        if k > best and _stable(window, n, True):
-            best = k
+    low = float("inf")  # 这次读数之后到 start 为止的最低读数
+    for n in range(bisect_right(kills, start, key=lambda r: r[0]) - 1, -1, -1):
+        t, k = kills[n]
+        if t <= after:
+            break
+        if k <= low and _stable(kills, n, True) and (anchor is None or k >= anchor.value):
             anchor = Anchor(KILLS, k, t)
+        low = min(low, k)
     return anchor
+
+
+def kills_anchor(kills: Sequence[tuple[float, int]], previous: float, start: float) -> Anchor | None:
+    """择时动作的击杀数锚点：执行那一刻的击杀数（kills_at），前提是上一个动作结束（previous）以后击杀数涨过，即比
+    previous 那一刻的击杀数（同样取法）高。MAA 等到击杀数不少于它。"""
+    reached = kills_at(kills, start, previous)
+    base = kills_at(kills, previous)
+    return reached if reached is not None and reached.value > (base.value if base is not None else 0) else None
 
 
 def kills_floor(kills: Sequence[tuple[float, int]], start: float) -> Anchor | None:
-    """执行（start）那一刻的击杀数：start 以前（含）涨到的最高稳定读数（之后不回落）；为 0 或没有读数时为 None。"""
-    anchor = None
-    for n, (t, k) in enumerate(kills):
-        if t > start:
-            break
-        if k > (anchor.value if anchor is not None else 0) and _stable(kills, n, True):
-            anchor = Anchor(KILLS, k, t)
-    return anchor
+    """即时部署的击杀数下限：执行那一刻的击杀数（kills_at）；为 0 或没有读数时为 None。"""
+    anchor = kills_at(kills, start)
+    return anchor if anchor is not None and anchor.value > 0 else None
 
 
 def cost_anchor(costs: Sequence[tuple[float, int]], previous: float, start: float) -> Anchor | None:

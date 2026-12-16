@@ -505,3 +505,90 @@ def test_stop_followed_by_another_action_or_another_units_retreat_stays_a_skill_
     assert actions(draft)[at + 1]["type"] != "Retreat" or actions(draft)[at + 1]["name"] != "塔露拉"
     assert all(e["kind"] != "select" for e in draft["unit_events"])
     assert_no_dangling(draft)
+
+
+def test_retreat_standing_in_for_the_stop_shows_the_stop_frame_as_its_execution():
+    draft = compile_(stop_then_retreat())
+    notes = [e["note"] for e in draft["action_timing"][2]["evidence"]]
+    assert "技能按钮显示 STOP" in notes
+
+
+def test_kills_misread_for_a_frame_or_two_is_not_taken_for_the_floor():
+    # 110131 那样：5 被连着两帧误读成 155、165，又读回 5；执行那一刻的击杀数是 6
+    kills = ((12.0, 0), (20.0, 5), (20.2, 155), (20.4, 165), (20.6, 5), (29.0, 6))
+    deploys = [timed_deploy(30.0, "凯尔希·思衡托", drag=29.5, available=29.0)]
+    draft = compile_(replace(observe(deploys), kills=kills))
+    assert actions(draft)[0]["kills"] == 6
+
+
+@pytest.mark.parametrize(
+    "kills",
+    [
+        ((9.0, 5), (20.0, 5), (20.2, 500), (20.4, 507), (20.6, 6), (25.0, 6)),
+        # 误读落在上一个动作结束（10.5 秒）前：比较“涨没涨过”的基准也不取误读的 500
+        ((9.0, 5), (10.4, 500), (10.6, 5), (20.6, 6), (25.0, 6)),
+    ],
+    ids=["misread-before-execution", "misread-before-previous-ended"],
+)
+def test_kills_misread_for_a_frame_or_two_is_not_taken_for_a_timed_anchor(kills):
+    # 110131 遥那样：择时动作的击杀数锚点也不取误读的 500、507
+    steps = [Step(10.0, 10.5, None), Step(30.0, 30.5, 12.0)]
+    (_, timing) = plan(steps, 0.0, None, kills, (), [1.0, 1.0])
+    assert timing.timed and [(a.field, a.value, a.time) for a in timing.anchors] == [("kills", 6, 20.6)]
+
+
+def test_instant_retreat_carries_no_kills_floor():
+    # 击杀数下限只给即时部署：即时撤退照旧不带条件
+    obs = observe([timed_deploy(14.0, "塔露拉", drag=13.5, available=13.0)])
+    retreat = Retreat(16.4, 0, 0, cands(((1, 1), 0.99)), None, None, evidence(16.4, "撤退"))
+    obs = replace(obs, selects=(select(16.0, 16.4),), retreats=(retreat,), kills=((12.0, 0), (15.0, 3), (16.0, 3)))
+    draft = compile_(obs)
+    assert actions(draft)[1] == {"type": "Retreat", "name": "塔露拉"}
+    assert draft["action_timing"][1]["timed"] is False and draft["action_timing"][1]["anchors"] == []
+
+
+def angelina_stop_then_retreat(*, back_seen_before_retreat: bool, retreat_open: float = 0.4):
+    """予愿安洁莉娜 14 秒部署在 (1, 1)，40 秒飞在 (4, 2) 时按 STOP，之后落回部署格，45 秒点开撤退（面板开
+    retreat_open 秒）。back_seen_before_retreat：44 秒就确定她回去了（单独补一条设置单位坐标）；否则撤退前才看到她在
+    部署格（设置单位坐标挂在撤退前面）。"""
+    name = "予愿安洁莉娜"
+    obs = observe([timed_deploy(14.0, name, drag=13.5, available=13.0)])
+    retreat = Retreat(45.0 + retreat_open, 1, 0, cands(((1, 1), 0.99)), None, None, evidence(45.4, "撤退"))
+    back = 44.0 if back_seen_before_retreat else 45.0
+    return replace(
+        obs,
+        selects=(select(40.0, 40.4, name=name), select(45.0, 45.0 + retreat_open, name=name)),
+        skill_stops=(SkillStop(0, 0, evidence(40.0, "技能按钮显示 STOP")),),
+        retreats=(retreat,),
+        unit_moves=(
+            UnitMove(0, 40.0, cands(((4, 2), 0.99)), evidence(40.0, "当前格子")),
+            UnitMove(0, back, cands(((1, 1), 0.99)), evidence(back, "回到部署格")),
+        ),
+        kills=((12.0, 0), (30.0, 9), (31.0, 9)),
+    )
+
+
+@pytest.mark.parametrize("back_seen_before_retreat", [True, False], ids=["set-back-alone", "set-back-before-retreat"])
+def test_set_unit_location_added_by_the_tool_between_stop_and_retreat_still_merges(back_seen_before_retreat):
+    # 工具补的设置单位坐标不是作者的操作：STOP 和撤退仍然合并；登记先改到 (4, 2) 再改回 (1, 1)，撤退按最后的登记找她
+    name = "予愿安洁莉娜"
+    draft = compile_(angelina_stop_then_retreat(back_seen_before_retreat=back_seen_before_retreat))
+    assert [(a["type"], a.get("location")) for a in actions(draft)] == [
+        ("Deploy", [1, 1]),
+        ("SetUnitLocation", [4, 2]),
+        ("SetUnitLocation", [1, 1]),
+        ("Retreat", None),
+        ("SkillDaemon", None),
+    ]
+    assert actions(draft)[3] == {"type": "Retreat", "name": name, "kills": 9, "pre_delay": 10000}
+    assert draft["skill_stops"] == []
+    assert_no_dangling(draft)
+
+
+def test_bullet_time_between_stop_and_retreat_keeps_the_stop():
+    # 作者点开她以后在慢放里等了 2.5 秒才撤退：中间是子弹时间（作者的操作），STOP 照写技能动作
+    draft = compile_(angelina_stop_then_retreat(back_seen_before_retreat=True, retreat_open=2.5))
+    types = [a["type"] for a in actions(draft)]
+    assert types[types.index("Skill") :] == ["Skill", "SetUnitLocation", "BulletTime", "Retreat", "SkillDaemon"]
+    assert len(draft["skill_stops"]) == 1
+    assert_no_dangling(draft)
