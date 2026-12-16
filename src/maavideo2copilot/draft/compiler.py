@@ -765,14 +765,16 @@ def _unit_moves(obs: DeploymentObservation, timeline: list[_Item], threshold: Th
 def _timing_json(
     obs: DeploymentObservation, timeline: list[_Item], k: int, t: Timing | None
 ) -> ActionTimingJSON | None:
-    """第 k 个动作的即时与择时判断（报告用）；证据取这个动作和上一个动作的证据里离条件满足、执行最近的画面。"""
+    """第 k 个动作的即时与择时判断（报告用）；证据取这个动作和上一个动作的证据里离条件满足、执行最近的画面。
+    上一个动作不算随它立即执行的设置单位坐标、技能用法动作（见 _step）。"""
     if t is None:
         return None
     item = timeline[k]
     event = item[4]
     start = _step(item, obs).start
     clock = obs.game_clock
-    pool = [*item[3], *(timeline[k - 1][3] if k else ())]
+    before = next((p for p in reversed(timeline[:k]) if _step(p, obs).end > -math.inf), None)
+    pool = [*item[3], *(before[3] if before is not None else ())]
     picked = dict.fromkeys(min(pool, key=lambda e: abs(e.video_time - when)) for when in (t.condition, start) if pool)
     anchor: AnchorJSON | None = None
     if t.anchor is not None:
