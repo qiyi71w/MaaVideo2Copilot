@@ -339,17 +339,21 @@ class LeaveFinder:
         elif candidates:
             occupying = any(self.occupies(d) for d in candidates)
             change = self.finder.remaining_across(self.samples, select.start, select.end, until)
-            if occupying and change == 0:
-                self._stayed.add(k)
-                return None
-            if not occupying and self._kills_rose(select.start, select.end):
+            triggered = self._kills_rose(select.start, select.end)
+            if not occupying and triggered:
                 return None  # 不占部署位的单位这时被敌人触发了（例如夹子）：是被触发后消耗，按离场记
+            # 剩余数没变时占部署位的单位都还在；同名的召唤物、关卡装置撤下本来就不改剩余数，仍按它那一格空没空判断
+            unchanged = occupying and change == 0
             gone = [
                 d
                 for d in candidates
-                if before is not None
+                if not (unchanged and (triggered or self.occupies(d)))
+                and before is not None
                 and self._gone(self.tiles[d], before, after, self._absent(d), compare=not self.occupies(d))
             ]
+            if unchanged and not gone:
+                self._stayed.add(k)  # 放了技能或只是看了看
+                return None
             if occupying and change == 1 and not gone:
                 gone = candidates  # 有单位撤下了，分不清是哪一个
             if not gone and len(candidates) == 1 and not occupying and before is not None:

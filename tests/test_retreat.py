@@ -160,6 +160,37 @@ def test_retreat_among_same_name_units_that_cannot_be_told_apart_asks_the_tile(r
     assert item["kind"] == FIELD and {tuple(c["value"]) for c in item["candidates"]} == {(1, 0), TILE}
 
 
+def same_name_on_field(*, after, remaining):
+    """凯尔希在 (2, 0)、召唤物 Mon3tr 在 (1, 0)、干员 Mon3tr 在 TILE，20 秒点开 Mon3tr，之后还白着的格子是 after、
+    剩余可放置角色是 remaining（点开前 5）。"""
+    events = [
+        deploy_event("凯尔希", (2, 0), t=5.0),
+        deploy_event("Mon3tr", (1, 0), UnitKind.SUMMON, t=8.0),
+        deploy_event("Mon3tr", TILE, t=9.0, role=(Candidate("medic", 1.0),)),
+    ]
+    frames = g_frames(
+        (100, normal(remaining=7)),
+        (100, normal(white=((2, 0), (1, 0), TILE), remaining=5)),
+        (6, g_side(10, "Mon3tr", remaining=5)),
+        (100, normal(white=after, remaining=remaining)),
+    )
+    return frames, events
+
+
+@pytest.mark.parametrize(
+    ("after", "remaining", "retreated"),
+    [(((2, 0), TILE), 5, 1), (((2, 0), (1, 0)), 6, 2)],
+    ids=["summon-removed", "operator-removed"],
+)
+def test_retreat_with_a_same_name_operator_and_summon_on_the_field_goes_by_the_emptied_tile(
+    res, tmp_path, after, remaining, retreated
+):
+    # 召唤物不占部署位，撤下它时剩余可放置角色不变，只有它那一格空了：仍是召唤物的撤退；撤下干员时剩余数加 1
+    frames, events = same_name_on_field(after=after, remaining=remaining)
+    *_, retreats, departures = followed(res, frames, tmp_path, events)
+    assert [r.deploy for r in retreats] == [retreated] and departures == []
+
+
 def misread_barricades(*extra):
     """两个路障：(1, 0) 的格子认得准；另一个其实放在 (0, 1)，部署时记成拿不准的 (2, 1)。extra 是另外的部署。"""
     unsure = (Candidate(TILE, 0.5), Candidate((1, 1), 0.3))
