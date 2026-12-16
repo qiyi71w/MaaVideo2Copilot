@@ -75,7 +75,7 @@ mv2c evaluate eval/samples.json --out 输出目录 --video-root 视频目录 [--
 | [`eval/summon-device.json`](../eval/summon-device.json) | 9 组 | 召唤物和关卡装置的验收样本，和回归集一起用于验收 |
 | [`eval/timing-actions.json`](../eval/timing-actions.json) | 8 组 | 择时、技能、撤退和子弹时间的验收样本，和回归集、`summon-device.json` 一起用于验收 |
 | [`eval/calibration.json`](../eval/calibration.json) | 22 组 | 校准集：只用来定识别的阈值，不参与验收 |
-| [`eval/mobile.json`](../eval/mobile.json) | 2 组 | 手机录屏：确认这类视频被明确拒收，不参与验收 |
+| [`eval/mobile.json`](../eval/mobile.json) | 2 组 | 手机上录制的视频：确认这类视频被明确拒收，不参与验收 |
 
 `summon-device.json` 的 9 组：召唤物 6 组（望 2 组，都用了三技能；凯尔希的 Mon3tr；凛御银灰的风雪之眼；罗宾的“夹子”；维什戴尔部署后自动召唤的魂灵之影），关卡装置 3 组（自爆榴弹、障碍物、水汽汽水瓶）。一组望的样本里也放了障碍物。
 
@@ -83,7 +83,7 @@ mv2c evaluate eval/samples.json --out 输出目录 --video-root 视频目录 [--
 
 `calibration.json` 里有两组部署了没有技能的干员 Lancet-2，人写作业对它没写几技能。
 
-`mobile.json` 的 2 组是手机录屏：画面约 20:9，比 16:9 宽，`mv2c analyze` 不支持（见[不受支持的视频](analyze.md#不受支持的视频)）。评估时这两组都是分析失败，用来确认这类视频被拒收，而不是读出一份错的草稿。
+`mobile.json` 的 2 组是手机上录制的视频：画面约 20:9，比 16:9 宽，`mv2c analyze` 不支持（见[不受支持的视频](analyze.md#不受支持的视频)）。评估时这两组都是分析失败，用来确认这类视频被拒收，而不是读出一份错的草稿。
 
 阈值只按校准集调整，校准集的评估结果不作为验收依据；验收看回归集、`summon-device.json` 和 `timing-actions.json`。各份清单的样本和视频互不重复。
 
@@ -104,7 +104,7 @@ mv2c evaluate eval/samples.json --out 输出目录 --video-root 视频目录 [--
 - `summon-device.json`：可以有择时动作、技能和撤退，这些动作也参与比较；不选干员撤退后在同一格再部署的样本（召唤物和关卡装置撤下后再放可以）。
 - `timing-actions.json`：可以有择时动作、技能、撤退、撤退后再部署和子弹时间，这些动作都参与比较。动作写的击杀数、费用条件逐个和视频里动作发生时的读数对照，不符时用标签更正改成视频里的读数。
 - `calibration.json`：只要求人写作业对应视频，不按功能挑，也不因为有择时、撤退而排除；包含有择时动作的样本，`notes` 里写出是哪次部署、视频里等到了什么时候。
-- `mobile.json`：手机录屏，只要求关卡和人写作业对应视频。
+- `mobile.json`：手机上录制的视频，只要求关卡和人写作业对应视频。
 
 `notes` 写明核对了哪些内容。仓库里的清单只写视频文件名、BV 号和作业站 id，不写本机路径。
 

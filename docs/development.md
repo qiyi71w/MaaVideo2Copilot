@@ -72,5 +72,5 @@ uv run mv2c analyze 通关视频.mp4 --out "$(mktemp -d)/out"
 - `src/maavideo2copilot/analyze/`：`mv2c analyze` 的识别流水线。`video.py` 裁黑边、检查画幅并缩放到 1280×720，扫描时逐帧计算相邻两帧的整体差异，`screen.py` 判定画面状态并读取费用、击杀数、倍速、关卡标题、信息面板和编队界面的文字，`admission.py` 是视频准入：切分对局、标出暂停、检查开局和跳剪、按 `--battle` 选定对局，`ocr.py`、`detector.py` 封装文字识别和干员检测模型，`identity.py` 把读到的干员名、技能名和等级对到干员数据上，`projection.py` 把格子投影到画面上，`direction_ui.py` 找朝向选择 UI，`direction.py` 按菱形箭头和攻击范围高亮判断朝向（阈值都集中在 `DirectionThresholds`：亮白和橙色像素的颜色范围、选定方向和降噪的像素数、范围高亮的判定、把握的上限和候选下限），`deploy.py` 识别部署、格子和朝向，`evidence.py` 画证据图，`pipeline.py` 把这些串起来生成部署观测和草稿，`report.py` 只读草稿，把它写成离线的 HTML 报告
 - `src/maavideo2copilot/draft/`：草稿和定稿。`format.py` 定义草稿的 JSON 格式和待确认项的类型，`compiler.py` 把部署观测编译成草稿（含判定待确认项的阈值），`finalize.py` 是 `mv2c finalize`：写回待确认项的选定值、插入补上的动作、整理干员表，检查后写出作业，`protocol.py` 从固定提交的协议文档读出取值范围并检查作业是否符合协议
 - `src/maavideo2copilot/evaluate/`：`mv2c evaluate`。`manifest.py` 读样本清单、取人写作业并应用标签更正，`compare.py` 按[比较规则](evaluation.md#比较规则)比较一份草稿和人写作业，`run.py` 逐个样本运行 analyze 并汇总
-- `eval/`：三份样本清单，用法见[评估](evaluation.md)：`samples.json` 是回归集，`summon-device.json` 是召唤物和关卡装置的验收样本，`calibration.json` 是只用来定阈值的校准集
+- `eval/`：五份样本清单，用法见[评估](evaluation.md)：`samples.json` 是回归集，`summon-device.json` 是召唤物和关卡装置的验收样本，`timing-actions.json` 是择时、技能、撤退和子弹时间的验收样本，`calibration.json` 是只用来定阈值的校准集，`mobile.json` 用来确认手机上录制的视频被拒收
 - `tests/`：pytest 测试
