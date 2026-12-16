@@ -487,17 +487,15 @@ def skill_events(
         for span in spans:
             near = [(k, s) for k, s in mine if corroborates(s, span) and k not in used]
             # 标记在点开以后才消失的点选才可能是释放；点开时看了一眼、标记还在的不是（撤退的那次点选已经剔除）
+            gone = [(k, s) for k, s in near if span.last <= s.end + _RELEASE_LAG]
             # 标记消失的时刻（span.end）也要在点开以后（容许点中那一下早 _TAP_LEAD 秒），点开以前就不见了的不算
-            vanished = [
-                (k, s)
-                for k, s in near
-                if span.last <= s.end + _RELEASE_LAG and span.end is not None and span.end > s.start - _TAP_LEAD
-            ]
+            vanished = [(k, s) for k, s in gone if span.end is not None and span.end > s.start - _TAP_LEAD]
             released, basis = None, None
             if span.end is not None and vanished:
                 released, basis = vanished[-1], ReleaseBasis.SELECT
-            elif active := [(k, s) for k, s in near if _active(rs, s.end, s.end + _ACTIVE_WITHIN)]:
-                # 点开以前读到就绪、点开以后标记换成深色：就绪标记随点开消失，看到了按技能的直接后果
+            elif active := [(k, s) for k, s in gone if _active(rs, s.end, s.end + _ACTIVE_WITHIN)]:
+                # 点开以前读到就绪、点开以后标记换成深色：就绪标记随点开消失，看到了按技能的直接后果。点开以后标记
+                # 还留了 _RELEASE_LAG 秒以上的点选不算，之后的深色只能按下面推断的释放记
                 released, basis = active[0], ReleaseBasis.SELECT
             elif cost := [(k, s) for k, s in near if k in by_cost]:
                 released, basis = cost[-1], ReleaseBasis.COST

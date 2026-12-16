@@ -555,6 +555,17 @@ def test_marker_turning_active_after_it_vanishes_is_a_release_without_a_select()
     assert event.unsure
 
 
+def test_select_with_the_marker_staying_on_is_not_confirmed_by_a_later_active_marker():
+    # 20.0–20.4 点开看了一眼，就绪标记又留到 21.8，22.2 起换成深色：深色不能把那次点开确认成释放
+    rs = readings(steady(19.0, 22.0), steady(22.2, 26.0, ACTIVE))
+    events = skill_events([operator()], [select_at(20.0, 20.4)], {0: rs})
+    assert [(e.released, e.basis, e.unsure, e.select) for e in events] == [(22.2, ReleaseBasis.ACTIVE, True, None)]
+    # 点开以后就绪标记随即消失、接着换成深色的，仍按那次点开确认
+    rs = readings(steady(19.0, 20.4), steady(20.6, 26.0, ACTIVE))
+    events = skill_events([operator()], [select_at(20.0, 20.4)], {0: rs})
+    assert [(e.released, e.basis, e.unsure, e.select) for e in events] == [(20.4, ReleaseBasis.SELECT, False, 0)]
+
+
 def test_marker_vanishing_with_no_evidence_is_asked_with_the_right_value_among_the_choices():
     rs = readings(idle(20.0, 24.0), steady(24.0, 28.0), idle(28.0, 34.0))
     # 单位还在场上：按放了一次算，同时要核对
