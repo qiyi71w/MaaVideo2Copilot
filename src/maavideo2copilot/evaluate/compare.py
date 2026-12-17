@@ -311,13 +311,6 @@ def _deletable(draft: dict[str, Any]) -> set[str]:
     }
 
 
-def _deletable_acts(draft: dict[str, Any]) -> set[str]:
-    """部署以外可以删除的动作（/actions/N）：带删除候选的操作型待确认项指向的动作，加上后面那个动作可以删除的子弹
-    时间（定稿删除一个动作时，写在它前面的子弹时间跟着删除）。"""
-    deletable = _deletable(draft)
-    return deletable | {b["pointer"] for b in draft.get("bullet_times", []) if b["next"] in deletable}
-
-
 def _tool_deploys(draft: dict[str, Any], protocol: CopilotProtocol) -> list[_ToolDeploy]:
     copilot = draft["copilot"]
     fields = {p["pointer"]: p for p in draft["pending"] if p["kind"] == FIELD}
@@ -1132,7 +1125,9 @@ def _compare_actions(
 
     人写作业有、草稿里没有的动作：草稿在对应的间隙（前后对应上的动作之间）里有核对型待确认项时计“待确认且候选中有
     正确值”，否则计静默错误。草稿多出的动作：有带删除候选的操作型待确认项指向它时计“待确认且候选中有正确值”，否则计
-    静默错误。即时还是择时、技能和撤退与部署之间的先后只记录，不计分。stops 是人写作业里提前结束技能的技能动作（见 _usage）。"""
+    静默错误；多出的子弹时间后面的动作也是选“删除”就去掉的（多出、带删除候选，或部署对应选定删除的部署）时，定稿
+    跟着删除这个子弹时间，同样计“待确认且候选中有正确值”。即时还是择时、技能和撤退与部署之间的先后只记录，不计分。
+    stops 是人写作业里提前结束技能的技能动作（见 _usage）。"""
     copilot = draft["copilot"]
     tool_actions, ref_actions = copilot["actions"], reference["actions"]
     fields = {p["pointer"]: p for p in draft["pending"] if p["kind"] == FIELD}
@@ -1152,9 +1147,11 @@ def _compare_actions(
     tool_pair = dict(pairs)
     ref_paired = set(tool_pair.values())
     tool_units: list[_Unit | None] = []
+    removed: set[int] = set()  # 选“删除”就去掉的草稿动作（下标）
     for i, t in enumerate(tool):
         if alignment.pairs is not None and i not in tool_pair and t.deletable:
             tool_units.append(None)  # 部署对应选定删除这次部署（选“删除”），不上场
+            removed.add(t.action)
             continue
         is_operator = t.kind.value == UnitKind.OPERATOR
         if i in tool_pair:
@@ -1181,7 +1178,7 @@ def _compare_actions(
     ]
     tool_operators = {o.get("name") for o in copilot["opers"]}
     tool_acts, tool_other = _walk(
-        tool_actions, protocol, units, tool_operators, tool_units, tool_options, _deletable_acts(draft)
+        tool_actions, protocol, units, tool_operators, tool_units, tool_options, _deletable(draft)
     )
     ref_acts, ref_other = _walk(ref_actions, protocol, units, operator_entries(reference), ref_units, ref_options, ())
     ordered: dict[str, list[tuple[int, int]]] = {}
@@ -1259,6 +1256,8 @@ def _compare_actions(
         record(kind, field, None, ref_index, PENDING_HIT if checked(ref_index) else SILENT_ERROR, MISSING_NOTE)
 
     def extra(kind: str, field: str, tool_index: int, deletable: bool) -> None:
+        if deletable:
+            removed.add(tool_index)
         record(kind, field, tool_index, None, PENDING_HIT if deletable else SILENT_ERROR, EXTRA_NOTE)
 
     for j in alignment.missing:
@@ -1294,9 +1293,12 @@ def _compare_actions(
         t, r = tool_acts[BULLET_TIME][i], ref_acts[BULLET_TIME][j]
         record(BULLET_TIME, "bullet_time", t.index, r.index, _paired_result(t, r), "")
     paired_bullets = {i for i, _ in bullet_pairs}, {j for _, j in bullet_pairs}
+    # 定稿删除一个动作时，写在它前面的子弹时间跟着删除
+    follows = {b["pointer"]: int(b["next"].rsplit("/", 1)[1]) for b in draft.get("bullet_times", [])}
     for i, act in enumerate(tool_acts[BULLET_TIME]):
         if i not in paired_bullets[0]:
-            extra(BULLET_TIME, "bullet_time", act.index, act.deletable)
+            deletable = act.deletable or follows.get(f"/actions/{act.index}") in removed
+            extra(BULLET_TIME, "bullet_time", act.index, deletable)
     for j, act in enumerate(ref_acts[BULLET_TIME]):
         if j not in paired_bullets[1]:
             missing(BULLET_TIME, "bullet_time", act.index)
