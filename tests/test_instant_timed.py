@@ -634,6 +634,28 @@ def test_skill_usage_never_delays_an_instant_deploy_with_a_kills_floor(available
     assert {**draft["action_timing"][k], "evidence": None} == {**alone["action_timing"][2], "evidence": None}
 
 
+def test_skill_usage_never_delays_a_bullet_time_with_a_kills_floor():
+    # 35.5 秒择时放了技能；击杀数 35.6 秒到 6，36 秒点开德克萨斯，慢放里等冻河的卡（37.2 秒可部署），37.5 秒拿起。
+    # MAA 打开子弹时间只等击杀数：pre_delay 从 35.6 秒算起，400 ms。卡片 1500 ms 以后才可部署，但子弹时间等的不是它，
+    # 技能用法动作写在子弹时间前面会把它推迟，所以排在这次部署后面
+    def bullet_draft(*releases):
+        obs = tallulah_releases(*releases)
+        obs = replace(
+            with_frost(obs, placed=37.6, drag=37.5, available=37.2),
+            selects=(*obs.selects, select(36.0, 37.6, d=1, name="德克萨斯")),
+            kills=((12.0, 0), (35.6, 6), (36.3, 6)),
+        )
+        deploys = (obs.deployments[0], deploy(20.0, "德克萨斯", location=(3, 3)), obs.deployments[1])
+        return compile_(replace(obs, deployments=deploys))
+
+    draft = bullet_draft((30.0, 35.0), (50.0, 50.2))
+    alone = bullet_draft((30.0, 35.0))
+    bullet = {"type": "BulletTime", "name": "德克萨斯", "kills": 6, "pre_delay": 400}
+    assert [a["type"] for a in actions(draft)][2:] == ["Skill", "BulletTime", "Deploy", "SkillUsage", "SkillDaemon"]
+    assert actions(draft)[3] == actions(alone)[3] == bullet
+    assert {**draft["action_timing"][3], "evidence": None} == {**alone["action_timing"][3], "evidence": None}
+
+
 def pointers(draft) -> list[str]:
     """草稿里所有指向动作的指针。"""
     found = [p["pointer"] for p in draft["pending"]]

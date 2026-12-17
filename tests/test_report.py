@@ -502,6 +502,23 @@ def test_instant_deploy_with_a_kills_floor_reads_the_same_as_its_action(tmp_path
     assert line in render(tmp_path, draft).text["a1"]
 
 
+def test_bullet_time_with_a_kills_floor_reads_its_pre_delay_from_the_kills(tmp_path):
+    from dataclasses import replace
+
+    from test_bullet_time import opened, two_deploys
+    from test_draft_compiler import compile_
+
+    # 击杀数 25 秒到 6，德克萨斯的卡 29 秒可部署，作者 30 秒点开塔露拉：子弹时间的 pre_delay 从击杀数达到算起
+    obs = two_deploys(opened(30.0, 31.0), 31.1)
+    texas = replace(obs.deployments[1], available=29.0)
+    draft = compile_(replace(obs, deployments=(obs.deployments[0], texas), kills=((12.0, 0), (25.0, 6), (26.0, 6))))
+    assert draft["copilot"]["actions"][1]["pre_delay"] == 5000
+    assert (
+        "写击杀数下限 kills 6（执行那一刻的击杀数），再等 pre_delay 5000 毫秒"
+        "（从击杀数达到下限算起，早于上一个动作结束时从上一个动作结束算起）"
+    ) in render(tmp_path, draft).text["a2"]
+
+
 def test_timed_action_decided_by_kills_within_the_clock_error_does_not_claim_the_delay_passed_the_boundary(tmp_path):
     from dataclasses import replace
 

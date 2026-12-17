@@ -326,9 +326,15 @@ def _timing(timing: ActionTimingJSON | None, action: Any) -> tuple[str, set[str]
         if floor is None:
             tail = "，不加条件"
         elif _number(pre_delay):
+            # 子弹时间只等击杀数，不等后面那次部署的卡片（docs/draft.md 的“即时部署的击杀数下限”）
+            since = (
+                "从击杀数达到下限算起，早于上一个动作结束时从上一个动作结束算起"
+                if action.get("type") == "BulletTime"
+                else "从卡片可部署和击杀数达到中较晚的那一刻算起"
+            )
             tail = (
                 f"，写击杀数下限 <code>kills</code> {_e(floor.get('value'))}（执行那一刻的击杀数），"
-                f"再等 <code>pre_delay</code> {_e(pre_delay)} 毫秒（从卡片可部署和击杀数达到中较晚的那一刻算起）"
+                f"再等 <code>pre_delay</code> {_e(pre_delay)} 毫秒（{since}）"
             )
         else:
             tail = (

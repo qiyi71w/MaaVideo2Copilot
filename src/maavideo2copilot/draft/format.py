@@ -161,7 +161,8 @@ class ActionTimingJSON(TypedDict):
     # 击杀数下限（执行那一刻的击杀数，为 0 时为空）；其余即时动作为空。生成的作业不写费用条件
     anchors: list[AnchorJSON]
     # 前置延时（毫秒）：择时动作的；即时部署有击杀数下限、又量到了条件满足时刻时，是从击杀数达到和条件满足中较晚的
-    # 那一刻补到执行的。没有补足的时间时为 null
+    # 那一刻补到执行的（后面接部署的子弹时间从击杀数达到算起，早于上一个动作结束时按上一个动作结束）。没有补足的
+    # 时间时为 null
     pre_delay: int | None
     clock_error: float | None  # 这段时间落在变速分界附近时游戏时钟可能差的秒数，其余为 null
     evidence: list[EvidenceJSON]  # 条件满足时刻和执行时刻的画面

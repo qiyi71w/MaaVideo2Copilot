@@ -1016,7 +1016,7 @@ def _step(item: _Item, obs: DeploymentObservation) -> Step:
         return Step(t, -math.inf, None)  # MAA 随上一个动作立即执行，不算“上一个动作结束”
     if isinstance(event, _Bullet):
         then = _step((t, 1, {}, (), event.then), obs)
-        return Step(event.start, event.start, then.condition, floor=then.floor)
+        return Step(event.start, event.start, then.condition, floor=then.floor, waits=False)
     return Step(t, t, None)
 
 

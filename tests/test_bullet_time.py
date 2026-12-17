@@ -152,18 +152,35 @@ def test_bullet_time_before_a_stop_moves_in_front_of_the_retreat_that_follows():
     assert all(e["kind"] != "select" for e in draft["unit_events"])
 
 
-@pytest.mark.parametrize("available", [30.5, None], ids=["card-ready", "card-time-unknown"])
-def test_instant_deploy_after_bullet_time_puts_the_kills_floor_on_the_bullet_time(available):
+@pytest.mark.parametrize(
+    ("available", "reached", "pre_delay"),
+    [
+        # 击杀数 25 秒到 6，作者 30 秒点开：MAA 打开子弹时间只等击杀数、不等德克萨斯的卡（30.5 秒），所以 pre_delay
+        # 从击杀数达到补到点开，5 游戏秒（1 倍速）
+        (30.5, 25.0, 5000),
+        # 卡片 29 秒就好了，同样从击杀数算起，不从卡片算起
+        (29.0, 25.0, 5000),
+        # 击杀数 13 秒就到了，早于上一个动作（部署塔露拉）14 秒结束：从 14 秒算起
+        (30.5, 13.0, 16000),
+        # 看不出卡片什么时候可部署：只写下限
+        (None, 25.0, None),
+    ],
+    ids=["card-after-opening", "card-before-opening", "kills-before-previous", "card-time-unknown"],
+)
+def test_instant_deploy_after_bullet_time_puts_the_kills_floor_on_the_bullet_time(available, reached, pre_delay):
     # 等待写在子弹时间上：击杀数下限也写在子弹时间上，否则 MAA 会在慢放里干等击杀数
     obs = two_deploys(opened(30.0, 31.0), 31.1)
     texas = replace(obs.deployments[1], available=available)
-    obs = replace(obs, deployments=(obs.deployments[0], texas), kills=((12.0, 0), (25.0, 6), (26.0, 6)))
-    draft = compile_(obs)
+    kills = ((12.0, 0), (reached, 6), (reached + 1.0, 6))
+    draft = compile_(replace(obs, deployments=(obs.deployments[0], texas), kills=kills))
     assert kinds(draft)[1:3] == [("BulletTime", "塔露拉"), ("Deploy", "德克萨斯")]
     bullet, follower = actions(draft)[1:3]
-    assert set(bullet) == {"type", "name", "kills"} and bullet["kills"] == 6
+    assert bullet == {"type": "BulletTime", "name": "塔露拉", "kills": 6} | (
+        {"pre_delay": pre_delay} if pre_delay else {}
+    )
     assert "kills" not in follower
-    assert draft["action_timing"][1]["timed"] is False
+    timing = draft["action_timing"][1]
+    assert (timing["timed"], timing["pre_delay"]) == (False, pre_delay)
 
 
 def two_deploys(select, drag, *, kind=UnitKind.OPERATOR, extra=()):
