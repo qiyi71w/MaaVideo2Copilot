@@ -1352,6 +1352,8 @@ def _skill_message(event: SkillEvent) -> str:
         return f"点开这名单位时技能是就绪的，之后就绪标记还在（技能还有充能），看不出放没放技能{cost}"
     if event.basis == ReleaseBasis.COST:
         return "释放技能：作者点开这名单位以后部署费用随即跳升（这个技能会直接给部署费用）"
+    if event.basis == ReleaseBasis.TOKEN:
+        return f"释放技能：作者点开这名单位以后待部署区随即多出召唤物卡（这个技能放出来会立即获得召唤物）{cost}"
     if event.released is not None:
         return f"释放技能：头顶出现就绪标记以后，作者点开这名单位、点了技能按钮{cost}"
     return f"技能就绪，没有释放{cost}"

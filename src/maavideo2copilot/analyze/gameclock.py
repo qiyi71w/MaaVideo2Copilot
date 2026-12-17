@@ -27,8 +27,8 @@ from dataclasses import dataclass
 from enum import StrEnum
 
 from maavideo2copilot.analyze.admission import clock
-from maavideo2copilot.analyze.deploy import READY_LOOK
 from maavideo2copilot.analyze.screen import Screen
+from maavideo2copilot.analyze.skills import READY_LOOK
 from maavideo2copilot.observation import (
     ClockSegment,
     Departure,
@@ -289,7 +289,7 @@ def _unsure_cost_skill(event: DeployEvent, select: UnitSelect, skill_events: Seq
     给费技能：几技能的候选里（没有候选时是全部技能）会直接给费用的手动技能。有没放的直接证据时为空：
 
     - 技能按钮显示 STOP：技能正在持续，这次点开不是释放；
-    - 面板开着超过 deploy.READY_LOOK 秒（技能识别找过 READY）却没读到 READY：技能没就绪，放不了；
+    - 面板开着超过 skills.READY_LOOK 秒（技能识别找过 READY）却没读到 READY：技能没就绪，放不了；
     - 这名单位的一段就绪标记从点开以前一直亮到面板关上以后：点开以后没按技能。"""
     numbers = {c.value for c in event.skill} or {s.number for s in event.skills}
     skills = [s for s in event.skills if s.number in numbers and s.trigger == SkillTrigger.MANUAL and s.gives_cost]

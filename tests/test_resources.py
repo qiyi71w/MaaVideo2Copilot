@@ -6,7 +6,7 @@ from fake_upstream import gamedata_files, icon_png, maa_files, onnx_bytes
 from maavideo2copilot.cli import main
 from maavideo2copilot.resources import GAMEDATA, MAA, ResourceCache, ResourceError, open_resources
 from maavideo2copilot.resources import upstream as up
-from maavideo2copilot.resources.data import SP_BOOST, reactivates, skill_duration, skill_recharge
+from maavideo2copilot.resources.data import SP_BOOST, gives_token, reactivates, skill_duration, skill_recharge
 
 
 def cache_files(sha: str, upstream: up.Upstream = MAA):
@@ -256,3 +256,13 @@ def test_overload_and_stand_in_operators_reactivate_by_themselves():
     assert reactivates([level(20, description="技能期间技力回满后进入<@ba.vup>过载</>状态")], "")
     assert reactivates([level(20)], "受到致命伤时不撤退，而是切换为另一种状态")
     assert not reactivates([level(20, description="攻击力+100%")], "")
+
+
+def test_skill_that_gives_summon_cards_right_away_is_told_from_later_or_other_gains():
+    pieces = ["棋子"]
+    assert gives_token([level(-1, description="停止攻击；立即获得{cnt}枚<@ba.kw>棋子</>\\n装有20发弹药")], pieces)
+    assert gives_token([level(30, description="立刻获得战术锚点，攻击力+{atk:0%}")], ["战术锚点"])
+    # 技能结束时才获得、只给费用、召唤物只是变得可以部署、或者干员没有召唤物：不算
+    assert not gives_token([level(30, description="攻击力+{atk:0%}，技能结束后获得一枚棋子")], pieces)
+    assert not gives_token([level(30, description="立即获得{cost}点部署费用\\n技能期间棋子变为可部署")], pieces)
+    assert not gives_token([level(30, description="立即获得{cnt}枚棋子")], [])

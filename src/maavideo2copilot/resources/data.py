@@ -83,6 +83,9 @@ class Skill:
     # 放过以后技能会自己再次生效、头顶再出现一段生效标记：说明里有“过载”（技能期间技力回满进入过载），或者特性
     # 让干员受到致命伤时自己切换状态（结城理这样的替身干员）
     reactivates: bool = False
+    # 放出来以后待部署区立即多出这名干员的召唤物卡（说明里写着立即获得召唤物，例如望的“立即获得{cnt}枚棋子”），见
+    # gives_token
+    gives_token: bool = False
 
 
 @dataclass(frozen=True)
@@ -307,6 +310,17 @@ def passive_effect(entry: dict[str, Any], levels: Iterable[dict[str, Any]]) -> b
 def gives_cost(levels: Iterable[dict[str, Any]]) -> bool:
     """技能会不会直接给部署费用：各等级的说明里有获得、回复费用的写法（技能数值里的费用项在说明里写成这样）。"""
     return any(_GIVES_COST.search(_TAG.sub("", level.get("description") or "")) for level in levels)
+
+
+def gives_token(levels: Iterable[dict[str, Any]], summons: Iterable[str]) -> bool:
+    """技能放出来以后待部署区会不会立即多出召唤物卡：各等级的说明里，同一句（到句号、分号、逗号或换行为止）先写
+    “立即获得”或“立刻获得”，后写这名干员的一种召唤物（summons 是召唤物的名字），例如“立即获得{cnt}枚棋子”
+    “立刻获得战术锚点”。技能结束时才获得的（“技能结束后获得一个可靠电池”）、只是让召唤物可以部署的不算。"""
+    names = [re.escape(n) for n in dict.fromkeys(summons) if n]
+    if not names:
+        return False
+    pattern = re.compile(r"(立即|立刻)获得(?:(?!\\n)[^。；，\n])*?(" + "|".join(names) + ")")
+    return any(pattern.search(_TAG.sub("", level.get("description") or "")) for level in levels)
 
 
 # 外部技力回复最多让技力回复快到自然回复的几倍：区间的下限按它算（例如有回复技力的辅助干员在场）
@@ -590,10 +604,11 @@ class Resources:
         return "\n".join(_TAG.sub("", t) for t in texts if isinstance(t, str))
 
     def skills(self, char_id: str) -> list[Skill]:
-        """干员的技能列表，按一技能、二技能……排列，带触发方式、会不会直接给费用、充能次数和技能机制（持续时间、技力
-        回满的时间、会不会自己再次生效）。"""
+        """干员的技能列表，按一技能、二技能……排列，带触发方式、会不会直接给费用、充能次数、技能机制（持续时间、技力
+        回满的时间、会不会自己再次生效），以及放出来以后会不会立即多出召唤物卡。"""
         result = []
         trait = self._trait_text(char_id)
+        summons = [t.name for t in self.summons(char_id)]
         for entry in self._character(char_id)["skills"]:
             skill_id = entry.get("skillId")
             if skill_id is None:
@@ -620,6 +635,7 @@ class Resources:
                     skill_duration(levels),
                     skill_recharge(levels),
                     reactivates(levels, trait),
+                    gives_token(levels, summons),
                 )
             )
         return result

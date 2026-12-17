@@ -75,7 +75,8 @@ class SkillTrigger(StrEnum):
 @dataclass(frozen=True)
 class SkillInfo:
     """干员的一个技能：几技能、触发方式、会不会直接给部署费用、最多充能几次，以及技能机制（见 resources.Skill）：
-    持续的游戏秒数、技力回满要的游戏秒数（都是区间，说不准时为 None）、放过以后会不会自己再次生效。"""
+    持续的游戏秒数、技力回满要的游戏秒数（都是区间，说不准时为 None）、放过以后会不会自己再次生效，放出来以后待部署区
+    会不会立即多出召唤物卡。"""
 
     number: int
     trigger: SkillTrigger
@@ -87,6 +88,7 @@ class SkillInfo:
     duration: tuple[float, float] | None = None
     recharge: tuple[float, float] | None = None
     reactivates: bool = False
+    gives_token: bool = False
 
 
 class UnitKind(StrEnum):
@@ -408,6 +410,9 @@ class ReleaseBasis(StrEnum):
     # （select 指向那次点选），没看到按技能的直接后果
     ACTIVE = "active"
     COST = "cost"  # 会直接给费用的技能，点开这名单位以后费用随即跳升
+    # 放出来以后会立即多出召唤物卡的技能，点开这名单位（面板只开了一会儿、或者面板上读到过 READY）以后待部署区随即多出
+    # 召唤物卡
+    TOKEN = "token"
     VANISHED = "vanished"  # 就绪标记消失，没有看到点开或生效的画面：只是可能放了，要核对
     # 点开这名单位时，按技能机制技能早该又好了，就绪标记却很久没读到（画面上没有标记、或者读不出），点开后也看不到
     # 按技能的直接后果：看不出放没放，按放了算，要核对
@@ -421,7 +426,8 @@ class SkillEvent:
     - 手动技能（trigger 为 MANUAL）：头顶的技能就绪标记出现（ready_start）到消失（ready_end）是一段；released 是
       释放时刻，basis 是依据（见 ReleaseBasis）。点开后释放的，released 是那次点选面板消失的时刻、select 指向那次
       点选；没有点选、按标记判断的，released 是标记消失以后第一次读到别的读数的时刻。会直接给费用的技能点开后费用
-      跳升、却没读到就绪标记的，ready_start、ready_end 为 None。就绪了却一直没放时 released、basis 为 None。
+      跳升、会立即多出召唤物卡的技能点开后待部署区随即多出召唤物卡，却没读到就绪标记的，ready_start、ready_end 为
+      None。就绪了却一直没放时 released、basis 为 None。
     - unsure 为真：看不出放没放，要核对。点开时标记还在、还有充能（basis SELECT，released None）；标记消失、没看到
       点开或生效的画面（basis VANISHED）：单位还在场上时按放了算、released 有值，看不出单位还在不在时 released None；
       只凭深色标记推断的释放（basis ACTIVE）按放了算、released 有值。

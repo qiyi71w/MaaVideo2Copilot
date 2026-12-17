@@ -74,6 +74,7 @@ from maavideo2copilot.analyze.skills import (
     revise,
     skill_events,
     skill_stops,
+    token_read,
 )
 from maavideo2copilot.analyze.video import FRAME_HEIGHT, FRAME_WIDTH, UnsupportedVideo, Video
 from maavideo2copilot.draft import DEFAULT_THRESHOLDS, compile_draft, load_protocol
@@ -809,9 +810,10 @@ def follow_up(
         return finder.stays(samples, tiles[d], t) if d in tiles else None
 
     costs = [(s.time, s.cost) for s in samples if s.cost is not None]
+    tokens = [token_read(s.time, s.cards) for s in samples if s.cards is not None]
 
     def judge(clock_at: Callable[[float], float]) -> list[SkillEvent]:
-        return skill_events(events, selects, readings, left, ready_evidence, present, costs, clock_at)
+        return skill_events(events, selects, readings, left, ready_evidence, present, costs, clock_at, tokens)
 
     events_out = judge(game)
     report_skill_events(events_out)
