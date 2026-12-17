@@ -1103,7 +1103,7 @@ def test_pending_share_of_actions_is_reported_per_battle(tmp_path):
     assert any("s1：1/4（25%）" in line for line in lines)
 
 
-# 评审发现的边界情况。
+# 待确认目标配对的边界情况。
 
 
 @pytest.mark.parametrize(
