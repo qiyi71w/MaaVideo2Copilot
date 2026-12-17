@@ -740,7 +740,7 @@ def test_draft_and_evaluation_share_the_facing_rule_over_phases_skills_and_talen
 X, Y = "塔露拉", "德克萨斯"
 
 
-def deploy(name: str, location: list[int], **extra: Any) -> dict[str, Any]:
+def deploy(name: str, location: list[int] | None, **extra: Any) -> dict[str, Any]:
     return {"type": "Deploy", "name": name, "location": location, "direction": "Up", **extra}
 
 
@@ -920,6 +920,53 @@ def test_retreat_matches_the_unit_and_preplaced_devices_by_tile():
     wrong_tile = raw_draft([*actions, act("Retreat", location=[2, 3])], {"凯尔希": 0}, {1: "summon"})
     result = compare(wrong_tile.data, truth, PROTOCOL, units={MON3TR})
     assert counts(result, "retreat") == {"correct": 1, "silent_error": 2}  # 撤错格子：多出一次，漏掉一次
+
+
+PIECE = "棋子"
+
+
+def piece_on_device(draft_tile: list[int], candidates: list[list[int]] | None) -> dict[str, Any]:
+    """草稿把棋子部署在 draft_tile（candidates 不为 None 时部署格列为待确认项），之后按格子 [3, 2] 放技能；人写作业的
+    棋子在 [4, 1]，[3, 2] 上是预先摆在地图上的装置，技能放给它。"""
+    truth = raw_reference([deploy(PIECE, [4, 1]), act("Skill", location=[3, 2])], {})
+    draft = raw_draft([deploy(PIECE, draft_tile), act("Skill", location=[3, 2])], {}, {0: "summon"})
+    if candidates is not None:
+        draft.field("/actions/0/location", *candidates)
+    return compare(draft.data, truth, PROTOCOL, units={PIECE})
+
+
+@pytest.mark.parametrize(
+    ("candidates", "expected"),
+    [([[3, 2], [4, 1]], "pending_hit"), ([[3, 2], [0, 3]], "pending_miss")],
+    ids=["候选里有人写的格子", "候选里没有人写的格子"],
+)
+def test_tile_skill_after_a_pending_deploy_tile_follows_the_corrected_tile(candidates, expected):
+    # 部署格待确认、写下的是装置格：用户把部署格改对以后，按格子 [3, 2] 放的技能就是给装置的，和人写作业相同。
+    result = piece_on_device([3, 2], candidates)
+    assert counts(result, "skill_action") == {expected: 1}
+
+
+def test_tile_skill_after_a_wrong_deploy_tile_not_listed_is_still_a_silent_error():
+    assert counts(piece_on_device([3, 2], None), "skill_action") == {"silent_error": 2}
+
+
+def test_tile_skill_after_a_pending_deploy_tile_with_an_unverifiable_reference_tile_is_pending_miss():
+    # 人写作业的棋子格子参照无法核对（标签更正写了 null）：用户改了部署格以后它不在 [3, 2]，技能放给装置；正确的格子
+    # 无从核对，计“待确认但候选中没有正确值”。
+    truth = raw_reference([deploy(PIECE, None), act("Skill", location=[3, 2])], {})
+    draft = raw_draft([deploy(PIECE, [3, 2]), act("Skill", location=[3, 2])], {}, {0: "summon"})
+    draft.field("/actions/0/location", [3, 2], [4, 1])
+    result = compare(draft.data, truth, PROTOCOL, units={PIECE}, unverifiable={"/actions/0/location"})
+    assert counts(result, "skill_action") == {"pending_miss": 1}
+
+
+def test_tile_skill_that_already_hits_the_pending_deploy_stays_correct():
+    # 部署格待确认，写下的格子是对的；按这一格放的技能本来就给这个棋子，仍计正确。
+    truth = raw_reference([deploy(PIECE, [4, 1]), act("Skill", location=[4, 1])], {})
+    draft = raw_draft([deploy(PIECE, [4, 1]), act("Skill", location=[4, 1])], {}, {0: "summon"})
+    draft.field("/actions/0/location", [4, 1], [3, 2])
+    result = compare(draft.data, truth, PROTOCOL, units={PIECE})
+    assert counts(result, "skill_action") == {"correct": 1}
 
 
 def test_same_name_operator_and_summon_are_told_apart_by_role():

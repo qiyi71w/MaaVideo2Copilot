@@ -667,6 +667,10 @@ class _Unit:
     key: tuple[Any, ...]
     # 按名字认出这个单位时，名字和类别要与它相同才算同一个单位：对应上的部署取人写作业的名字和类别
     label: tuple[Any, bool]
+    # 草稿里部署格列为待确认项、又对应上了人写作业部署的单位：（人写作业的格子，这个格子在不在候选里）。按格子认目标时，
+    # 用户把部署格改对以后它在哪一格（见 _fixed）。人写作业的格子参照无法核对时是 (None, False)：改对以后不在任何写下的
+    # 格子上，正确值也不在候选里。其他单位是 None
+    fix: tuple[tuple[Any, ...] | None, bool] | None = None
 
 
 @dataclass(frozen=True)
@@ -701,6 +705,9 @@ class _Act:
     # 设置单位坐标动作改到的格子：写下的值，以及列为待确认项时的候选（没有列为待确认项时为 None）
     to: tuple[Any, ...] | None = None
     to_hits: frozenset[tuple[Any, ...]] | None = None
+    # 按格子认出的目标是部署格列为待确认项的单位时，用户把部署格改对以后认出的目标，以及改对用的格子在不在候选里
+    # （见 _fixed）；不依赖这样的待确认项时是 None
+    fix: tuple[tuple[Any, ...], bool] | None = None
 
 
 def _phase(options: Options, pointer: str, item: dict[str, Any]) -> _Phase:
@@ -740,6 +747,23 @@ def _resolve(
                 return (unit.key if unit.label == (name, is_operator) else written), unit
         return written, None
     return None, None
+
+
+def _fixed(field: list[list[Any]], location: Any) -> tuple[tuple[Any, ...], bool] | None:
+    """按格子认目标、这一格上最近放上去的单位的部署格列为待确认项时，用户把部署格改成人写作业的格子以后认出的目标：
+    改到别的格子的单位（人写作业的格子参照无法核对时，也当作改到了别处）不在这一格上，往前找这一格上更早放上去的
+    单位，都没有时是预先摆在地图上的单位。返回（目标，改对用的格子都在候选里）；最近放上去的单位不是这样的单位、
+    或者改对以后仍在这一格时返回 None。"""
+    if not is_location(location):
+        return None
+    hit, moved = True, False
+    for unit, tile in reversed(field):
+        if tile != location:
+            continue
+        if unit.fix is None or unit.fix[0] is not None and list(unit.fix[0]) == list(location):
+            return (unit.key, hit) if moved else None
+        hit, moved = hit and unit.fix[1], True
+    return (("tile", *location), hit) if moved else None
 
 
 def _walk(
@@ -783,12 +807,17 @@ def _walk(
 
         top, unit = resolve(names[0], targets[0])
         keys = {resolve(n, loc)[0] for n in names for loc in targets}
+        # 部署格列为待确认项的单位：按用户改对部署格以后认出的目标也算可能的目标（见 _fixed）
+        fixes = {} if moving else {tuple(loc): f for loc in locations if (f := _fixed(field, loc)) is not None}
+        keys |= {key for key, _ in fixes.values()}
+        fix = fixes.get(tuple(locations[0])) if not moving and is_location(locations[0]) else None
         pending = name_candidates is not None or (location_candidates is not None and not moving)
         hits = set()
         if pending:
             hit_names = names[:1] if name_candidates is None else name_candidates
             hit_locations = targets[:1] if location_candidates is None or moving else location_candidates
             hits = {resolve(n, loc)[0] for n in hit_names for loc in hit_locations}
+            hits |= {f[0] for loc in hit_locations if is_location(loc) and (f := fixes.get(tuple(loc))) and f[1]}
         labels = {_label(*resolve(n, loc)) for n in names for loc in targets}
         tiles = {tuple(loc) for loc in locations if is_location(loc)}
         place = next((tuple(tile) for entry, tile in field if entry is unit and is_location(tile)), None)
@@ -826,6 +855,7 @@ def _walk(
                     if moving and location_candidates is not None
                     else None
                 ),
+                fix=fix,
             )
         )
         if kind == RETREAT and unit is not None:
@@ -885,10 +915,16 @@ def _match_targets(tool: list[_Act], ref: list[_Act]) -> tuple[list[tuple[int, i
 
 def _paired_result(tool: _Act, ref: _Act) -> str:
     """对应上的一对动作的结果：目标列为待确认项时，候选里有人写作业的目标计“待确认且候选中有正确值”，没有计“待确认但
-    候选中没有正确值”；没有列为待确认项时，写下的目标就是人写作业的目标才算正确，否则是静默错误。"""
+    候选中没有正确值”；没有列为待确认项时，写下的目标就是人写作业的目标才算正确。写下的目标不对、但按格子认出的目标
+    取决于部署格列为待确认项的单位，用户把部署格改对以后目标对上时（见 _fixed），按改对用的格子在不在候选里计这两种
+    待确认；否则是静默错误。"""
     if tool.pending:
         return PENDING_HIT if ref.top in tool.hits else PENDING_MISS
-    return CORRECT if tool.top == ref.top else SILENT_ERROR
+    if tool.top == ref.top:
+        return CORRECT
+    if tool.fix is not None and tool.fix[0] == ref.top:
+        return PENDING_HIT if tool.fix[1] else PENDING_MISS
+    return SILENT_ERROR
 
 
 def _moved_result(tool: _Act, ref: _Act) -> str:
@@ -1116,7 +1152,13 @@ def _compare_actions(
         is_operator = t.kind.value == UnitKind.OPERATOR
         if i in tool_pair:
             r = ref[tool_pair[i]]
-            unit = _Unit(t.operator.value, is_operator, ("pair", tool_pair[i]), (r.operator, r.is_operator))
+            # 部署格列为待确认项：记下用户改对以后的格子（人写作业的格子）和它在不在候选里；参照无法核对时格子无从得知，
+            # 只知道正确值不能算在候选里
+            fix = None
+            if t.location.pending is not None:
+                cands = [c["value"] for c in t.location.pending["candidates"]]
+                fix = (None, False) if r.location is None else (tuple(r.location), r.location in cands)
+            unit = _Unit(t.operator.value, is_operator, ("pair", tool_pair[i]), (r.operator, r.is_operator), fix)
         else:
             label = (t.operator.value, is_operator)
             unit = _Unit(t.operator.value, is_operator, ("unit", *label), label)
