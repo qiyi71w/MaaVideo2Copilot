@@ -485,7 +485,7 @@ MON3TR_OPERATOR = Segment("Mon3tr", None, (20, 4), (2, 1))  # 降 16：干员 Mo
 
 @pytest.mark.parametrize("tail", [[], [CRATE]], ids=["凯尔希是最后一次骤降", "之后还有一次骤降"])
 def test_without_roster_summons_of_owners_identified_later_still_decide_the_role(res, tmp_path, tail):
-    # 没拍到编队：干员 Mon3tr 先部署、凯尔希后部署，召唤物候选取这一局识别出的全部干员的召唤物
+    # 没拍到编队：干员 Mon3tr 先部署、凯尔希后部署，召唤物候选取这个对局识别出的全部干员的召唤物
     events, finder = find(res, [MON3TR_OPERATOR, KALTSIT, *tail], tmp_path)
     assert "Mon3tr" in {u.name for u in finder.units}
     draft = draft_of(res, events, finder.units)
@@ -703,8 +703,8 @@ def test_cut_without_any_panel_between_scanned_frames_is_still_rejected(res, tmp
 # ---- 最终评审修复轮 ----
 
 
-# FR-3：两局按转场切开，10 帧/秒，扫描每 2 帧取一帧。帧 0–19 是第一局的开场转场，20–79 是第一局战斗：60–65 拖障碍物
-# （费用一直是 99，没有骤降），之后待部署区读不出，只有第一局的最后一个战斗帧 78 读到障碍物的卡 ×3 → ×2。
+# FR-3：两个对局按转场切开，10 帧/秒，扫描每 2 帧取一帧。帧 0–19 是第一个对局的开场转场，20–79 是第一个对局战斗：60–65 拖障碍物
+# （费用一直是 99，没有骤降），之后待部署区读不出，只有第一个对局的最后一个战斗帧 78 读到障碍物的卡 ×3 → ×2。
 # 80–119 是转场（100 起是第二局的开场标题），120–179 是第二局战斗，180 起是结算。
 
 

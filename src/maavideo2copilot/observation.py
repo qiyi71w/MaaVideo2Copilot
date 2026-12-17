@@ -101,7 +101,7 @@ class UnitKind(StrEnum):
 
 @dataclass(frozen=True)
 class Unit:
-    """本局可能部署的一种召唤物或关卡装置。"""
+    """这个对局可能部署的一种召唤物或关卡装置。"""
 
     name: str
     kind: UnitKind  # SUMMON 或 DEVICE
@@ -540,7 +540,7 @@ class DeploymentObservation:
     speed_toggles: tuple[SpeedToggle, ...]
     deployments: tuple[DeployEvent, ...]
     battle_end: Evidence  # 第一张结算画面
-    units: tuple[Unit, ...] = ()  # 本局识别身份时用到的召唤物和关卡装置候选；名字和干员相同时是同名冲突
+    units: tuple[Unit, ...] = ()  # 这个对局识别身份时用到的召唤物和关卡装置候选；名字和干员相同时是同名冲突
     possible_cuts: tuple[PossibleCut, ...] = ()  # 可能剪掉了一段的位置
     camera_moves: tuple[CameraMove, ...] = ()  # 对局中途的镜头移动
     selects: tuple[UnitSelect, ...] = ()  # 点选场上单位，按时间排列

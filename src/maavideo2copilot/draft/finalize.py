@@ -348,8 +348,8 @@ def _pending_issues(copilot: dict[str, Any], pending: list[dict[str, Any]], gene
 
 
 def _review_issues(copilot: dict[str, Any], item: dict[str, Any], label: str) -> list[str]:
-    """核对型待确认项：指向一个位置（/actions/N 是第 N 个动作之前，N 可以等于动作数），选了已补上时 actions 里要有
-    补上的动作，选了没有漏掉时 actions 要是空的。"""
+    """核对型待确认项：指向一个位置（/actions/N 是第 N+1 个动作（从 0 数的第 N 个）之前，N 可以等于动作数），选了已补上
+    时 actions 里要有补上的动作，选了没有漏掉时 actions 要是空的。"""
     m = _ACTION_POINTER.fullmatch(item["pointer"])
     if m is None or int(m.group(1)) > len(copilot["actions"]):
         return [f"{label}：核对型待确认项必须指向作业里的一个位置，/actions/N 表示第 N 个动作之前"]

@@ -36,7 +36,7 @@ SLOW_RATE = 0.2  # 子弹时间（点开场上单位以后的慢放）里游戏�
 # 点开同一名干员后马上按她自己的技能、撤退的界线（现实秒）：点开到按下不超过它，算这个动作本身的操作，不写子弹时间。
 # 在校准集上定（见 docs/draft.md）
 QUICK_PRESS = 1.5
-# 同一名干员两次自动释放之间至少隔的现实毫秒：MAA v5.8.1 BattleHelper::use_all_ready_skill 的 min_frame_interval。
+# 同一名干员两次自动释放之间至少隔的现实毫秒：MAA v6.23.4 BattleHelper::use_all_ready_skill 的 min_frame_interval。
 # 显式技能动作的点击不算在里面，所以技能用法动作要自己和前面的技能动作隔开这么久
 USAGE_GAP = 1500
 

@@ -166,7 +166,7 @@ def scan(video: Video, reader: ScreenReader) -> list[Scanned]:
 
 
 def by_battle_cost_position(samples: Sequence[Scanned]) -> list[Scanned]:
-    """按准入切出的对局分别选费用的读取位置。扫描时的读数按整个文件计票，后一局开头会沿用前一局的位置；这里先按
+    """按准入切出的对局分别选费用的读取位置。扫描时的读数按整个文件计票，后一个对局开头会沿用前一个对局的位置；这里先按
     “至少一个位置读得出费用、击杀数也读得出”切出对局（切分不依赖选了哪个位置），第二个及以后的对局从自己的第一帧
     （包括开场标题出现之前、准入回溯进来的战斗帧）重新计票，每一帧按到这一帧为止票数最多的位置读费用（见 Reading.at），
     票数记进 cost_votes。第一个对局沿用从文件开头起的票数，单个对局的视频读数和扫描时相同。对局中途读到像关卡代号的
@@ -525,7 +525,7 @@ def analyze(
             )
         )
         frames = dict(video.pick(s.index for s in settlement))
-        # 只看左上角读得出本关代号的结算画面：没拍到本局结算、紧接着剪进来别的对局的结算画面不算
+        # 只看左上角读得出本关代号的结算画面：没拍到这个对局结算、紧接着剪进来别的对局的结算画面不算
         code = guess.infos[guess.stage[0].value].code
         ours = [s for s in settlement if _has_code(reader.settlement_code(frames[s.index]), code)]
         emblem = ToughEmblem(resources.tough_emblem())

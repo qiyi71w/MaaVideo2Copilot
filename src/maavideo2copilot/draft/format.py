@@ -8,8 +8,8 @@ FORMAT_VERSION = 1
 FIELD = "field"  # 指向作业里的一个字段，候选是这个字段可能的取值
 ACTION = "action"  # 指向整个动作，候选只有保留和删除；不改作业内容
 CATEGORY = "category"  # 指向一个部署动作，候选是单位的类别（observation.UnitKind 的取值）：干员、召唤物或关卡装置
-# 核对型：指向两个动作之间的位置（/actions/N 指第 N 个动作之前），这里可能剪掉了一段、少了动作。候选是没有漏掉和
-# 已补上；补上时把漏掉的动作写进这一项的 actions，定稿处理完其他待确认项以后插到这个位置。
+# 核对型：指向两个动作之间的位置（/actions/N 指第 N+1 个动作（从 0 数的第 N 个）之前），这里可能剪掉了一段、少了动作。
+# 候选是没有漏掉和已补上；补上时把漏掉的动作写进这一项的 actions，定稿处理完其他待确认项以后插到这个位置。
 REVIEW = "review"
 
 KEEP = "keep"
@@ -61,7 +61,8 @@ class DifficultyBasisJSON(TypedDict):
     evidence: list[EvidenceJSON]  # 开战前画面；没拍到或由参数指定时为空
 
 
-# 提示的类型：镜头移动。pointer 指向一个位置（/actions/N 是第 N 个动作之前），作业要在这里补移动镜头动作。
+# 提示的类型：镜头移动。pointer 指向一个位置（/actions/N 是第 N+1 个动作（从 0 数的第 N 个）之前），作业要在这里补移动
+# 镜头动作。
 CAMERA_MOVE = "camera_move"
 
 

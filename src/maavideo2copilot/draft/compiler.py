@@ -310,7 +310,8 @@ class _Builder:
         self.add(pointer, ACTION, [reason], candidates, evidence)
 
     def review(self, pointer: str, cut: PossibleCut) -> None:
-        """核对型待确认项：pointer 指向一个位置（/actions/N 是第 N 个动作之前），这里可能剪掉了一段、少了动作。"""
+        """核对型待确认项：pointer 指向一个位置（/actions/N 是第 N+1 个动作（从 0 数的第 N 个）之前），这里可能剪掉了一段、
+        少了动作。"""
         candidates: list[CandidateJSON] = [
             {"value": NONE_MISSING, "confidence": None},
             {"value": INSERTED, "confidence": None},
@@ -1180,8 +1181,8 @@ def _all_hints(
 
 
 def _camera_hint(position: int, move: CameraMove, deploys_after: bool) -> HintJSON:
-    """镜头移动的提示：pointer 指向一个位置（/actions/N 是第 N 个动作之前），要在这里补移动镜头动作。deploys_after：
-    这以后还有部署。"""
+    """镜头移动的提示：pointer 指向一个位置（/actions/N 是第 N+1 个动作（从 0 数的第 N 个）之前），要在这里补移动镜头
+    动作。deploys_after：这以后还有部署。"""
     kills = f"（移动前击杀数 {move.kills}）" if move.kills is not None else ""
     if not deploys_after:
         after = "这以后草稿里没有部署；作业里之后还有按格子写的动作（例如技能、撤退）时，同样要先补上这个动作。"
@@ -1510,7 +1511,7 @@ def _hints(
     类别未定的部署（unsure_at）也要看：选召唤物或关卡装置时同样可能拖错卡。
 
     卡在不在待部署区以画面读数（DeploySignals.operator_card_waiting）为准；没读到时按编队名单和部署顺序推断：
-    同名干员在编队名单里、或者这一局确定部署过，而在这一步之前还没有部署，卡就还在待部署区。"""
+    同名干员在编队名单里、或者这个对局确定部署过，而在这一步之前还没有部署，卡就还在待部署区。"""
     operators = set(roster) | {
         a.get("name")
         for i, (a, k) in enumerate(zip(actions, unit_kinds))

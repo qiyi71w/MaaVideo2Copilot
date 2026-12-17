@@ -1,5 +1,6 @@
 """移镜：合成的常规机位画面序列（整体平移、缓慢平移、换到地图另一处、侧视机位、暂停、局部变化），按相机模型渲染的
-地面，以及移镜前后的部署经过 DeployFinder 和草稿编译器的结果、移镜时间窗里准入找到的可能剪辑。"""
+地面；同样的画面经过扫描（pipeline.scan）的筛选以后找移镜；以及移镜前后的部署经过 DeployFinder 和草稿编译器的结果、
+移镜时间窗里准入找到的可能剪辑。"""
 
 import itertools
 import math
@@ -16,6 +17,7 @@ from test_admission import no_operators
 from test_deploy_confirm import FLIP, PREPLACED, Timeline, drag
 from test_deploy_direction import DRAG, FRAMES, LANDED, SIDE, TILE, Catalog, FakeReader, FakeVideo, deploy_frame
 from test_draft_compiler import compile_, items_at, observe
+from test_screen_reader import NO_ICONS, BattleOcr, size
 
 from maavideo2copilot.analyze.admission import admit
 from maavideo2copilot.analyze.camera import (
@@ -28,9 +30,9 @@ from maavideo2copilot.analyze.camera import (
 )
 from maavideo2copilot.analyze.deploy import CameraSegment, DeployFinder, Sample, StageGeometry, tile_candidates
 from maavideo2copilot.analyze.identity import Identifier
-from maavideo2copilot.analyze.pipeline import camera_segments, cuts_outside_moves
+from maavideo2copilot.analyze.pipeline import camera_segments, cuts_outside_moves, scan
 from maavideo2copilot.analyze.projection import ground_point, screen_point, tile_centers, tile_world
-from maavideo2copilot.analyze.screen import Screen
+from maavideo2copilot.analyze.screen import PANEL_TABS_REGION, Screen, ScreenReader
 from maavideo2copilot.analyze.video import FRAME_HEIGHT, FRAME_WIDTH, UnsupportedVideo
 from maavideo2copilot.observation import Flag
 from maavideo2copilot.resources import open_resources
@@ -134,6 +136,80 @@ def test_side_view_pause_and_local_changes_are_not_moves(middle):
 def test_camera_animation_at_the_start_of_the_battle_is_not_a_move():
     result = find_moves(frames([render((1.5, 0.0))] * 3 + [render((0.7, 0.0))] * 3 + OPENING))
     assert result.moves == () and result.unsettled is None
+
+
+# ---- 经过扫描的筛选：和 analyze 一样，只拿 pipeline.scan 留了缩略图的扫描帧找移镜 ----
+# 假识别按裁图尺寸作答（test_screen_reader.BattleOcr）：每一帧都读得出费用和击杀数；有信息面板的帧把页签读成
+# “特性 技能”，是侧视机位（拖卡、点开场上单位）。侧视机位的镜头转向、拉近，这里用一个平移过的视角代替：要是混进比较，
+# 就是一次移镜。
+
+PANEL_VIEW = render((3.0, 0.0))
+PANEL_TABS = size(PANEL_TABS_REGION)
+
+
+class PanelVideo:
+    """5 帧/秒的扫描帧。script 依次是 (画面, 有没有信息面板)；交出画面以前先告诉假识别面板的页签读成什么。"""
+
+    fps = 5.0
+
+    def __init__(self, ocr, script):
+        self.ocr, self.script = ocr, script
+        self.frame_count = len(script)
+
+    def time(self, index):
+        return round(index / self.fps, 3)
+
+    def scan(self, step):
+        for i, (image, panel) in enumerate(self.script):
+            self.ocr.answers[PANEL_TABS] = "特性 技能" if panel else ""
+            yield i, image, 2.0
+
+
+def scanned_moves(script):
+    """扫描 script，再和 analyze 一样拿有缩略图（扫描认作常规机位战斗画面）的扫描帧找移镜。"""
+    ocr = BattleOcr()
+    samples = scan(PanelVideo(ocr, script), ScreenReader(ocr, elite_icons=None, role_icons=NO_ICONS))
+    return find_moves([ViewFrame(s.index, s.time, s.thumb) for s in samples if s.thumb is not None])
+
+
+def regular(images):
+    """常规机位的画面：没有信息面板。"""
+    return [(img, False) for img in images]
+
+
+def test_scanned_view_translation_is_a_move():
+    # 开局视角以后拖了一次卡，接着镜头整体平移：扫描留下的常规机位画面里找得到这次移镜
+    script = regular(OPENING) + [(PANEL_VIEW, True)] * 5 + regular([render((1.5, 0.0))] * 12)
+    result = scanned_moves(script)
+    (move,) = result.moves
+    assert (move.before.time, move.after.time) == (6.8, 8.0) and result.unsettled is None
+
+
+def select_transition():
+    """点开时镜头转过去、还没出现面板的过渡帧：扫描认作常规机位。"""
+    return regular([tilted(BASE)] * 2)
+
+
+@pytest.mark.parametrize(
+    "middle",
+    [
+        pytest.param(lambda: [(PANEL_VIEW, True)] * 15, id="拖卡"),
+        pytest.param(
+            lambda: select_transition() + [(PANEL_VIEW, True)] * 15 + select_transition(), id="点选和它的过渡帧"
+        ),
+        pytest.param(lambda: regular([(BASE * 0.55).astype(np.uint8)] * 15), id="暂停变暗"),
+        # 点开场上单位以后的子弹时间：侧视机位停 10 秒，画面里的单位慢慢挪动
+        pytest.param(lambda: [(with_blob(PANEL_VIEW, x), True) for x in range(300, 350)], id="慢放"),
+    ],
+)
+def test_scanned_drags_selects_pauses_and_slow_motion_are_not_moves(middle):
+    middle = middle()
+    script = regular(OPENING) + middle + regular([BASE] * 10)
+    result = scanned_moves(script)
+    assert result.moves == () and result.unsettled is None
+    if any(panel for _, panel in middle):
+        # 侧视机位的画面不经扫描筛掉、直接拿来比较，会被当成移镜：上面的结论靠的是扫描把它们挡在外面
+        assert find_moves(frames([img for img, _ in script])).moves
 
 
 def test_view_that_never_settles_is_reported_from_the_last_frame_of_the_old_view():

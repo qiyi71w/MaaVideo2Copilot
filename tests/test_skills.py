@@ -652,20 +652,25 @@ def test_one_cost_jump_after_opening_two_cost_skill_units_is_only_the_later_ones
 
 
 @pytest.mark.parametrize(
-    "case",
-    ["not-a-cost-skill", "retreat-refund", "misread", "jump-long-after"],
+    ("skills", "costs", "select"),
+    [
+        (MANUAL, COSTS, select_at(22.1, 22.3)),
+        (COSTLY, [(21.8, 9), (22.0, 9), (22.2, 9), (22.4, 18), (22.6, 9), (22.8, 10)], select_at(22.1, 22.3)),
+        (COSTLY, COSTS, select_at(19.0, 19.2)),  # 点开 3 秒多以后才跳升
+    ],
+    ids=["not-a-cost-skill", "misread", "jump-long-after"],
 )
-def test_cost_jump_that_is_not_this_skill_is_not_a_release(case):
-    skills, costs, select = COSTLY, COSTS, select_at(22.1, 22.3)
-    retreat = case == "retreat-refund"  # 撤退返还的费用
-    if case == "not-a-cost-skill":
-        skills = MANUAL
-    elif case == "misread":
-        costs = [(21.8, 9), (22.0, 9), (22.2, 9), (22.4, 18), (22.6, 9), (22.8, 10)]
-    else:
-        select = select_at(19.0, 19.2)
-    events = skill_events([costly(skills)], [select], {0: idle(18.0, 26.0)}, left=lambda k: retreat, costs=costs)
+def test_cost_jump_that_is_not_this_skill_is_not_a_release(skills, costs, select):
+    events = skill_events([costly(skills)], [select], {0: idle(18.0, 26.0)}, costs=costs)
     assert [e.released for e in events] == []
+
+
+@pytest.mark.parametrize("retreat", [False, True], ids=["stayed", "retreat-refund"])
+def test_cost_jump_right_after_opening_a_unit_that_then_retreated_is_the_refund(retreat):
+    # 点开和费用跳升都和给费技能释放的正例相同，只差这次点开以后单位撤下了：跳升是撤退返还的费用，不算释放
+    rs = idle(20.0, 26.0)
+    events = skill_events([costly()], [select_at(22.1, 22.3)], {0: rs}, left=lambda k: retreat, costs=COSTS)
+    assert [e.released for e in events] == ([] if retreat else [22.3])
 
 
 def test_vanish_follow_up_uses_detector_boxes_to_tell_the_unit_stayed(res, tmp_path):

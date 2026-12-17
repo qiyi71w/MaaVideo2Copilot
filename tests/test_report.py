@@ -340,7 +340,7 @@ def test_hints_section_without_hints(tmp_path):
 
 
 def test_name_items_say_name_for_summons_and_devices_and_operator_for_operators(tmp_path):
-    from test_summon_identity import CRATE, MON3TR, OPERATOR, SUMMON, UP, compile_, event, observe
+    from test_summon_identity import CRATE, DEVICE, MON3TR, OPERATOR, SUMMON, UP, compile_, event, observe
 
     from maavideo2copilot.observation import Candidate
 
@@ -352,11 +352,12 @@ def test_name_items_say_name_for_summons_and_devices_and_operator_for_operators(
             event(20.0, "凯尔希", direction=UP),
             event(30.0, "Mon3tr", direction=UP, kind=(Candidate(SUMMON, 1.0),)),
             event(40.0, "冻河", direction=UP),
+            event(50.0, "障碍物", location=(2, 2), direction_ui=False, kind=(Candidate(DEVICE, 1.0),)),
             units=(MON3TR, CRATE),
         )
     )
     actions = draft["copilot"]["actions"]
-    for i, names in ((1, ("Mon3tr", "障碍物")), (2, ("冻河", "凯尔希"))):
+    for i, names in ((1, ("Mon3tr", "障碍物")), (2, ("冻河", "凯尔希")), (3, ("障碍物", "Mon3tr"))):
         actions[i]["name"] = None
         draft["pending"].append(
             {
@@ -368,14 +369,16 @@ def test_name_items_say_name_for_summons_and_devices_and_operator_for_operators(
                 "evidence": [],
             }
         )
-    assert draft["unit_kinds"][1:3] == [SUMMON, OPERATOR]
+    assert draft["unit_kinds"][1:4] == [SUMMON, OPERATOR, DEVICE]
     write_report(tmp_path, draft)
     page = Page((tmp_path / REPORT_FILE).read_text("utf-8"))
-    # 待确认区和时间线的链接用同一个说法：召唤物写“名字”，干员仍写“干员”
+    # 待确认区和时间线的链接用同一个说法：召唤物和关卡装置写“名字”，干员仍写“干员”
     assert "第 2 个动作（部署召唤物 （名字未定），格子 [1, 1]）的名字" in page.text["n1"]
     assert "n1 名字" in page.classes["a2", "flags"]
     assert "第 3 个动作（部署 （干员未定），格子 [1, 1]）的干员" in page.text["n2"]
     assert "n2 干员" in page.classes["a3", "flags"]
+    assert "第 4 个动作（部署关卡装置 （名字未定），格子 [2, 2]）的名字" in page.text["n3"]
+    assert "n3 名字" in page.classes["a4", "flags"]
 
 
 def test_review_item_shows_its_position_frames_and_choices(tmp_path):

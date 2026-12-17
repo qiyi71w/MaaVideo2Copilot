@@ -101,7 +101,7 @@ def test_summon_name_from_candidates_is_a_summon_without_skill_or_role():
 
 
 def test_summon_names_outside_the_candidates_are_not_matched():
-    # 本局候选里没有障碍物（不是编队干员的召唤物，也不在本关 tokenCards 里）：不会凭空认出它
+    # 这个对局候选里没有障碍物（不是编队干员的召唤物，也不在本关 tokenCards 里）：不会凭空认出它
     identity = identify("障碍物", units=(MON3TR,))
     assert identity.name == ()
 
@@ -367,7 +367,8 @@ def test_tied_name_candidates_keep_the_unit_order_under_any_hash_seed():
     orders = {
         subprocess.run(
             [sys.executable, "-c", TIED_NAMES],
-            env={**os.environ, "PYTHONHASHSEED": str(seed)},
+            # 子进程按 UTF-8 写出中文名字：Windows 上管道的默认编码不是 UTF-8
+            env={**os.environ, "PYTHONHASHSEED": str(seed), "PYTHONIOENCODING": "utf-8"},
             capture_output=True,
             text=True,
             encoding="utf-8",

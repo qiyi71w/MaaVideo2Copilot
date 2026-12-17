@@ -4,13 +4,6 @@ from dataclasses import replace
 import pytest
 
 from maavideo2copilot.draft import Threshold, Thresholds, compile_draft
-from maavideo2copilot.draft.compiler import (
-    DOUBT_REASONS,
-    REDEPLOY_REASON,
-    SKILL_UNREAD_REASON,
-    SKILL_UNSURE_REASON,
-    UNCONFIRMED_TAIL,
-)
 from maavideo2copilot.observation import (
     CameraMove,
     Candidate,
@@ -224,7 +217,9 @@ def test_unexplained_redeploy_item_points_at_the_whole_action_with_keep_or_delet
     }
     [item] = items_at(draft, "/actions/1")
     assert item["kind"] == "action"
-    assert item["reason"] == REDEPLOY_REASON
+    # 说清为什么要核对（同一名干员又部署了、之前没看到它撤下）和怎么处理
+    assert "同一名干员再次部署" in item["reason"] and "没有看到上一次部署的它撤退或离场" in item["reason"]
+    assert "保留还是删除" in item["reason"]
     assert [c["value"] for c in item["candidates"]] == ["keep", "delete"]
     assert [o["name"] for o in draft["copilot"]["opers"]] == ["德克萨斯"]
 
@@ -487,10 +482,10 @@ def test_unclear_releases_keep_the_guess_and_ask_with_the_reason():
     draft = compile_(with_skills(obs, released(0, 30.0, unsure=True), unread=(1,)))
     assert [o["skill_usage"] for o in draft["copilot"]["opers"]] == [0, 0]
     [unsure] = items_at(draft, "/opers/0/skill_usage")
-    assert SKILL_UNSURE_REASON in unsure["reason"]
+    assert "点开这名干员时技能是就绪的" in unsure["reason"] and "就绪标记还在" in unsure["reason"]
     assert [c["value"] for c in unsure["candidates"]] == [0, 2]  # 放了一次或没放
     [unread] = items_at(draft, "/opers/1/skill_usage")
-    assert SKILL_UNREAD_REASON in unread["reason"]
+    assert "就绪标记大半时间在画面外或被界面挡住" in unread["reason"] and "看不出放过几次技能" in unread["reason"]
 
 
 def test_skill_number_is_not_asked_when_it_cannot_change_execution():
@@ -533,8 +528,10 @@ def test_select_and_skill_events_sit_on_the_timeline_with_every_field():
 def test_unconfirmed_reason_names_the_actual_negative_clue():
     event = replace(deploy(18.0, "塔露拉", flags={Flag.UNCONFIRMED}), doubts=frozenset({Doubt.REMAINING_UP}))
     [item] = items_at(compile_(observe([event])), "/actions/0")
-    assert item["reason"] == f"{DOUBT_REASONS[Doubt.REMAINING_UP]}；{UNCONFIRMED_TAIL}"
-    assert "检测器没有在格子上看到单位" not in item["reason"]
+    clue, tail = item["reason"].split("；", 1)
+    # 写的是这次真正读到的反面线索：剩余可放置角色加了 1，不是别的线索；后面接着说部署没有确认、要决定保留还是删除
+    assert "“剩余可放置角色”加了 1" in clue and "检测器没有在格子上看到单位" not in clue
+    assert "不能确定这次真的部署了" in tail and "保留还是删除" in tail
 
 
 def test_operator_without_skills_still_gets_zero_and_no_items():

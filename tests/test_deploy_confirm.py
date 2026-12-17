@@ -14,7 +14,6 @@ from maavideo2copilot.analyze.identity import Identifier
 from maavideo2copilot.analyze.ocr import Text
 from maavideo2copilot.analyze.pipeline import stage_devices, summons_of
 from maavideo2copilot.analyze.screen import DRONE, Card, PanelText, Screen
-from maavideo2copilot.draft.compiler import DOUBT_REASONS, UNCONFIRMED_TAIL, UNIT_DIRECTION_REASON
 from maavideo2copilot.draft.format import ACTION, FIELD
 from maavideo2copilot.observation import Candidate, DeploySignals, Doubt, Flag, Unit, UnitKind
 from maavideo2copilot.resources import open_resources
@@ -272,7 +271,10 @@ def test_drag_and_drop_without_any_confirmation_is_kept_as_an_operation_item(res
     assert Flag.UNCONFIRMED in event.flags
     draft = draft_of(res, [event])
     (item,) = [p for p in draft["pending"] if p["kind"] == ACTION]
-    assert item["reason"] == f"{DOUBT_REASONS[Doubt.NO_SIGNAL]}；{UNCONFIRMED_TAIL}"
+    clue, tail = item["reason"].split("；", 1)
+    # 三样确认线索都没有：格子上没检测到单位，卡片和“剩余可放置角色”也没变；后面说部署没有确认、要决定保留还是删除
+    assert "检测器没有在格子上看到单位" in clue and "“剩余可放置角色”也没有看出变化" in clue
+    assert "不能确定这次真的部署了" in tail and "保留还是删除" in tail
     assert [c["value"] for c in item["candidates"]] == ["keep", "delete"]
     assert any("chosen 为 null" in issue for issue in rejected(draft))
     deleted = choose(draft)
@@ -307,7 +309,9 @@ def test_directional_summon_without_a_found_direction_ui_lists_the_four_directio
     ]
     draft = draft_of(res, events)
     (item,) = [p for p in draft["pending"] if p["pointer"] == "/actions/1/direction"]
-    assert UNIT_DIRECTION_REASON in item["reason"]
+    # 说的是这个单位本身的攻击范围随朝向变化、要按视频填朝向，不给“无”这个选项
+    assert "这个单位的攻击范围随朝向变化" in item["reason"] and "按视频填朝向" in item["reason"]
+    assert '"None"' not in item["reason"]
     assert [c["value"] for c in item["candidates"]] == ["Up", "Right", "Down", "Left"]
     assert draft["copilot"]["actions"][2]["direction"] == "None"
 

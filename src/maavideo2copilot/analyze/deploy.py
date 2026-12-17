@@ -684,11 +684,11 @@ class DeployFinder:
     def find(self, samples: Sequence[Sample]) -> list[DeployEvent]:
         """samples 是对局内的扫描结果，按时间排列。
 
-        召唤物的候选取编队名单里各干员的召唤物；没拍到编队界面时，识别每次部署时取这一局在这次部署之前识别出的
-        干员的召唤物（召唤物的卡在主人部署以后才出现在待部署区），全部部署识别完以后 units 再补上这一局识别出的
+        召唤物的候选取编队名单里各干员的召唤物；没拍到编队界面时，识别每次部署时取这个对局在这次部署之前识别出的
+        干员的召唤物（召唤物的卡在主人部署以后才出现在待部署区），全部部署识别完以后 units 再补上这个对局识别出的
         全部干员的召唤物，草稿按这个完整的集合判断同名冲突。识别出的干员含没有确认信号的部署：用户可能保留它，
         这时它的召唤物仍然要参与同名判断。
-        预填的干员名和这一局里更早确认部署过的干员相同、这次也有确认信号时，干员离场后又部署了一次：这次部署加上
+        预填的干员名和这个对局里更早确认部署过的干员相同、这次也有确认信号时，干员离场后又部署了一次：这次部署加上
         “再部署”标记。没有确认信号的同名候选不加，草稿按它没有确认的原因问保留还是删除。召唤物和关卡装置可以反复部署，
         不加这个标记；类别还没定下来的部署、没有确认信号的部署也不算已部署的干员。
         移镜后视角估不出来的一段，在识别它的第一次部署之前先推测视角（见 _guess_views）。
@@ -699,8 +699,8 @@ class DeployFinder:
         """
         by_index = {s.index: s for s in samples}
         deployed: list[Tile] = []
-        names: dict[str, None] = {}  # 这一局已部署、确定是干员的名字，按部署顺序
-        owners: dict[str, None] = {}  # 这一局识别出的干员（含没有确认信号的部署），取召唤物用
+        names: dict[str, None] = {}  # 这个对局已部署、确定是干员的名字，按部署顺序
+        owners: dict[str, None] = {}  # 这个对局识别出的干员（含没有确认信号的部署），取召唤物用
         events: list[DeployEvent] = []
         self.drags = []
         self._starts = {}
@@ -791,7 +791,7 @@ class DeployFinder:
         """第 k 次骤降落在移动后视角估不出来、还没推测过视角的一段里时，先读一遍这段里的各次部署，按朝向选择 UI 的
         位置推测几种可能的视角（camera.shift_hypotheses），补进 self.geo。移镜过程中的部署（见 CameraSegment.settled）
         可能还是移镜前的视角，不拿来推测。这段里有部署、却推不出任何视角时（例如部署都没有朝向选择界面），格子无从
-        换算，这一局不受支持。"""
+        换算，这个对局不受支持。"""
         segment = self.geo.segment(drops[k].after.index)
         if segment is None or segment.shift is not None or segment.hypotheses:
             return

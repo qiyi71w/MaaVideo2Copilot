@@ -191,10 +191,10 @@ def cost_drops(samples, battle):
 
 
 OPENING = [{"title": "1-7"}] * 2  # 开场转场上的关卡标题
-# 前一局：费用在低一些的位置，常见位置把“11”读成“1”；20 帧（4 秒），超过开场标题叠在战斗画面上的时长
+# 前一个对局：费用在低一些的位置，常见位置把“11”读成“1”；20 帧（4 秒），超过开场标题叠在战斗画面上的时长
 LOW = {UPPER: ("1", 0.90), LOWER: ("11", 0.99)}
 FIRST = [{**LOW, "kills": "0/7"}] + [{**LOW, "kills": "3/7"}] * 19
-# 后一局：费用在常见位置，开头真实的费用是 11 → 8（一次部署）；低一些的位置裁掉数字上半截，读成 8、87
+# 后一个对局：费用在常见位置，开头真实的费用是 11 → 8（一次部署）；低一些的位置裁掉数字上半截，读成 8、87
 SECOND = [
     {UPPER: ("11", 0.97), LOWER: ("8", 0.95), "kills": "0/7"},
     {UPPER: ("8", 0.99), LOWER: ("8", 0.96), "kills": "0/7"},
@@ -205,8 +205,8 @@ SECOND = [
 
 @pytest.mark.parametrize("between", [OPENING, []], ids=["after-a-transition", "title-after-the-first-battle-frames"])
 def test_each_battle_reads_cost_where_it_shows_it(between):
-    # 一个文件里拼着两种录屏布局的对局，后一局的读数和单独分析后一局一样。两局之间可能隔着开场转场，也可能直接剪在
-    # 一起、后一局的战斗画面比标题早几帧（准入把后一局的起点回溯到这些帧），开头的费用骤降不能读丢
+    # 一个文件里拼着两种录屏布局的对局，后一个对局的读数和单独分析后一个对局一样。两个对局之间可能隔着开场转场，也可能
+    # 直接剪在一起、后一个对局的战斗画面比标题早几帧（准入把后一个对局的起点回溯到这些帧），开头的费用骤降不能读丢
     alone, (only,) = scanned(SECOND)
     assert battle_costs(alone, only)[:3] == [11, 8, 8]
     assert cost_drops(alone, only) == [(11, 8)]
@@ -217,8 +217,8 @@ def test_each_battle_reads_cost_where_it_shows_it(between):
 
 
 def test_frames_that_become_battle_after_the_cost_revote_have_view_thumbs():
-    # 前一局费用只在低一些的位置读得出、票数多；后一局只在常见位置读得出。扫描时后一局按前一局的位置读不出费用，
-    # 分局重算后才是战斗画面：这些帧也要有比较视角用的缩略图，其他画面没有
+    # 前一个对局费用只在低一些的位置读得出、票数多；后一个对局只在常见位置读得出。扫描时后一个对局按前一个对局的位置读
+    # 不出费用，分局重算后才是战斗画面：这些帧也要有比较视角用的缩略图，其他画面没有
     first = [{LOWER: ("11", 0.99), "kills": "0/7"}] + [{LOWER: ("11", 0.99), "kills": "3/7"}] * 19
     second = [{UPPER: ("8", 0.99), "kills": "0/7"}] * 10
     samples, (_, battle) = scanned(OPENING + first + OPENING + second)
@@ -231,7 +231,7 @@ def test_frames_that_become_battle_after_the_cost_revote_have_view_thumbs():
 @pytest.mark.parametrize("kills", ["0/7", ""], ids=["kills-zero", "kills-unread"])
 def test_a_title_read_in_mid_battle_keeps_the_cost_position(kills):
     # 对局中途在画面中央误读出一个关卡代号，那一帧击杀数是 0（还没打倒敌人）或读不出；之后两帧常见位置的把握略高。
-    # 仍是同一个对局，费用仍按这一局一直更有把握的位置读
+    # 仍是同一个对局，费用仍按这个对局一直更有把握的位置读
     battle_kills = "0/7" if kills else "3/7"
     battle = [{**LOW, "kills": "0/7"}] + [{**LOW, "kills": battle_kills}] * 19
     stray = {"title": "1-7", UPPER: ("1", 0.90), LOWER: ("11", 0.94), "kills": kills}
@@ -610,7 +610,13 @@ def remaining_frame():
     return frame
 
 
-TOPS = [region[1] for region in screen.REMAINING_REGIONS]
+# “剩余可放置角色”一行字的下沿在不同视频里分别在 570、581、585，各裁一行（下沿往上 25 行起）：三个位置的上沿
+TOPS = (545, 556, 560)
+
+
+def row(n):
+    """读出数字 n 的一行“剩余可放置角色”。"""
+    return f"剩余可放置角色：{n}"
 
 
 @pytest.mark.parametrize(
@@ -620,6 +626,16 @@ TOPS = [region[1] for region in screen.REMAINING_REGIONS]
         ({TOPS[0]: ("剩余可放置角色：6", 0.97), TOPS[2]: ("剩余可放置角色.8", 0.86)}, 6),
         # 字的下沿在 585（费用低 16 像素的布局）：上面的位置裁到别的东西，读不出数字
         ({TOPS[0]: ("剩余可放置角", 0.90), TOPS[2]: ("剩余可放置角色：4", 0.95)}, 4),
+        # 只有一个位置读得出：三个位置每个都要读到
+        ({TOPS[0]: (row(7), 0.90)}, 7),
+        ({TOPS[1]: (row(5), 0.90)}, 5),
+        ({TOPS[2]: (row(2), 0.90)}, 2),
+        # 先读到的位置把握低、后读到的把握高：取后面的
+        ({TOPS[0]: (row(9), 0.70), TOPS[1]: (row(3), 0.95)}, 3),
+        ({TOPS[1]: (row(9), 0.70), TOPS[2]: (row(1), 0.95)}, 1),
+        # 中间的位置把握最高：上下两个位置都要比过它
+        ({TOPS[0]: (row(9), 0.80), TOPS[1]: (row(5), 0.97), TOPS[2]: (row(8), 0.85)}, 5),
+        # 把握太低，不算读出
         ({TOPS[1]: ("剩余可放置角色：3", 0.55)}, None),
     ],
 )

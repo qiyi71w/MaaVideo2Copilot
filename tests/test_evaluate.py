@@ -887,7 +887,10 @@ def test_mixed_sequence_compares_by_release_effect():
 
 
 def test_skill_usage_listed_as_an_item_counts_as_pending():
-    draft = raw_draft([deploy(X, [5, 3])], {X: None}).field("/opers/0/skill_usage", 1, 2)
+    # 和编译出的草稿一样：写下的是最高的候选（按看到的次数填的 1 好了就用），其余候选按把握依次排在后面。写下的值
+    # 本身就对，列成待确认项仍按待确认计，不算对
+    draft = raw_draft([deploy(X, [5, 3])], {X: 1})
+    draft._add("/opers/0/skill_usage", "field", [{"value": 1, "confidence": None}, {"value": 2, "confidence": None}])
     truth = raw_reference([deploy(X, [5, 3]), act("Skill", name=X), act("Skill", name=X)], {X: 0})
     result = compare(draft.data, truth, PROTOCOL)
     assert counts(result, "skill_usage") == {"pending_hit": 1}

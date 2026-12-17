@@ -614,7 +614,7 @@ def test_instant_deploy_pre_delay_counts_from_the_previous_action_when_both_were
     ids=["usage-before-deploy", "usage-after-deploy"],
 )
 def test_skill_usage_never_delays_an_instant_deploy_with_a_kills_floor(available, kills_at, drag, wait, usage_first):
-    # 冻河即时部署，带击杀数下限 6 和从卡片可部署算起的 pre_delay。对照没有技能用法动作（塔露拉只放一次）的同一局：
+    # 冻河即时部署，带击杀数下限 6 和从卡片可部署算起的 pre_delay。对照没有技能用法动作（塔露拉只放一次）的同一个对局：
     # 冻河的条件、pre_delay 和执行时刻都不变
     def frost_draft(*releases):
         obs = with_frost(tallulah_releases(*releases), placed=drag + 0.5, drag=drag, available=available)

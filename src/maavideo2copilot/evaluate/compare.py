@@ -1232,7 +1232,7 @@ def _compare_actions(
     matched += [(tool_acts[BULLET_TIME][i].index, ref_acts[BULLET_TIME][j].index) for i, j in bullet_pairs]
 
     def checked(index: int) -> bool:
-        """草稿在人写作业第 index 个动作所在的间隙里有核对型待确认项（/actions/N 指第 N 个动作之前）。间隙从前面对应上的
+        """草稿在人写作业第 index 个动作所在的间隙里有核对型待确认项（/actions/N 指从 0 数的第 N 个动作之前）。间隙从前面对应上的
         动作在草稿里最靠后的位置，到后面对应上的动作在草稿里最靠前的位置；对应上的动作交叉时（前者不在后者之前），
         草稿里没有能补上这个动作的间隙。"""
         low = max((t for t, r in matched if r < index), default=-1)

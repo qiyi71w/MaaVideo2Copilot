@@ -148,7 +148,7 @@ class LongVideo(AnalyzedVideo):
 
 @pytest.mark.parametrize("settled_code", ["12-17", "12-151", None], ids=["other-code", "longer-code", "unread"])
 def test_settlement_of_another_stage_cut_in_after_a_dark_gap_is_no_evidence(res, tmp_path, monkeypatch, settled_code):
-    # 本局没拍到结算画面，2 秒黑场之后直接剪进来别的对局的结算画面（标志是红色）：左上角的代号不是本关，不作数
+    # 这个对局没拍到结算画面，2 秒黑场之后直接剪进来别的对局的结算画面（标志是红色）：左上角的代号不是本关，不作数
     reader = VariantReader(settle=140, dark=range(120, 140), settled_code=settled_code)
     draft = analyze(res, tmp_path, monkeypatch, emblem_at=lambda i: i >= 140, reader=reader, video=LongVideo())
     (item,) = stage_item(draft)

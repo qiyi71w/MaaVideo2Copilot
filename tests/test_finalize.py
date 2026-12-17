@@ -144,7 +144,7 @@ def _all(*mutations):
 
 
 def _add_review(item_id: str, pointer: str, chosen, actions: list):
-    """核对型待确认项：pointer 指向一个位置（/actions/N 是第 N 个动作之前）。"""
+    """核对型待确认项：pointer 指向一个位置（/actions/N 是第 N+1 个动作（从 0 数的第 N 个）之前）。"""
     item = {
         "id": item_id,
         "pointer": pointer,
