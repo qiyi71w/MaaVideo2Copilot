@@ -1155,6 +1155,27 @@ def test_bullet_time_on_another_unit_is_not_paired():
     assert counts(compare(asked.data, truth, PROTOCOL), "bullet_time") == {"pending_hit": 1}
 
 
+@pytest.mark.parametrize(
+    ("following", "field"),
+    [(act("Retreat", name=X), "retreat"), (act("Skill", name=X), "skill_action"), (deploy("冻河", [4, 4]), "order")],
+    ids=["撤退", "技能", "部署"],
+)
+@pytest.mark.parametrize("deletable", [True, False], ids=["后面的动作有删除候选", "后面的动作没有删除候选"])
+def test_extra_bullet_time_goes_with_the_deletable_action_after_it(following, field, deletable):
+    # 定稿删除一个动作时，写在它前面的子弹时间跟着删除，所以多出的子弹时间也能靠这个删除候选纠正
+    truth = raw_reference([deploy(X, [5, 3]), deploy(Y, [5, 5])], {X: 0, Y: 0})
+    draft = raw_draft(
+        [deploy(X, [5, 3]), deploy(Y, [5, 5]), act("BulletTime", name=X), following], {X: 0, Y: 0, "冻河": 0}
+    )
+    draft.data["bullet_times"] = [{"pointer": "/actions/2", "next": "/actions/3", "message": "合成"}]
+    if deletable:
+        draft.delete_candidate(3)
+    result = compare(draft.data, truth, PROTOCOL)
+    expected = "pending_hit" if deletable else "silent_error"
+    assert counts(result, field) == {expected: 1}
+    assert counts(result, "bullet_time") == {expected: 1}
+
+
 def test_dropping_a_mismatched_placeholder_keeps_the_exact_matches():
     # 参照：技能 Y → 子弹时间 X → 技能 X → 部署冻河；草稿：技能 X（待确认，候选只有 X）→ 部署冻河 → 子弹时间 X → 技能 X。
     # 第一次技能 X 和参照的技能 Y 对象对不上，不占位；最后那次技能 X 仍和参照的技能 X 对应，子弹时间跟着对上

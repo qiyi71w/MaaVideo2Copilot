@@ -311,6 +311,13 @@ def _deletable(draft: dict[str, Any]) -> set[str]:
     }
 
 
+def _deletable_acts(draft: dict[str, Any]) -> set[str]:
+    """部署以外可以删除的动作（/actions/N）：带删除候选的操作型待确认项指向的动作，加上后面那个动作可以删除的子弹
+    时间（定稿删除一个动作时，写在它前面的子弹时间跟着删除）。"""
+    deletable = _deletable(draft)
+    return deletable | {b["pointer"] for b in draft.get("bullet_times", []) if b["next"] in deletable}
+
+
 def _tool_deploys(draft: dict[str, Any], protocol: CopilotProtocol) -> list[_ToolDeploy]:
     copilot = draft["copilot"]
     fields = {p["pointer"]: p for p in draft["pending"] if p["kind"] == FIELD}
@@ -1174,7 +1181,7 @@ def _compare_actions(
     ]
     tool_operators = {o.get("name") for o in copilot["opers"]}
     tool_acts, tool_other = _walk(
-        tool_actions, protocol, units, tool_operators, tool_units, tool_options, _deletable(draft)
+        tool_actions, protocol, units, tool_operators, tool_units, tool_options, _deletable_acts(draft)
     )
     ref_acts, ref_other = _walk(ref_actions, protocol, units, operator_entries(reference), ref_units, ref_options, ())
     ordered: dict[str, list[tuple[int, int]]] = {}
