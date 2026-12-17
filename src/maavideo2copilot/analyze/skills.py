@@ -15,9 +15,10 @@
     那时看不出点没点技能，记为拿不准的点选。
   - 会直接给费用的技能，点开以后费用随即跳升（见 cost_jumped），算一次释放，读没读到就绪标记都一样。同一次跳升
     只算给它之前最后一次点开的给费技能单位，接连点开了两名时前一名不算（见 _cost_releases）。
-  - 放出来以后会立即多出召唤物卡的技能（例如望的三技能），面板只开了一会儿（不到 READY_LOOK，没去读 READY）、又没读到
-    就绪标记的点选，面板消失以后待部署区随即多出召唤物卡（见 token_jumped），算一次释放。依据同给费技能，也只算给
-    跳升之前最后一次点开的这类单位（见 _token_releases）。
+  - 放出来以后会立即多出召唤物卡的技能（例如望的三技能），又没读到就绪标记的点选，面板消失以后待部署区随即多出
+    召唤物卡（见 token_jumped），算一次释放：面板只开了一会儿（不到 READY_LOOK，没去读 READY）的，或者面板上读到过
+    READY 的。面板开够 READY_LOOK 却没读到 READY 的不算（技能没就绪，放不了）。依据同给费技能，也只算给多出之前
+    最后一次点开的这类单位（见 _token_releases）。
   - 没读到就绪标记（被挡住、或者标记整段落在扫描帧之间）的点选，点开以后接连读到深色标记、点开以前没有的，
     也算一次释放：不是技能正在生效时点开看看。
   - 点开的面板常常整段落在两张扫描帧之间、逐帧也没找到。没有释放的点选时，标记消失以后单位还在场上：接着读到
@@ -99,7 +100,9 @@ READY_LOOK = 0.5
 # 待部署区的召唤物卡（职业图标是召唤物图标）一下子多出一张，或者数量合计多了这么多，算技能放出了召唤物：召唤物离场
 # 退回待部署区的卡一次只多 1 个
 _TOKEN_JUMP = 2
-_TOKEN_GAP = 1.0  # 点开以前最后一次、面板消失以后两次待部署区读数，相邻两次最多相隔多久（秒）
+# 点开以前这么久（秒）以内的待部署区读数都拿来比，取其中最多的：待部署区整排一帧没读出（0 张）又读出来不算多出（校准
+# 集上这样的“多出”约占一半）。面板消失以后的两次读数也最多相隔这么久
+_TOKEN_GAP = 1.0
 _TOKEN_WITHIN = 1.0  # 面板消失以后这么多秒内多出的召唤物卡才算这次点选放的（评估视频上 0.2 秒左右）
 
 
@@ -293,13 +296,14 @@ def token_read(time: float, cards: Sequence[Card]) -> TokenRead:
 
 
 def token_jumped(tokens: Sequence[TokenRead], select: UnitSelect) -> float | None:
-    """点开以后待部署区随即多出召唤物卡的时刻：和点开以前最后一次读数（离点开不超过 _TOKEN_GAP 秒）比，面板消失以后
-    _TOKEN_WITHIN 秒以内的一次读数和紧接着的下一次读数（相隔不超过 _TOKEN_GAP 秒，不是一帧误读）都多出了召唤物卡：
-    卡多了一张，或者数量合计多了 _TOKEN_JUMP 个以上。没有时为 None。tokens 是按时间排列的 token_read 读数。"""
-    before = [r for r in tokens if r[0] < select.start]
-    if not before or select.start - before[-1][0] > _TOKEN_GAP:
+    """点开以后待部署区随即多出召唤物卡的时刻：和点开以前 _TOKEN_GAP 秒以内的读数（取卡的张数、数量合计最多的）比，
+    面板消失以后 _TOKEN_WITHIN 秒以内的一次读数和紧接着的下一次读数（相隔不超过 _TOKEN_GAP 秒，不是一帧误读）都多出了
+    召唤物卡：卡多了一张，或者数量合计多了 _TOKEN_JUMP 个以上。点开以前这段时间没有读数、或者没有多出时为 None。
+    tokens 是按时间排列的 token_read 读数。"""
+    before = [r for r in tokens if select.start - _TOKEN_GAP <= r[0] < select.start]
+    if not before:
         return None
-    _, cards, total = before[-1]
+    cards, total = max(r[1] for r in before), max(r[2] for r in before)
 
     def more(r: TokenRead) -> bool:
         return r[1] > cards or r[2] >= total + _TOKEN_JUMP
@@ -501,12 +505,13 @@ def _token_releases(
     present: Callable[[int, float], bool | None],
     tokens: Sequence[TokenRead],
 ) -> set[int]:
-    """面板只开了一会儿（不到 READY_LOOK，没去读 READY）、点开以后待部署区随即多出召唤物卡、按释放算的点选（selects
-    的下标）：几技能的候选都是放出来会立即多出召唤物卡的手动技能。待部署区是全场共用的，同一次多出只算给它之前最后
-    一次点开的这类单位（同 _cost_releases）。面板开得更久的点选不看这项依据。"""
+    """点开以后待部署区随即多出召唤物卡、按释放算的点选（selects 的下标）：几技能的候选都是放出来会立即多出召唤物卡的
+    手动技能，面板只开了一会儿（不到 READY_LOOK，没去读 READY）或者面板上读到过 READY。面板开够 READY_LOOK 却没读到
+    READY 的点选技能没就绪，不看这项依据。待部署区是全场共用的，同一次多出只算给它之前最后一次点开的这类单位（同
+    _cost_releases）。"""
     jumps: dict[float, int] = {}
     for k, s in enumerate(selects):
-        if s.deploy is None or s.stop or left(k) or s.end - s.start > READY_LOOK:
+        if s.deploy is None or s.stop or left(k) or (s.ready is None and s.end - s.start > READY_LOOK):
             continue
         manual = _possible(deploys[s.deploy], SkillTrigger.MANUAL)
         if not manual or not _agreed(m.gives_token for m in manual):

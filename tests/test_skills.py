@@ -734,12 +734,12 @@ def wang(res, skill=3):
     return replace(event, skills=identifier.skill_infos(identity), skill=cands((skill, 0.99)))
 
 
-def brief_panel(panel=3, after=PIECES):
-    """22.0 秒点开望，面板上技能按钮显示 READY，开了 panel 帧（每帧 0.1 秒）；头顶一直没读到就绪标记；面板关上以后
-    待部署区是 after。"""
+def brief_panel(panel=3, after=PIECES, before=(), ready=True):
+    """22.0 秒点开望，开了 panel 帧（每帧 0.1 秒），面板上技能按钮显示 READY（ready 为真时）；头顶一直没读到就绪标记；
+    待部署区点开以前是 before，面板关上以后是 after。"""
     on = {"boxes": ((0, 0),)}
     return g_frames(
-        (220, normal(cards=(), **on)), (panel, g_side(10, "望", ready=True)), (100, normal(cards=after, **on))
+        (220, normal(cards=before, **on)), (panel, g_side(10, "望", ready=ready)), (100, normal(cards=after, **on))
     )
 
 
@@ -765,10 +765,27 @@ def test_brief_panel_with_ready_but_no_consequence_is_not_a_release(wang_res, tm
     assert [e.released for e in skills] == []
 
 
-def test_long_panel_is_judged_as_before_even_with_new_summon_cards(wang_res, tmp_path):
-    # 面板开了 0.6 秒（超过 READY_LOOK）：照常去读 READY，释放仍按头顶的标记判断，多出的召唤物卡不当作依据
-    _, selects, skills, _ = follow(wang_res, brief_panel(panel=7), tmp_path, [wang(wang_res)])
+WAITING = (Card(DRONE, 2, 6, False),)  # 待部署区本来就有棋子卡 ×6
+MORE = (Card(DRONE, 2, 6, False), Card(DRONE, 2, 8, False))  # 技能放出来以后多出一张 ×8：两张合计 14 枚
+
+
+def test_long_panel_with_ready_followed_by_more_summon_cards_is_a_release(wang_res, tmp_path):
+    # 99873 那样：面板开了 0.8 秒（超过 READY_LOOK），读到 READY；面板关上以后召唤物卡从 ×6 变成 ×6 和 ×8 两张
+    frames = brief_panel(panel=9, before=WAITING, after=MORE)
+    _, selects, skills, _ = follow(wang_res, frames, tmp_path, [wang(wang_res)])
     assert [(s.start, s.ready) for s in selects] == [(22.0, 22.0)]
+    assert [(e.released, e.select, e.unsure) for e in skills] == [(selects[0].end, 0, False)]
+    assert skills[0].basis == ReleaseBasis.TOKEN
+
+
+@pytest.mark.parametrize("case", ["ready-no-new-cards", "no-ready"])
+def test_long_panel_without_ready_or_new_cards_is_judged_as_before(wang_res, tmp_path, case):
+    # 长面板读到 READY、召唤物卡没变：不算释放；长面板没读到 READY（技能没就绪，放不了）：多出召唤物卡也不算
+    ready = case == "ready-no-new-cards"
+    after = WAITING if ready else MORE
+    frames = brief_panel(panel=9, before=WAITING, after=after, ready=ready)
+    _, selects, skills, _ = follow(wang_res, frames, tmp_path, [wang(wang_res)])
+    assert [(s.start, s.ready) for s in selects] == [(22.0, 22.0 if ready else None)]
     assert [e.released for e in skills] == []
 
 
@@ -794,6 +811,7 @@ CARDS_AFTER = [(22.4, 1, 8), (22.6, 1, 8), (22.8, 1, 8)]
         "no-consequence",
         "one-returned-summon",
         "one-frame-misread",
+        "card-row-unread-right-before",
         "cards-long-after",
         "no-reading-before",
         "not-a-summoning-skill",
@@ -812,6 +830,9 @@ def test_brief_panel_without_its_own_summon_cards_is_not_a_release(case):
         tokens = [(21.8, 1, 3), (22.4, 1, 4), (22.6, 1, 4)]  # 场上一枚召唤物离场，卡退回来一枚
     elif case == "one-frame-misread":
         tokens = NO_CARD + [(22.4, 1, 8), (22.6, 0, 0), (22.8, 0, 0)]
+    elif case == "card-row-unread-right-before":
+        # 棋子卡 ×8 一直在，点开前一帧整排没读出来：和点开前 1 秒内最多的读数比，没有多出
+        tokens = [(21.4, 1, 8), (21.6, 1, 8), (21.8, 0, 0), *CARDS_AFTER]
     elif case == "cards-long-after":
         tokens = NO_CARD + [(22.4, 0, 0), (23.0, 0, 0), (23.4, 1, 8), (23.6, 1, 8)]
     elif case == "no-reading-before":
@@ -821,7 +842,7 @@ def test_brief_panel_without_its_own_summon_cards_is_not_a_release(case):
     elif case == "unsure-skill-number":
         event = replace(summoner(), skill=cands((1, 0.5), (3, 0.4)))  # 也可能带着不放召唤物的一技能
     elif case == "long-panel":
-        # 面板开着超过 READY_LOOK：长面板的判定不变，不看这项依据
+        # 面板开够 READY_LOOK 却没读到 READY（技能没就绪，放不了）：不看这项依据
         select, tokens = select_at(21.4, 22.3), [(21.2, 0, 0), *CARDS_AFTER]
     elif case == "stop":
         select = replace(select, stop=True)
