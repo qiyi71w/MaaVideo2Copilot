@@ -2,7 +2,7 @@
 
 import math
 from collections.abc import Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from decimal import Decimal
 from enum import Enum
 from itertools import islice
@@ -35,7 +35,16 @@ from maavideo2copilot.draft.format import (
     TimeJSON,
     UnitEventJSON,
 )
-from maavideo2copilot.draft.timing import BOUNDARY, PREVIOUS, QUICK_PRESS, Step, Timing, plan, step_rates
+from maavideo2copilot.draft.timing import (
+    BOUNDARY,
+    PREVIOUS,
+    QUICK_PRESS,
+    Step,
+    Timing,
+    plan,
+    step_rates,
+    usage_slot,
+)
 from maavideo2copilot.draft.usage import release_effect, same_release, usage_for
 from maavideo2copilot.observation import (
     CameraMove,
@@ -338,7 +347,8 @@ def compile_draft(
         _difficulty_pending(b, obs.difficulty)
 
     # 动作序列：(排序时刻, 先后次序, 动作, 证据, 对象)。部署按放下的时刻，撤退和技能按面板消失的时刻排；同一时刻部署
-    # 在撤退和技能之前，倍速切换在最后；设置单位坐标排在它修正的那个按名字的动作之前（见 _sequence）。
+    # 在撤退和技能之前，倍速切换在最后；设置单位坐标排在它修正的那个按名字的动作之前（见 _sequence）。技能用法动作
+    # 最后按 _place_usages 插进去
     base: list[_Item] = [(e.video_time, 0, {"type": "Deploy"}, e.evidence, e) for e in obs.deployments]
     base += [(r.video_time, 1, {"type": "Retreat"}, r.evidence, r) for r in obs.retreats]
     base += [(obs.selects[s.select].end, 1, {"type": "Skill"}, s.evidence, s) for s in obs.skill_stops]
@@ -355,10 +365,10 @@ def compile_draft(
     # 技能一定写成技能动作
     candidates = _candidate_releases(obs)
     bullets = _bullets(obs, thresholds)
-    probe = _sequence(opening, [*base, *(r for rs in candidates.values() for r in rs)], {}, {})
+    probe = _sequence(opening, [*base, *(r for rs in candidates.values() for r in rs)], {})
     forced = {id(bullet.then) for bullet in bullets}
     releases, usages, plans = _skill_plan(candidates, probe, _timings(probe, obs), forced)
-    unplaced = _sequence(opening, [*base, *releases], {}, usages)
+    unplaced = _sequence(opening, [*base, *releases], {})
     ahead, loose = _unit_moves(obs, unplaced, thresholds.location)
     # 紧接在动作前面的：先是设置单位坐标，再是子弹时间（子弹时间按名字点开她，也要按改过的格子找）
     before = {key: [item] for key, item in ahead.items()}
@@ -366,7 +376,7 @@ def compile_draft(
         before.setdefault(id(bullet.then), []).append(
             (bullet.start, 1, {"type": "BulletTime"}, bullet.evidence, bullet)
         )
-    timeline = _sequence(opening, [*base, *releases, *loose], before, usages)
+    timeline = _sequence(opening, [*base, *releases, *loose], before)
     # STOP 后紧接着撤退同一个单位：不写这次技能动作，STOP 的时机条件挪到撤退上（见 _steps）。STOP 前面的设置单位坐标
     # 留在 STOP 的时刻（之后补的改回部署格的设置单位坐标仍排在它后面）；STOP 前面的子弹时间改写在撤退前面，排在撤退
     # 自己的设置单位坐标之后，紧挨着撤退
@@ -379,7 +389,9 @@ def compile_draft(
             moved += [item for item in ahead_of_stop if isinstance(item[4], _Move)]
             before[key] = before.get(key, []) + [item for item in ahead_of_stop if isinstance(item[4], _Bullet)]
         kept = [item for item in (*base, *releases, *loose, *moved) if id(item[4]) not in dropped]
-        timeline = _sequence(opening, kept, before, usages)
+        timeline = _sequence(opening, kept, before)
+    closed = {id(item[4]) for item in ahead.values()} | {id(bullet) for bullet in bullets}
+    timeline = _place_usages(timeline, usages, closed, stopped, obs)
 
     actions: list[dict[str, Any]] = []
     evidence: list[list[EvidenceJSON]] = []
@@ -744,15 +756,21 @@ def _game_clock(game: GameClock | None) -> GameClockJSON | None:
 
 @dataclass(frozen=True)
 class _Usage:
-    """技能用法动作：最后一次择时释放之后还有即时释放时，紧接着那次技能动作（after）把技能用法改回好了就用。"""
+    """技能用法动作：最后一次择时释放之后还有即时释放时，把技能用法改回好了就用。排在那次技能动作（after）之后，
+    离它至少 USAGE_GAP，pre_delay 是补足的现实毫秒（见 _place_usages）。"""
 
     deploy: int
     after: SkillEvent
     usage: int
     times: int | None
+    pre_delay: int | None = None
 
     def fields(self) -> dict[str, int]:
-        return {"skill_usage": self.usage, **({"skill_times": self.times} if self.times is not None else {})}
+        return {
+            "skill_usage": self.usage,
+            **({"skill_times": self.times} if self.times is not None else {}),
+            **({"pre_delay": self.pre_delay} if self.pre_delay is not None else {}),
+        }
 
 
 @dataclass(frozen=True)
@@ -806,9 +824,8 @@ def _skill_plan(
     序列，timings 是它的即时与择时判断。一次释放是不是择时，从就绪量到点开（Timing.held），不夹到上一个动作结束：
     MAA 按技能用法自动释放时技能一就绪就放，所以就绪以后留过界线才放的不能交给技能用法。有择时释放的干员，写到最后
     一次择时释放为止的每次释放；拿不准放没放的释放也都写成技能动作（列为待确认项，删掉就是没放），不并进技能用法动作
-    的次数里。forced 是前面写了子弹时间的释放（技能事件的 id）：作者点开她以后在慢放里等时机，和择时释放一样写成技能
-    动作。之后还有释放时，紧接着最后写出的那次技能动作写技能用法动作。返回（技能动作，技能事件（id）-> 紧跟其后的
-    技能用法动作，有择时释放的干员名）。"""
+    动作。之后还有释放时，在最后写出的那次技能动作之后写技能用法动作（位置见 _place_usages）。返回（技能动作，技能
+    事件（id）-> 它的技能用法动作，有择时释放的干员名）。"""
     timed = {
         id(item[4])
         for item, t in zip(probe, timings, strict=True)
@@ -831,18 +848,44 @@ def _skill_plan(
     return releases, usages, plans
 
 
-def _sequence(
-    opening: list[_Item], items: list[_Item], before: dict[int, list[_Item]], after: dict[int, _Item]
-) -> list[_Item]:
-    """排好的动作序列：开局补的倍速在最前，其余按（排序时刻, 先后次序）排；before、after 是按对象（id）插在它紧前、
-    紧后的动作（紧前依次是设置单位坐标、子弹时间；紧后是技能用法）。"""
+def _sequence(opening: list[_Item], items: list[_Item], before: dict[int, list[_Item]]) -> list[_Item]:
+    """排好的动作序列：开局补的倍速在最前，其余按（排序时刻, 先后次序）排；before 是按对象（id）插在它紧前的动作
+    （依次是设置单位坐标、子弹时间）。"""
     result = list(opening)
     for item in sorted(items, key=lambda i: i[:2]):
         result += before.get(id(item[4]), [])
         result.append(item)
-        if id(item[4]) in after:
-            result.append(after[id(item[4])])
     return result
+
+
+def _place_usages(
+    timeline: list[_Item],
+    usages: dict[int, _Item],
+    closed: set[int],
+    stopped: dict[int, SkillStop],
+    obs: DeploymentObservation,
+) -> list[_Item]:
+    """把技能用法动作（usages：技能事件（id）-> 技能用法动作）插进排好的动作序列（docs/draft.md 的“技能与技能用法”）。
+    MAA 同一名干员两次自动释放之间至少隔 USAGE_GAP，但不算技能动作的点击；技能真正开始以前头顶的就绪标记还在，
+    技能用法动作紧跟着技能动作时，MAA 会马上再点开她：次数被用掉，技能已经开始的话点到 STOP 把它关掉。所以技能
+    用法动作排在离技能动作至少 USAGE_GAP 的地方，不推迟别的动作（timing.usage_slot）；closed 是后面不能插入的动作
+    （子弹时间、紧接着按名字动作的设置单位坐标，对象的 id）。"""
+    if not usages:
+        return timeline
+    steps = _steps(timeline, obs, stopped)
+    rates = step_rates([item[2]["type"] for item in timeline] + ["SkillDaemon"])
+    timings = plan(steps, obs.battle.start, obs.game_clock, obs.kills, rates[:-1])
+    shut = {k for k, item in enumerate(timeline) if id(item[4]) in closed}
+    waits: dict[int, int] = {}
+    placed: dict[int, list[_Item]] = {}
+    for k, item in enumerate(timeline):
+        if id(item[4]) not in usages:
+            continue
+        _, order, action, proof, usage = usages[id(item[4])]
+        j, pre_delay = usage_slot(steps, timings, rates, obs.battle.start, obs.game_clock, k, shut, waits)
+        waits[j] = waits.get(j, 0) + (pre_delay or 0)
+        placed.setdefault(j, []).append((timeline[j][0], order, action, proof, replace(usage, pre_delay=pre_delay)))
+    return [entry for k, item in enumerate(timeline) for entry in (item, *placed.get(k, ()))]
 
 
 JOIN = 0.25  # 不暂停时，面板关上到下一个动作开始最多隔着的视频秒数（扫描帧的间隔），算作在同一段慢放里紧接着做

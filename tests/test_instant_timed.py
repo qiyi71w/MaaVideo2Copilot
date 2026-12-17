@@ -163,7 +163,8 @@ def test_timed_release_turns_auto_off_and_switches_back_after_it():
     assert actions(draft)[1:] == [
         {"type": "Skill", "name": "塔露拉"},  # 第一次择时释放之前的即时释放：不带条件的技能动作
         {"type": "Skill", "name": "塔露拉", "pre_delay": 14200},  # 从上一个技能动作结束（20.8 秒）等到 35 秒
-        {"type": "SkillUsage", "name": "塔露拉", "skill_usage": 1},  # 之后还有两次：改成好了就用
+        # 之后还有两次：改成好了就用。后面没有别的动作，离技能动作补足 1500 ms
+        {"type": "SkillUsage", "name": "塔露拉", "skill_usage": 1, "pre_delay": 1500},
         {"type": "SkillDaemon"},
     ]
     assert not items_at(draft, "/opers/0/skill_usage")
@@ -171,7 +172,67 @@ def test_timed_release_turns_auto_off_and_switches_back_after_it():
 
 def test_one_instant_release_left_after_the_timed_one_is_used_once():
     draft = compile_(tallulah_releases((30.0, 35.0), (50.0, 50.2)))
-    assert actions(draft)[2] == {"type": "SkillUsage", "name": "塔露拉", "skill_usage": 2, "skill_times": 1}
+    assert actions(draft)[2] == {"type": "SkillUsage", "name": "塔露拉", "skill_usage": 2, "skill_times": 1} | {
+        "pre_delay": 1500
+    }
+
+
+def with_frost(obs, *, placed: float, drag: float, available: float):
+    return replace(
+        obs,
+        deployments=(*obs.deployments, timed_deploy(placed, "冻河", drag=drag, available=available, location=(2, 2))),
+    )
+
+
+FROST = {"type": "Deploy", "name": "冻河", "location": [2, 2], "direction": "Right"}
+ONCE = {"type": "SkillUsage", "name": "塔露拉", "skill_usage": 2, "skill_times": 1}
+
+
+def test_skill_usage_waits_the_auto_release_gap_after_the_skill_action():
+    # 35.5 秒择时放了技能，50 秒那次即时释放交给技能用法。MAA 同一名干员两次自动释放之间至少隔 1500 ms，但不算显式
+    # 技能动作的点击；技能真正开始以前头顶的就绪标记还在，紧接着改技能用法，MAA 会马上再点一次（用掉次数，或者点到
+    # STOP 把技能关掉）。冻河 44 秒卡片可部署、44.5 秒拿起，在 1500 ms 以后：技能用法补 1500 ms 的 pre_delay，冻河的
+    # 条件和先后不变
+    draft = compile_(with_frost(tallulah_releases((30.0, 35.0), (50.0, 50.2)), placed=45.0, drag=44.5, available=44.0))
+    assert actions(draft)[1:] == [
+        {"type": "Skill", "name": "塔露拉", "pre_delay": 21000},
+        ONCE | {"pre_delay": 1500},
+        FROST,
+        {"type": "SkillDaemon"},
+    ]
+    assert draft["action_timing"][3]["timed"] is False and draft["action_timing"][2] is None
+
+
+@pytest.mark.parametrize(("initial", "rest"), [(1, 500), (2, 1000)])
+def test_skill_usage_goes_after_actions_due_within_the_gap(initial, rest):
+    # 冻河的卡 35.8 秒可部署、36 秒拿起、36.5 秒放下（即时），离技能动作（35.5 秒）只有 1 游戏秒：技能用法排在冻河
+    # 后面，pre_delay 只补剩下的时间（2 倍速下 1 游戏秒是 0.5 现实秒）
+    obs = with_frost(tallulah_releases((30.0, 35.0), (50.0, 50.2)), placed=36.5, drag=36.0, available=35.8)
+    draft = compile_(replace(obs, initial_speed=replace(obs.initial_speed, speed=initial)))
+    assert [a["type"] for a in actions(draft)][-4:] == ["Skill", "Deploy", "SkillUsage", "SkillDaemon"]
+    assert actions(draft)[-3:-1] == [FROST, ONCE | {"pre_delay": rest}]
+
+
+def test_skill_usage_never_delays_an_action_timed_from_the_previous_one():
+    # 冻河的卡 37 秒就好了，作者 45 秒才拿起：择时，击杀数没涨过，pre_delay 从上一个动作（技能，35.5 秒）结束算起。
+    # 技能用法写在它前面会把它推迟，所以排在它后面；这时离技能动作已经过了 1500 ms，不再补
+    draft = compile_(with_frost(tallulah_releases((30.0, 35.0), (50.0, 50.2)), placed=45.5, drag=45.0, available=37.0))
+    assert actions(draft)[2:] == [FROST | {"pre_delay": 9500}, ONCE, {"type": "SkillDaemon"}]
+
+
+def test_skill_usage_does_not_split_a_bullet_time_from_its_action():
+    # 37.2 秒点开德克萨斯，慢放中 37.25 秒拿起冻河的卡、37.3 秒放下。子弹时间离技能动作（35.5 秒）已经过了 1500 ms，
+    # 但它和后面的部署不能拆开：技能用法排在这次部署后面
+    obs = tallulah_releases((30.0, 35.0), (50.0, 50.2))
+    obs = replace(
+        with_frost(obs, placed=37.3, drag=37.25, available=30.0),
+        selects=(*obs.selects, select(37.2, 37.3, d=1, name="德克萨斯")),
+    )
+    obs = replace(obs, deployments=(obs.deployments[0], deploy(20.0, "德克萨斯", location=(3, 3)), obs.deployments[1]))
+    draft = compile_(obs)
+    assert [a["type"] for a in actions(draft)][2:] == ["Skill", "BulletTime", "Deploy", "SkillUsage", "SkillDaemon"]
+    assert actions(draft)[5] == ONCE
+    assert draft["bullet_times"][0]["next"] == "/actions/4"
 
 
 def test_unsure_release_of_an_operator_with_timed_releases_is_a_pending_skill_action():

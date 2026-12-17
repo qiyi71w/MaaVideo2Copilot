@@ -17,10 +17,11 @@
 - 即时部署的击杀数下限：部署（以及后面接部署的子弹时间）判即时、或看不出条件满足时刻按即时处理时，也写执行那一刻
   的击杀数（为 0 时不写），不写 pre_delay。判即时时“条件满足”是卡片在视频里能部署的那一刻，使用者的卡片费用不同，
   这一刻就会前后移动；击杀数让 MAA 不早于作者部署。
+- 技能用法动作的位置（usage_slot）：离同一名干员的技能动作至少 USAGE_GAP 现实毫秒，又不推迟任何别的动作。
 """
 
 from bisect import bisect_right
-from collections.abc import Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
 
 from maavideo2copilot.observation import GameClock
@@ -32,6 +33,9 @@ SLOW_RATE = 0.2  # 子弹时间（点开场上单位以后的慢放）里游戏�
 # 点开同一名干员后马上按她自己的技能、撤退的界线（现实秒）：点开到按下不超过它，算这个动作本身的操作，不写子弹时间。
 # 在校准集上定（见 docs/draft.md）
 QUICK_PRESS = 1.5
+# 同一名干员两次自动释放之间至少隔的现实毫秒：MAA v5.8.1 BattleHelper::use_all_ready_skill 的 min_frame_interval。
+# 显式技能动作的点击不算在里面，所以技能用法动作要自己和前面的技能动作隔开这么久
+USAGE_GAP = 1500
 
 KILLS = "kills"
 PRE_DELAY = "pre_delay"
@@ -197,3 +201,54 @@ def step_rates(types: Sequence[str | None], initial: int = 1) -> list[float]:
         if kind == "SpeedUp":
             speed = 3 - speed
     return rates
+
+
+def _gate(timing: Timing | None) -> float | None:
+    """MAA 等这一步的条件时，不看上一个动作什么时候结束也要等到的视频时刻：择时动作的击杀数锚点，即时动作的条件满足
+    （以及即时部署的击杀数下限）。条件就是上一个动作结束（或者从它算 pre_delay）的步为 None。"""
+    if timing is None:
+        return None
+    if timing.timed:
+        return timing.kills.time if timing.kills else None
+    moments = [t for t in (timing.condition, timing.kills.time if timing.kills else None) if t is not None]
+    return max(moments) if moments else None
+
+
+def usage_slot(
+    steps: Sequence[Step],
+    timings: Sequence[Timing | None],
+    rates: Sequence[float],
+    battle_start: float,
+    clock: GameClock | None,
+    after: int,
+    closed: Collection[int],
+    waits: Mapping[int, int],
+) -> tuple[int, int | None]:
+    """技能用法动作排在第几步后面、带多少 pre_delay（现实毫秒，None 是不带）。after 是同一名干员的技能动作那一步；
+    steps、timings 是不含技能用法动作的动作序列（技能用法随上一个动作立即执行，不改别的步的计时）；rates 比 steps
+    多一项，是最后一步之后的比例。closed 是后面不能插入的步（子弹时间、紧接着按名字动作的设置单位坐标）；waits 是
+    已经排在某一步后面的技能用法动作的 pre_delay 合计。
+
+    从技能动作那一步往后找最早的位置：离技能动作结束（MAA 点下技能键）不到 USAGE_GAP 的，用 pre_delay 补足，前提是
+    下一步不会因此推迟，即它的条件不依赖上一个动作结束（_gate），并且补完时还没满足；已经过了 USAGE_GAP 的位置不补。"""
+    ends, previous = [], battle_start
+    for step in steps:
+        previous = max(previous, step.end)
+        ends.append(previous)
+    elapsed = 0.0  # 技能动作结束到第 j 步结束的现实毫秒
+    for j in range(after, len(steps)):
+        if j > after:
+            elapsed += (_game(clock, ends[j]) - _game(clock, ends[j - 1])) / rates[j] * 1000
+        if j in closed:
+            continue
+        queued = waits.get(j, 0)
+        pre_delay = max(0, USAGE_GAP - round(elapsed) - queued)
+        if pre_delay == 0 or j + 1 == len(steps):
+            return j, pre_delay or None
+        gate = _gate(timings[j + 1])
+        if (
+            gate is not None
+            and _game(clock, gate) - _game(clock, ends[j]) >= (queued + pre_delay) / 1000 * rates[j + 1]
+        ):
+            return j, pre_delay
+    return len(steps) - 1, None
