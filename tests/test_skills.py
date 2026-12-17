@@ -860,6 +860,44 @@ def test_one_summon_jump_after_two_brief_selects_is_only_the_later_ones_release(
     assert [(e.released, e.select) for e in events] == [(22.3, 1)]
 
 
+def recharging(duration):
+    """三技能放出来立即获得召唤物，技力至少 30 游戏秒回满；duration 为 None 时持续时间说不准（按弹药）。"""
+    skills = (
+        SkillInfo(1, SkillTrigger.MANUAL),
+        SkillInfo(3, SkillTrigger.MANUAL, gives_token=True, duration=duration, recharge=(30.0, 40.0)),
+    )
+    return replace(deploy(10.0, "冻河", location=(0, 0)), skills=skills, skill=cands((3, 0.99)))
+
+
+def second_token_release(gap):
+    """22.0–22.3 点开放技能、棋子卡 ×8 出现；gap 秒后再点开 0.3 秒，召唤物卡多出一张。"""
+    t = 22.0 + gap
+    tokens = [(21.6, 0, 0), (21.8, 0, 0), (22.4, 1, 8), (22.6, 1, 8), (t - 0.4, 1, 8), (t - 0.2, 1, 8)]
+    tokens += [(t + 0.4, 2, 12), (t + 0.6, 2, 12), (t + 0.8, 2, 12)]
+    return [select_at(22.0, 22.3), select_at(t, t + 0.3)], tokens
+
+
+@pytest.mark.parametrize("duration", [(20.0, 20.0), None], ids=["timed-skill", "ammo-skill"])
+def test_summon_cards_too_soon_after_a_release_are_not_a_second_release(duration):
+    # 8 秒后再点开，其实是按了 STOP、STOP 没读出来，剩余弹药返还，召唤物卡多出一张。技力至少 30 秒才回满，不可能又
+    # 放了一次：只算第一次
+    selects, tokens = second_token_release(8.0)
+    events = skill_events([recharging(duration)], selects, {0: idle(18.0, 34.0)}, tokens=tokens)
+    certain = [(e.released, e.basis) for e in events if e.released is not None and not e.unsure]
+    assert certain == [(22.3, ReleaseBasis.TOKEN)]
+
+
+@pytest.mark.parametrize("duration", [(20.0, 20.0), None], ids=["timed-skill", "ammo-skill"])
+def test_summon_cards_after_the_skill_could_recharge_are_a_second_release(duration):
+    # 间隔超过最短持续时间加最短回满时间：第二次仍是确定的释放
+    selects, tokens = second_token_release(55.0)
+    events = skill_events([recharging(duration)], selects, {0: idle(18.0, 80.0)}, tokens=tokens)
+    assert [(e.released, e.basis, e.unsure) for e in events] == [
+        (22.3, ReleaseBasis.TOKEN, False),
+        (77.3, ReleaseBasis.TOKEN, False),
+    ]
+
+
 def test_select_without_a_ready_marker_followed_by_the_skill_effect_is_a_release():
     # 塔露拉那样：没读到就绪标记，点开以后头顶接连是技能生效的深色标记。点开以前没读到就绪，没看到按技能的直接后果
     # （标记消失、费用跳升）：按放了算，要核对

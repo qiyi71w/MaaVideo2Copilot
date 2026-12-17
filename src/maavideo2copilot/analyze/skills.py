@@ -409,6 +409,15 @@ def _too_soon(gap: float, mech: Mechanics) -> bool:
     return mech.recharge is not None and gap < mech.duration[0] + mech.recharge[0] - _MECHANICS_SLACK
 
 
+def _recharged(gap: float, mech: Mechanics) -> bool:
+    """上一次释放以后 gap 游戏秒技力可能已经回满、能再放一次：不短于最短的持续时间（说不准时按 0，例如按弹药的技能）
+    加最短的回满时间，减 _MECHANICS_SLACK。回满时间说不准时为真。"""
+    if mech.recharge is None:
+        return True
+    least = mech.duration[0] if mech.duration is not None else 0.0
+    return gap >= least + mech.recharge[0] - _MECHANICS_SLACK
+
+
 def overdue(
     readings: Sequence[Reading],
     select: UnitSelect,
@@ -610,6 +619,10 @@ def skill_events(
             if k in by_cost:
                 add(None, s.end, ReleaseBasis.COST, k, items=s.evidence)
             elif k in by_token:
+                # 技力不可能回满时多出的召唤物卡是按了 STOP（剩余弹药返还成召唤物）、STOP 又没读出来：不算释放
+                earlier = [t for t in done if t < s.end]
+                if mech is not None and earlier and not _recharged(game(s.end) - game(max(earlier)), mech):
+                    continue
                 add(None, s.end, ReleaseBasis.TOKEN, k, items=s.evidence)
             elif any(s.start < o <= s.end + _ACTIVE_WITHIN for o in onsets):
                 # 点开以后开始一段深色标记，但点开以前没读到就绪：没看到按技能的直接后果（标记消失、费用跳升），
