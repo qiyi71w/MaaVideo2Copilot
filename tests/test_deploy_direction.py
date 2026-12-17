@@ -286,8 +286,12 @@ def test_darkening_away_from_the_left_corner_or_only_for_a_moment_does_not_start
     [
         ((340, 280), True),  # 原型视频上的常见尺寸
         ((434, 432), True),  # 离镜头近的格子、选定方向以后（99560 蓝毒放在 [7,7]）
-        ((290, 438), False),  # 一样高但窄得多：不是菱形
-        ((434, 460), False),  # 超出上限
+        ((500, 460), True),  # 离镜头更近的格子：高过 440、宽过 480，形状仍是菱形
+        ((560, 480), True),
+        ((290, 438), False),  # 一样高但窄得多：竖直线条拟合出来的，不是菱形
+        ((434, 470), False),  # 高过 _TALL、比真菱形窄
+        ((560, 380), False),  # 宽过 _WIDE、扁得多：横向的特效和格子边线
+        ((690, 600), False),  # 形状像菱形，但超出上限
     ],
 )
 def test_direction_ui_size_limits(size, found):
@@ -300,6 +304,18 @@ def test_direction_ui_size_limits(size, found):
     assert (ui is not None) == found
     if found:
         assert abs(ui.center[0] - cx) < 3 and abs(ui.center[1] - cy) < 3
+
+
+@pytest.mark.parametrize(("shear", "found"), [(0.0, True), (0.4, False)])
+def test_large_diamond_must_be_symmetric(shear, found):
+    # 离镜头近的大菱形左右对称。格子边线拼出的四边形宽高比可能也对，但上下两个顶点错开得多（这里横向错开宽度的 0.35）
+    w, h = 520, 450
+    cx, cy = 640, 360
+    img = canvas()
+    corners = [(w / 2, 0), (0, -h / 2), (-w / 2, 0), (0, h / 2)]
+    quad = np.array([(cx + x + shear * y, cy + y) for x, y in corners], np.int32)
+    cv2.polylines(img, [quad], True, WHITE, 2)
+    assert (find_direction_ui(img) is not None) == found
 
 
 def test_default_range_preview_while_dragging_is_not_a_chosen_frame():
@@ -440,6 +456,12 @@ class FakeReader:
     def panel(self, frame):
         return PanelText(Text("冻河", 0.99), Text("寒潮", 0.99), 85, ())
 
+    def skill_stop(self, frame, center):
+        return False  # 技能按钮从不显示 STOP：这里只测点选高亮的投票
+
+    def skill_ready(self, frame, center):
+        return False  # 技能按钮从不显示 READY：这里只测点选高亮的投票
+
 
 def detector(frame):
     if frame[0, 2, 0] != 1:
@@ -574,3 +596,44 @@ def test_an_operator_that_is_not_settled_is_never_direction_free():
     assert not identifier.direction_free(identifier.identify(symmetric_panels()), ("冻河",))
     # 冻河的攻击范围不对称
     assert not Identifier(Catalog()).direction_free(Identifier(Catalog()).identify(symmetric_panels("冻河")), ())
+
+
+class SelectVideo:
+    """点开冻河的侧视画面（帧 100–139，10 帧/秒）：100–123 有朝向选择菱形和朝右的攻击范围高亮，124–139 只有菱形
+    （高亮淡掉或被挡住）。画面左上角 (0,1) 记录侧视机位的信息面板。"""
+
+    fps, frame_count = FPS, 200
+
+    def time(self, index):
+        return round(index / FPS, 3)
+
+    def frame(self, index):
+        img = with_range(canvas(), RANGES["r2"], RIGHT) if 100 <= index < 124 else canvas()
+        img = with_diamond(img)
+        img[0, 1] = (200, 0, 0)
+        return img
+
+    def frames(self, start, stop):
+        for i in range(max(0, start), min(stop, self.frame_count)):
+            yield i, self.frame(i)
+
+    def pick(self, indices):
+        for i in sorted(set(indices)):
+            yield i, self.frame(i)
+
+
+def test_select_highlight_votes_over_every_sampled_frame_not_just_the_last_ones(tmp_path):
+    # 20 张采样帧都找得到朝向选择界面：前 12 张高亮朝右，后 8 张看不清。全部投票是朝右（只看最后几帧会给不出方向）
+    geometry = StageGeometry([[{"buildableType": 2}] * 11 for _ in range(9)], SIDE, SIDE)
+    finder = DeployFinder(SelectVideo(), FakeReader(), detector, geometry, tmp_path, Identifier(Catalog()), ())
+    event = DeployEvent(
+        video_time=5.0,
+        name=(Candidate("冻河", 0.99),),
+        skill=(),
+        elite=(),
+        location=(Candidate(TILE, 0.99),),
+        direction=(Candidate(RIGHT, 0.6), Candidate(UP, 0.45)),
+        evidence=(Evidence("deploy-01-panel.jpg", "部署", 5.0),),
+    )
+    read = finder._read_select(list(range(100, 140)), [event], 1)
+    assert read is not None and read.select.deploy == 0 and read.select.direction == RIGHT

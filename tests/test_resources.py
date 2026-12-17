@@ -6,6 +6,7 @@ from fake_upstream import gamedata_files, icon_png, maa_files, onnx_bytes
 from maavideo2copilot.cli import main
 from maavideo2copilot.resources import GAMEDATA, MAA, ResourceCache, ResourceError, open_resources
 from maavideo2copilot.resources import upstream as up
+from maavideo2copilot.resources.data import SP_BOOST, gives_token, reactivates, skill_duration, skill_recharge
 
 
 def cache_files(sha: str, upstream: up.Upstream = MAA):
@@ -68,7 +69,7 @@ def test_first_use_pins_latest_commits_and_records_them(fake, capsys):
     out = capsys.readouterr().out
     assert f"MAA（MaaAssistantArknights/MaaAssistantArknights）：{maa_v1}" in out
     assert f"游戏数据（Kengxxiao/ArknightsGameData）：{gd_v1}" in out
-    assert "更新时下载的文件：6/6 已缓存" in out
+    assert "更新时下载的文件：7/7 已缓存" in out
     assert "更新时下载的文件：3/3 已缓存" in out
     assert "用到时下载的文件：已缓存 5 个" in out  # 一张关卡地图、协议文档和三张精英化图标
 
@@ -80,7 +81,7 @@ def test_missing_file_is_downloaded_again_at_pinned_version(fake, capsys):
 
     (cache_files(maa_v1) / up.BATTLE_DATA).unlink()
     assert main(["resources", "status"]) == 0
-    assert f"更新时下载的文件：5/6 已缓存，缺少 {up.BATTLE_DATA}" in capsys.readouterr().out
+    assert f"更新时下载的文件：6/7 已缓存，缺少 {up.BATTLE_DATA}" in capsys.readouterr().out
 
     fake.requests.clear()
     res = open_resources()
@@ -106,7 +107,7 @@ def test_cached_resources_work_when_upstream_unreachable(fake, capsys):
 
     assert read_everything(open_resources()) == online
     assert main(["resources", "status"]) == 0
-    assert "更新时下载的文件：6/6 已缓存" in capsys.readouterr().out
+    assert "更新时下载的文件：7/7 已缓存" in capsys.readouterr().out
 
 
 def test_unreachable_upstream_reports_error_when_file_missing(fake, capsys):
@@ -235,3 +236,33 @@ def test_redirect_to_plain_http_is_rejected(fake, capsys):
     assert main(["resources", "update"]) == 1
     assert "必须使用 HTTPS" in capsys.readouterr().out
     assert not (ResourceCache().root / "manifest.json").exists()
+
+
+def level(duration, sp_type="INCREASE_WITH_TIME", sp_cost=30, description=""):
+    return {"duration": duration, "spData": {"spType": sp_type, "spCost": sp_cost}, "description": description}
+
+
+def test_skill_mechanics_are_ranges_over_the_unknown_skill_level():
+    levels = [level(20, sp_cost=40), level(25, sp_cost=35)]
+    assert skill_duration(levels) == (20.0, 25.0)
+    # 技力回满最快按外部回复的倍数算，最慢按自然回复
+    assert skill_recharge(levels) == (35 / SP_BOOST, 40.0)
+    # 瞬发（持续时间 0）、靠攻击回复技力：说不准
+    assert skill_duration([level(0)]) is None
+    assert skill_recharge([level(20, sp_type="INCREASE_WHEN_ATTACK")]) is None
+
+
+def test_overload_and_stand_in_operators_reactivate_by_themselves():
+    assert reactivates([level(20, description="技能期间技力回满后进入<@ba.vup>过载</>状态")], "")
+    assert reactivates([level(20)], "受到致命伤时不撤退，而是切换为另一种状态")
+    assert not reactivates([level(20, description="攻击力+100%")], "")
+
+
+def test_skill_that_gives_summon_cards_right_away_is_told_from_later_or_other_gains():
+    pieces = ["棋子"]
+    assert gives_token([level(-1, description="停止攻击；立即获得{cnt}枚<@ba.kw>棋子</>\\n装有20发弹药")], pieces)
+    assert gives_token([level(30, description="立刻获得战术锚点，攻击力+{atk:0%}")], ["战术锚点"])
+    # 技能结束时才获得、只给费用、召唤物只是变得可以部署、或者干员没有召唤物：不算
+    assert not gives_token([level(30, description="攻击力+{atk:0%}，技能结束后获得一枚棋子")], pieces)
+    assert not gives_token([level(30, description="立即获得{cost}点部署费用\\n技能期间棋子变为可部署")], pieces)
+    assert not gives_token([level(30, description="立即获得{cnt}枚棋子")], [])

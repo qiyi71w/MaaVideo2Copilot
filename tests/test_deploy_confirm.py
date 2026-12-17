@@ -14,9 +14,8 @@ from maavideo2copilot.analyze.identity import Identifier
 from maavideo2copilot.analyze.ocr import Text
 from maavideo2copilot.analyze.pipeline import stage_devices, summons_of
 from maavideo2copilot.analyze.screen import DRONE, Card, PanelText, Screen
-from maavideo2copilot.draft.compiler import UNCONFIRMED_REASON, UNIT_DIRECTION_REASON
 from maavideo2copilot.draft.format import ACTION, FIELD
-from maavideo2copilot.observation import Candidate, DeploySignals, Flag, Unit, UnitKind
+from maavideo2copilot.observation import Candidate, DeploySignals, Doubt, Flag, Unit, UnitKind
 from maavideo2copilot.resources import open_resources
 
 
@@ -171,7 +170,7 @@ def find(res, steps, tmp_path, devices=None, roster=()):
         tmp_path,
         Identifier(res),
         tuple(roster),
-        stage_devices(res, stage_map.info) if devices is None else devices,
+        stage_devices(res.stage_level(stage_map.info)) if devices is None else devices,
         summons_of(res),
     )
     samples = []
@@ -199,6 +198,8 @@ def test_card_count_down_confirms_a_deploy_the_detector_missed(res, tmp_path):
     assert Flag.UNCONFIRMED not in event.flags
     cards = next(e for e in event.evidence if e.image == "deploy-01-cards.jpg")
     assert "×10 → ×9" in cards.note and (tmp_path / cards.image).is_file()
+    # 拖下去的那张卡记在部署事件上：拖卡前卡上的费用，证据是同一张前后对比图（没拍到开战前画面时比较难度用）
+    assert event.card is not None and event.card.cost == 5 and event.card.evidence == cards
 
 
 def test_remaining_count_down_confirms_a_deploy(res, tmp_path):
@@ -270,7 +271,10 @@ def test_drag_and_drop_without_any_confirmation_is_kept_as_an_operation_item(res
     assert Flag.UNCONFIRMED in event.flags
     draft = draft_of(res, [event])
     (item,) = [p for p in draft["pending"] if p["kind"] == ACTION]
-    assert item["reason"] == UNCONFIRMED_REASON
+    clue, tail = item["reason"].split("；", 1)
+    # 三样确认线索都没有：格子上没检测到单位，卡片和“剩余可放置角色”也没变；后面说部署没有确认、要决定保留还是删除
+    assert "检测器没有在格子上看到单位" in clue and "“剩余可放置角色”也没有看出变化" in clue
+    assert "不能确定这次真的部署了" in tail and "保留还是删除" in tail
     assert [c["value"] for c in item["candidates"]] == ["keep", "delete"]
     assert any("chosen 为 null" in issue for issue in rejected(draft))
     deleted = choose(draft)
@@ -305,7 +309,9 @@ def test_directional_summon_without_a_found_direction_ui_lists_the_four_directio
     ]
     draft = draft_of(res, events)
     (item,) = [p for p in draft["pending"] if p["pointer"] == "/actions/1/direction"]
-    assert UNIT_DIRECTION_REASON in item["reason"]
+    # 说的是这个单位本身的攻击范围随朝向变化、要按视频填朝向，不给“无”这个选项
+    assert "这个单位的攻击范围随朝向变化" in item["reason"] and "按视频填朝向" in item["reason"]
+    assert '"None"' not in item["reason"]
     assert [c["value"] for c in item["candidates"]] == ["Up", "Right", "Down", "Left"]
     assert draft["copilot"]["actions"][2]["direction"] == "None"
 
@@ -326,6 +332,7 @@ class F:
     white: tuple = ()
     boxes: tuple = ()
     diamond: tuple[int, int] | None = None  # 侧视机位上朝向选择 UI 的菱形中心所在的格子
+    green: bool = False  # 侧视机位上拿卡时可部署格的绿色高亮
 
 
 def side(cost, name, icon=True, **kw):
@@ -352,13 +359,20 @@ class Timeline:
             for tile in f.white:
                 x, y = (round(v) for v in SCREEN[tile])
                 img[y - 40 : y + 10, x - 20 : x + 20] = 255
-        elif f.diamond is not None:
-            img = with_diamond(img, (f.diamond[0] + 4, f.diamond[1] + 3))
+        else:
+            if f.green:
+                img[200:500, 500:900] = (0, 200, 0)
+            if f.diamond is not None:
+                img = with_diamond(img, (f.diamond[0] + 4, f.diamond[1] + 3))
         img[0, 0] = (i % 256, i // 256, 7)
         return img
 
     def frames(self, start, stop):
         for i in range(max(0, start), min(stop, self.frame_count)):
+            yield i, self.frame(i)
+
+    def pick(self, indices):
+        for i in sorted(set(indices)):
             yield i, self.frame(i)
 
     def at(self, img):
@@ -377,6 +391,12 @@ class Timeline:
         name = self.at(img).name
         return PanelText(Text(name, 0.99) if name else None, None, 60, ())
 
+    def skill_stop(self, img, center):
+        return getattr(self.at(img), "stop", False)  # 技能按钮显示 STOP：画面描述里带 stop 的才有
+
+    def skill_ready(self, img, center):
+        return getattr(self.at(img), "ready", False)  # 技能按钮显示 READY：画面描述里带 ready 的才有
+
     def detector(self, img):
         f = self.at(img)
         if f.screen != Screen.BATTLE:
@@ -387,7 +407,8 @@ class Timeline:
 BARRICADE = Unit("路障", UnitKind.DEVICE, (0,))  # 0 费关卡装置
 
 
-def run(res, frames, tmp_path, fps=10.0, scan=2, roster=(), devices=(), preplaced=None):
+def finder_of(res, frames, tmp_path, fps=10.0, scan=2, roster=(), devices=(), preplaced=None):
+    """(DeployFinder, 扫描帧)：时间线同时当视频、读数和检测器。"""
     tl = Timeline(frames, fps)
     tmp_path.mkdir(parents=True, exist_ok=True)
     stage_map = res.stage_map(res.find_stages("act56side_ex04#f#")[0])
@@ -399,7 +420,7 @@ def run(res, frames, tmp_path, fps=10.0, scan=2, roster=(), devices=(), preplace
         tmp_path,
         Identifier(res),
         tuple(roster),
-        [*stage_devices(res, stage_map.info), BARRICADE, *devices],
+        [*stage_devices(res.stage_level(stage_map.info)), BARRICADE, *devices],
         summons_of(res),
         preplaced or {},
     )
@@ -408,6 +429,11 @@ def run(res, frames, tmp_path, fps=10.0, scan=2, roster=(), devices=(), preplace
         for i, f in enumerate(frames)
         if i % scan == 0
     ]
+    return finder, samples
+
+
+def run(res, frames, tmp_path, **kw):
+    finder, samples = finder_of(res, frames, tmp_path, **kw)
     return finder.find(samples)
 
 
@@ -548,7 +574,11 @@ def test_unsure_category_with_a_directional_summon_needs_a_real_direction(res, k
         kind=tuple(Candidate(k, 0.5) for k in kinds),
     )
     events = [deploy_event("凯尔希", (2, 0)), mon3tr, deploy_event("障碍物", (1, 0), UnitKind.DEVICE, None, t=40.0)]
-    units = (*summons_of(res)("凯尔希"), *stage_devices(res, res.find_stages("act56side_ex04#f#")[0]), *extra)
+    units = (
+        *summons_of(res)("凯尔希"),
+        *stage_devices(res.stage_level(res.find_stages("act56side_ex04#f#")[0])),
+        *extra,
+    )
     draft = draft_of(res, events, units=units)
     (item,) = [p for p in draft["pending"] if p["pointer"] == "/actions/1/direction"]
     values = [c["value"] for c in item["candidates"]]
@@ -629,12 +659,29 @@ def test_name_of_both_a_card_and_a_preplaced_device_is_told_apart_by_tile_and_si
     assert Flag.UNCONFIRMED not in event.flags
     # 两边的线索都有：保留部署，列删除候选
     (event,) = preplaced_run(res, drag("翻板", (20, 17), diamond=(2, 1), cards=FLIP_CARDS), tmp_path / "c")
-    assert Flag.UNCONFIRMED in event.flags
+    assert Flag.UNCONFIRMED in event.flags and event.doubts == {Doubt.PREPLACED_NAME}
 
 
 def test_remaining_count_up_takes_away_the_detector_confirmation(res, tmp_path):
     (event,) = run(res, drag("冻河", (20, 4), diamond=(2, 1), remaining=(8, 9), boxes=((2, 1),), icon=False), tmp_path)
     assert event.signals.remaining_change == 1 and Flag.UNCONFIRMED in event.flags
+    assert event.doubts == {Doubt.REMAINING_UP}
+
+
+@pytest.mark.parametrize("on_last_side_frame", [False, True], ids=["after-the-drag", "on-the-last-side-frame"])
+def test_a_cost_drop_soon_after_a_deploy_does_not_reuse_its_drag(res, tmp_path, on_last_side_frame):
+    # 拖冻河放下（费用 20 → 4），0.6 秒后关卡又扣了 3 点费用：后一次骤降离拖卡界面不到 _DRAG_GAP，但那段拖卡已经
+    # 在前一次骤降放下了，后一次骤降没有拖卡，不是部署。前一次骤降的读数可能正好读在拖卡界面的最后一帧上（放下的
+    # 那一刻画面还是侧视机位），也算放下了
+    held = 14 if on_last_side_frame else 15
+    frames = timeline(
+        (20, F(cost=20, remaining=8)),
+        (held, side(20, "冻河", icon=False, diamond=(2, 1), remaining=8)),
+        (15 - held, side(4, "冻河", icon=False, diamond=(2, 1), remaining=8)),
+        (6, F(cost=4, remaining=7, boxes=((2, 1),))),
+        (40, F(cost=1, remaining=7, boxes=((2, 1),))),
+    )
+    assert names(run(res, frames, tmp_path)) == ["冻河"]
 
 
 @pytest.mark.parametrize(
@@ -766,3 +813,26 @@ def test_dismissed_preplaced_device_does_not_take_the_card_change(res, tmp_path)
         (40, F(cost=99, cards=Z2)),
     )
     assert names(preplaced_run(res, frames, tmp_path)) == ["路障"]
+
+
+def test_rejected_select_does_not_cut_the_previous_deploy_short(res, tmp_path):
+    # 费用降 5 放下障碍物，0.6 秒后点开场上的冻河（没有骤降、卡片和面板对不上，否决）；障碍物的卡数量减 1 这时才读到
+    frames = timeline(
+        (20, F(cost=20, cards=CRATE_CARDS[0])),
+        (15, side(20, "障碍物")),
+        (6, F(cost=15, cards=CRATE_CARDS[0])),
+        (15, side(15, "冻河", icon=False)),
+        (40, F(cost=15, cards=CRATE_CARDS[1])),
+    )
+    (event,) = run(res, frames, tmp_path)
+    assert event.name[0].value == "障碍物"
+    assert Flag.UNCONFIRMED not in event.flags and "×10 → ×9" in card_note(event)
+
+
+def test_unconfirmed_candidate_of_a_deployed_operator_is_not_a_redeploy(res, tmp_path):
+    first = drag("冻河", (20, 4), diamond=(2, 1), remaining=(8, 7), boxes=((2, 1),), icon=False)
+    again = drag("冻河", (24, 8), diamond=(3, 1), remaining=(7, 7), icon=False)
+    events = run(res, first + again, tmp_path)
+    assert names(events) == ["冻河", "冻河"]
+    assert Flag.UNCONFIRMED in events[1].flags and Flag.REDEPLOY not in events[1].flags
+    assert events[1].doubts == {Doubt.NO_SIGNAL}

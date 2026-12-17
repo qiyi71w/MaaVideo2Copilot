@@ -13,6 +13,7 @@ from test_draft_compiler import deploy, observe
 
 from maavideo2copilot.cli import main
 from maavideo2copilot.draft import compile_draft
+from maavideo2copilot.observation import Difficulty, DifficultyBasis, DifficultyDecision
 from maavideo2copilot.resources import MAA
 from maavideo2copilot.resources import upstream as up
 
@@ -143,7 +144,7 @@ def _all(*mutations):
 
 
 def _add_review(item_id: str, pointer: str, chosen, actions: list):
-    """核对型待确认项：pointer 指向一个位置（/actions/N 是第 N 个动作之前）。"""
+    """核对型待确认项：pointer 指向一个位置（/actions/N 是第 N+1 个动作（从 0 数的第 N 个）之前）。"""
     item = {
         "id": item_id,
         "pointer": pointer,
@@ -237,7 +238,10 @@ REJECTIONS = {
         _set(lambda d: action(d, 3), location=[1, 1], role="medic"),
         "/actions/3：干员 冻河 没有职业为 medic 的形态",
     ),
-    "timing": (_set(lambda d: action(d, 3), kills=5), "/actions/3：动作里有时机条件 kills"),
+    "timing": (
+        _set(lambda d: action(d, 3), pre_delay=-500),
+        "/actions/3：pre_delay 必须是不小于 0 的整数，现在是 -500",
+    ),
     "opers-inserted": (
         lambda d: d["copilot"]["opers"].insert(0, {"name": "斯卡蒂", "skill": 1, "skill_usage": 2}),
         "作业 /opers/0：生成草稿时这里是工具生成的干员 塔露拉 的条目，现在是一个手工条目（斯卡蒂）",
@@ -296,7 +300,62 @@ REJECTIONS = {
         ),
         "/actions/3 之前补上的第 1 个动作（待确认项 p6）：格子 [1, 1] 是近战位，冻河 是远程干员",
     ),
+    "set-location-off-map": (
+        _insert_action({"type": "SetUnitLocation", "name": "冻河", "location": [3, 0]}),
+        "/actions/5：格子 [3, 0] 在地图外",
+    ),
+    "skill-role-mismatch": (
+        _insert_action({"type": "Skill", "name": "冻河", "role": "medic"}),
+        "/actions/5：技能写了职业 role medic，但干员 冻河 没有这个职业的形态",
+    ),
+    "set-location-role-mismatch": (
+        _insert_action({"type": "SetUnitLocation", "name": "冻河", "role": "medic", "location": [2, 0]}),
+        "/actions/5：设置单位坐标写了职业 role medic，但干员 冻河 没有这个职业的形态",
+    ),
+    "skill-usage-role-mismatch": (
+        _insert_action({"type": "SkillUsage", "name": "冻河", "role": "medic", "skill_usage": 1}),
+        "/actions/5：技能用法写了职业 role medic，但干员 冻河 没有这个职业的形态",
+    ),
+    "skill-usage-times-zero": (
+        _insert_action({"type": "SkillUsage", "name": "冻河", "skill_usage": 2, "skill_times": 0}),
+        "/actions/5：技能使用次数（skill_times）必须是正整数，现在是 0",
+    ),
+    "skill-usage-times-string": (
+        _insert_action({"type": "SkillUsage", "name": "冻河", "skill_usage": 2, "skill_times": "2"}),
+        "/actions/5：技能使用次数（skill_times）必须是正整数，现在是 '2'",
+    ),
+    "bullet-and-retreat-on-different-units": (
+        _all(
+            _insert_action({"type": "Retreat", "name": "塔露拉", "location": [0, 1]}),
+            _insert_action({"type": "BulletTime", "name": "塔露拉"}),
+        ),
+        "/actions/6：子弹时间指向 塔露拉（格子 [1, 0]），紧接着的动作指向 德克萨斯（格子 [0, 1]），两者要是同一个单位",
+    ),
 }
+
+
+@pytest.mark.parametrize(
+    "actions",
+    [
+        [{"type": "SetUnitLocation", "name": "冻河", "location": [2, 1]}],
+        [{"type": "Skill", "name": "冻河", "role": "support"}],
+        [{"type": "SkillUsage", "name": "冻河", "role": "Support", "skill_usage": 2, "skill_times": 1}],
+        [{"type": "BulletTime", "name": "冻河", "role": "support"}, {"type": "Skill", "name": "冻河"}],
+        [{"type": "BulletTime", "name": "塔露拉"}, {"type": "Retreat", "name": "塔露拉", "location": [1, 0]}],
+    ],
+    ids=[
+        "设置单位坐标在地图内",
+        "技能的职业相符",
+        "技能用法的职业相符",
+        "子弹时间的职业相符",
+        "子弹时间和撤退同一个单位",
+    ],
+)
+def test_legal_second_segment_actions_still_finalize(tmp_path, draft, actions):
+    draft["copilot"]["actions"][5:5] = actions
+    proc, out = finalize(tmp_path, draft)
+    assert proc.returncode == 0, proc.stdout
+    assert out.exists()
 
 
 @pytest.mark.parametrize("case", REJECTIONS)
@@ -538,6 +597,20 @@ def test_compiled_draft_finalizes_once_items_are_chosen(tmp_path, shas):
         "SpeedUp",
         "SkillDaemon",
     ]
+
+
+@pytest.mark.parametrize("chosen", [2, 1], ids=["raid", "normal"])
+def test_pending_difficulty_is_written_as_chosen(tmp_path, shas, chosen):
+    unseen = DifficultyDecision(
+        Difficulty.RAID, DifficultyBasis.NO_PRE_BATTLE, (), (Difficulty.RAID, Difficulty.NORMAL)
+    )
+    obs = observe([deploy(18.0, "塔露拉", location=(1, 0))], difficulty=unseen)
+    draft = compile_draft(obs, {"maa": shas[0], "gamedata": shas[1]}, "v6.7.0")
+    for item in draft["pending"]:
+        item["chosen"] = chosen if item["pointer"] == "/difficulty" else 0
+    proc, out = finalize(tmp_path, draft)
+    assert proc.returncode == 0, proc.stdout
+    assert json.loads(out.read_text("utf-8"))["difficulty"] == chosen
 
 
 def test_review_item_answered_nothing_missing_finalizes_unchanged(tmp_path, draft):

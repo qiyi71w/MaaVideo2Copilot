@@ -5,14 +5,18 @@ import http.client
 import json
 import re
 import urllib.request
-from collections.abc import Callable, Collection
-from dataclasses import dataclass
+from collections.abc import Callable, Collection, Mapping
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 from maavideo2copilot.draft.finalize import locate
-from maavideo2copilot.draft.protocol import CopilotProtocol, is_int
-from maavideo2copilot.evaluate.compare import InvalidReference, reference_deploys
+from maavideo2copilot.draft.protocol import CopilotProtocol, action_type, is_int
+from maavideo2copilot.evaluate.compare import InvalidReference, check_reference, check_structure, operator_entries
+from maavideo2copilot.resources import Resources, UnknownOperator
+
+# 游戏数据技能表 skillType 里 MAA 不会点技能按钮释放的两种：自动触发和被动。
+SELF_TRIGGERED = ("AUTO", "PASSIVE")
 
 COPILOT_SITE = "https://prts.maa.plus/copilot/get/{id}"
 _SAMPLE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
@@ -31,6 +35,14 @@ class Correction:
 
 
 @dataclass(frozen=True)
+class StopNote:
+    """提前结束技能的标注：人写作业（应用标签更正后）第 action 个动作是按 STOP 提前结束技能的技能动作，不是一次释放。"""
+
+    action: int
+    reason: str
+
+
+@dataclass(frozen=True)
 class Sample:
     id: str
     video: str  # 视频根目录下的相对路径，或者绝对路径
@@ -40,17 +52,23 @@ class Sample:
     part: int
     notes: str
     corrections: tuple[Correction, ...]
+    stops: tuple[StopNote, ...] = ()
 
     @property
     def unverifiable(self) -> frozenset[str]:
         """标签更正写了 null 的位置：部署的格子或朝向在画面上无法唯一认定，评估不比较（见 compare.reference_deploys）。"""
         return frozenset(c.pointer for c in self.corrections if c.value is None)
 
+    @property
+    def skill_stops(self) -> frozenset[int]:
+        """人写作业里表示提前结束技能的技能动作的下标（见 compare.compare 的 stops）。"""
+        return frozenset(s.action for s in self.stops)
+
 
 @dataclass(frozen=True)
 class Case:
     """准备好的样本：视频路径、应用过标签更正的人写作业，以及这份作业里可以部署的召唤物和关卡装置的名字、
-    干员表里没有技能的干员的名字、干员表里朝向不影响执行的干员的名字。"""
+    干员表里没有技能的干员的名字、干员表里朝向不影响执行的干员的名字，以及各干员的自动触发和被动技能（几技能）。"""
 
     sample: Sample
     video: Path
@@ -58,6 +76,7 @@ class Case:
     units: frozenset[str] = frozenset()
     skill_less: frozenset[str] = frozenset()
     symmetric: frozenset[str] = frozenset()
+    self_triggered: Mapping[str, frozenset[int]] = field(default_factory=dict)
 
 
 def _text(item: dict[str, Any], key: str, where: str) -> str:
@@ -90,6 +109,19 @@ def _corrections(item: dict[str, Any], where: str) -> tuple[Correction, ...]:
     return tuple(result)
 
 
+def _stops(item: dict[str, Any], where: str) -> tuple[StopNote, ...]:
+    raw = item.get("skill_stops", [])
+    if not isinstance(raw, list):
+        raise ManifestError(f"{where} 的 skill_stops 必须是列表")
+    result = []
+    for n, s in enumerate(raw, 1):
+        at = f"{where} 的第 {n} 条提前结束技能标注"
+        if not isinstance(s, dict) or not is_int(s.get("action")) or s["action"] < 0:
+            raise ManifestError(f"{at} 必须是含 action（人写作业动作的下标，从 0 数）和 reason 的对象")
+        result.append(StopNote(s["action"], _text(s, "reason", at)))
+    return tuple(result)
+
+
 def _sample(item: Any, n: int) -> Sample:
     where = f"第 {n} 个样本"
     if not isinstance(item, dict):
@@ -110,6 +142,7 @@ def _sample(item: Any, n: int) -> Sample:
         part=_positive(item, "part", where),
         notes=_text(item, "notes", where),
         corrections=_corrections(item, where),
+        stops=_stops(item, where),
     )
 
 
@@ -192,12 +225,14 @@ def prepare(
     units: Callable[[Any], Collection[str]] = lambda copilot: (),
     skill_less: Callable[[Any], Collection[str]] = lambda copilot: (),
     symmetric: Callable[[Any], Collection[str]] = lambda copilot: (),
+    self_triggered: Callable[[Any], Mapping[str, frozenset[int]]] = lambda copilot: {},
 ) -> list[Case]:
     """读清单，找到各样本的视频，取得人写作业并应用标签更正；有任何问题都在运行 analyze 之前报出。
     units 给出一份作业里可以部署的召唤物和关卡装置的名字（draft.finalize.copilot_units），用来判断部署的类别；
     skill_less 给出干员表里没有技能的干员的名字（draft.finalize.skill_less_operators），这些干员不比较几技能；
-    symmetric 给出干员表里朝向不影响执行的干员的名字（analyze.identity.symmetric_operators），工具没有问朝向时
-    这些干员的朝向不比较。"""
+    symmetric 给出干员表里朝向不影响执行的干员的名字（analyze.identity.symmetric_operators；经标签更正换上的干员组里的
+    干员也算），工具没有问朝向时这些干员的朝向不比较；self_triggered 给出各干员的自动触发和被动技能
+    （self_triggered_skills），用这些技能时技能用法不影响执行。"""
     try:
         text = manifest.read_text("utf-8")
     except (OSError, UnicodeDecodeError) as e:
@@ -216,10 +251,39 @@ def prepare(
         except ManifestError as e:
             raise ManifestError(f"样本 {sample.id}：{e}") from None
         try:
+            check_structure(reference, protocol)  # 取召唤物名、技能表之前先确认结构
             names = frozenset(units(reference))
             no_skills = frozenset(skill_less(reference))
-            reference_deploys(reference, protocol, names, no_skills, sample.unverifiable)
+            check_reference(reference, protocol, names, no_skills, sample.unverifiable)
         except InvalidReference as e:
             raise ManifestError(f"样本 {sample.id} 的人写作业不能用来比较：{e}") from None
-        cases.append(Case(sample, video, reference, names, no_skills, frozenset(symmetric(reference))))
+        actions = reference.get("actions", [])
+        for s in sample.stops:
+            if not (s.action < len(actions) and action_type(actions[s.action], protocol) == "Skill"):
+                raise ManifestError(f"样本 {sample.id} 的提前结束技能标注指向的 /actions/{s.action} 不是技能动作")
+        symmetric_names = frozenset(symmetric({"opers": list(operator_entries(reference).values())}))
+        triggered = self_triggered(reference)
+        cases.append(Case(sample, video, reference, names, no_skills, symmetric_names, triggered))
     return cases
+
+
+def self_triggered_skills(res: Resources, copilot: Any) -> dict[str, frozenset[int]]:
+    """人写作业干员表和干员组里各干员的自动触发和被动技能（几技能，从 1 数）：游戏数据技能表的 skillType 是 AUTO 或
+    PASSIVE。MAA 只点手动技能的按钮，这些技能不论技能用法写什么都一样。同名的几个形态都有第 n 个技能时，都是自动或
+    被动才算；游戏数据里没有的干员不算。"""
+    # 读技能表的 skillType：资源层的 Skill 还没有触发方式这一项，有了以后改用它。
+    table = res._skill_table
+    result = {}
+    for name in operator_entries(copilot):
+        kinds: dict[int, set[Any]] = {}
+        for form in res.operators(name):
+            try:
+                skills = res.skills(form.char_id)
+            except UnknownOperator:
+                continue
+            for n, skill in enumerate(skills, 1):
+                kinds.setdefault(n, set()).add(table[skill.skill_id]["levels"][0].get("skillType"))
+        triggered = frozenset(n for n, seen in kinds.items() if seen <= set(SELF_TRIGGERED))
+        if triggered:
+            result[name] = triggered
+    return result

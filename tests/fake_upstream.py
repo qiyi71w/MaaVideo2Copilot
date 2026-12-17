@@ -151,6 +151,7 @@ def maa_files(tag: str) -> dict[str, bytes]:
         up.TILE_DIR + NORMAL_STAGE_FILE: _json(stage_map("act56side_ex04", 1)),
         up.BATTLE_DATA: _json({"chars": chars, "ranges": {"0-1": [[0, 0]], "1-1": [[0, 0], [1, 0]], "3-1": [[0, 0]]}}),
         up.DETECTOR_MODEL: onnx_bytes(f"det {tag}"),
+        up.SKILL_READY_MODEL: onnx_bytes(f"skill-ready {tag}"),
         up.OCR_DET_MODEL: onnx_bytes(f"ocr-det {tag}"),
         up.OCR_REC_MODEL: onnx_bytes(f"ocr-rec {tag}"),
         up.OCR_KEYS: "\n".join(chr(0x4E00 + i) for i in range(120)).encode(),
@@ -201,7 +202,8 @@ def gamedata_files(tag: str) -> dict[str, bytes]:
         "skills": [{"skillId": "skcom_charge_cost[3]"}, {"skillId": "skchr_texas_2"}],
         "phases": phases,
     }
-    skills = {f"sk_filler_{i}": {"levels": [{"name": f"填充技能{i}"}]} for i in range(10)}
+    manual = {"skillType": "MANUAL", "spData": {"maxChargeTime": 1}}
+    skills = {f"sk_filler_{i}": {"levels": [{"name": f"填充技能{i}", **manual}]} for i in range(10)}
     for char_id, name, _, _, count in OTHER_OPERATORS:
         ids = [f"sk_{char_id}_{n}" for n in range(1, count + 1)]
         chars[char_id] = {"name": name, "skills": [{"skillId": s} for s in ids], "phases": _phases(COSTS.get(char_id))}
@@ -209,12 +211,25 @@ def gamedata_files(tag: str) -> dict[str, bytes]:
             chars[char_id]["description"] = DESCRIPTIONS[char_id]
         if char_id in SUMMONS:
             chars[char_id]["displayTokenDict"] = dict.fromkeys(SUMMONS[char_id], True)
-        skills.update({s: {"levels": [{"name": s}]} for s in ids})
+        skills.update({s: {"levels": [{"name": s, **manual}]} for s in ids})
     for token_id, name, _, _, costs, _ in TOKENS:
         chars[token_id] = {"name": name, "skills": [], "phases": _phases(costs)}
-    skills["skcom_charge_cost[3]"] = {"levels": [{"name": "冲锋号令·γ型"}]}
-    skills["skchr_texas_2"] = {"levels": [{"name": f"剑雨 {tag}"}]}
-    skills["skchr_amiya2_1"] = {"levels": [{"name": "影霄"}]}
+    # 凯尔希的天赋：Mon3tr 被击倒后伤害周围的敌人（召唤物离场时会造成伤害，写在主人的说明里）
+    chars["char_9108_kalts"]["talents"] = [
+        {
+            "candidates": [
+                {"description": "<@ba.kw>Mon3tr</>在被击倒后使周围8格内所有敌人晕眩3秒并对其造成1200点真实伤害"}
+            ]
+        }
+    ]
+    # 德克萨斯：一技能自动触发、立即给费用；二技能手动、也给费用
+    skills["skcom_charge_cost[3]"] = {
+        "levels": [{"name": "冲锋号令·γ型", "skillType": "AUTO", "description": "立即获得<@ba.vup>{cost}</>点部署费用"}]
+    }
+    skills["skchr_texas_2"] = {
+        "levels": [{"name": f"剑雨 {tag}", "description": "立即获得<@ba.vup>{cost}</>点费用", **manual}]
+    }
+    skills["skchr_amiya2_1"] = {"levels": [{"name": "影霄", **manual}]}
     amiya2 = {"name": "阿米娅", "skills": [{"skillId": "skchr_amiya2_1"}], "phases": phases}
     patch = {"patchChars": {"char_1001_amiya2": amiya2}}
     return {

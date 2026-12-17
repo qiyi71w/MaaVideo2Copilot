@@ -1,5 +1,9 @@
 """召唤物与关卡装置的身份和草稿写法：合成的面板读数、部署时的画面读数（DeploySignals）和游戏数据。"""
 
+import os
+import subprocess
+import sys
+
 import pytest
 
 from maavideo2copilot.analyze.identity import NO_SIGNALS, Identifier
@@ -97,7 +101,7 @@ def test_summon_name_from_candidates_is_a_summon_without_skill_or_role():
 
 
 def test_summon_names_outside_the_candidates_are_not_matched():
-    # 本局候选里没有障碍物（不是编队干员的召唤物，也不在本关 tokenCards 里）：不会凭空认出它
+    # 这个对局候选里没有障碍物（不是编队干员的召唤物，也不在本关 tokenCards 里）：不会凭空认出它
     identity = identify("障碍物", units=(MON3TR,))
     assert identity.name == ()
 
@@ -207,16 +211,16 @@ def test_summon_and_device_deploys_stay_out_of_the_oper_table():
     draft = compile_(
         observe(
             event(20.0, "凯尔希", direction=UP),
-            event(30.0, summon, direction=UP),
-            event(40.0, crate, direction_ui=False),
+            event(30.0, summon, location=(1, 2), direction=UP),
+            event(40.0, crate, location=(2, 2), direction_ui=False),
             units=(MON3TR, CRATE),
         )
     )
     actions = draft["copilot"]["actions"]
     assert actions[:3] == [
         {"type": "Deploy", "name": "凯尔希", "location": [1, 1], "direction": "Up"},
-        {"type": "Deploy", "name": "Mon3tr", "location": [1, 1], "direction": "Up"},
-        {"type": "Deploy", "name": "障碍物", "location": [1, 1], "direction": "None"},
+        {"type": "Deploy", "name": "Mon3tr", "location": [1, 2], "direction": "Up"},
+        {"type": "Deploy", "name": "障碍物", "location": [2, 2], "direction": "None"},
     ]
     assert [o["name"] for o in draft["copilot"]["opers"]] == draft["generated_opers"] == ["凯尔希"]
     assert draft["unit_kinds"] == ["operator", "summon", "device", None]
@@ -337,3 +341,39 @@ def test_screen_readings_outweigh_a_roster_without_the_operator():
     assert Flag.NOT_IN_ROSTER in operator.flags(("凯尔希",))
     summon = identify("Mon3tr", signals=DeploySignals(cost_drop=10, summon_panel=True), roster=("凯尔希",))
     assert kinds(summon) == [SUMMON]
+
+
+TIED_NAMES = """
+from maavideo2copilot.analyze.identity import Identifier
+from maavideo2copilot.analyze.ocr import Text
+from maavideo2copilot.analyze.screen import PanelText
+from maavideo2copilot.observation import Unit, UnitKind
+
+class NoOperators:
+    def operator_names(self):
+        return []
+
+    def operators(self, name):
+        return []
+
+units = [Unit(n, UnitKind.SUMMON, (3,)) for n in ("棋子甲", "棋子乙", "棋子丙", "棋子丁")]
+panel = [PanelText(Text("棋子", 0.99), None, 60, ())]
+print(",".join(c.value for c in Identifier(NoOperators()).identify(panel, True, units).name))
+"""
+
+
+def test_tied_name_candidates_keep_the_unit_order_under_any_hash_seed():
+    # 读到的文字和几个召唤物名字的相似度完全相同：候选的先后跟着候选单位的先后，不随字符串哈希的种子变
+    orders = {
+        subprocess.run(
+            [sys.executable, "-c", TIED_NAMES],
+            # 子进程按 UTF-8 写出中文名字：Windows 上管道的默认编码不是 UTF-8
+            env={**os.environ, "PYTHONHASHSEED": str(seed), "PYTHONIOENCODING": "utf-8"},
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=True,
+        ).stdout.strip()
+        for seed in range(6)
+    }
+    assert orders == {"棋子甲,棋子乙,棋子丙,棋子丁"}

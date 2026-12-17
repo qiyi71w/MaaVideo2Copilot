@@ -15,6 +15,8 @@ _CONFIDENCE = 0.3
 _NMS_IOU = 0.5
 # 检测框换算成格心区域的偏移（720p）：MAA 的 Rect::move({0, -50, 60, 60})。
 _CENTER_OFFSET = (0, -50, 60, 60)
+# 按框的中心找最近的格子时，框的中心和格心最多差这么远（720p 像素，约半格）
+_NEAREST_REACH = 40.0
 
 
 @dataclass(frozen=True)
@@ -49,6 +51,15 @@ class OperatorDetector:
         ]
         keep = np.array(cv2.dnn.NMSBoxes(boxes, conf.tolist(), _CONFIDENCE, _NMS_IOU)).reshape(-1)
         return [Box(*boxes[i], float(conf[i])) for i in keep]
+
+
+def nearest_tile(box: Box, centers: dict[tuple[int, int], tuple[float, float]]) -> tuple[int, int] | None:
+    """离检测框中心最近、又在 _NEAREST_REACH 以内的格子；没有时为 None。只用来补 occupied_tiles 对不上格子的框。"""
+    cx, cy = box.x + box.width / 2, box.y + box.height / 2
+    if not centers:
+        return None
+    dist, tile = min((float(np.hypot(px - cx, py - cy)), t) for t, (px, py) in centers.items())
+    return tile if dist <= _NEAREST_REACH else None
 
 
 def occupied_tiles(boxes: list[Box], centers: dict[tuple[int, int], tuple[float, float]]) -> set[tuple[int, int]]:

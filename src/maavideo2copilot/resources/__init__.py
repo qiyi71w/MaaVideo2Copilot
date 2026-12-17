@@ -3,6 +3,7 @@
 from maavideo2copilot.resources.cache import Manifest, ResourceCache, UpstreamStatus, default_cache_dir
 from maavideo2copilot.resources.data import (
     BUILDABLE_POSITIONS,
+    CostOptions,
     OcrModels,
     Operator,
     Resources,
@@ -16,7 +17,7 @@ from maavideo2copilot.resources.data import (
     open_resources,
     range_turns,
 )
-from maavideo2copilot.resources.errors import ResourceError, UnknownOperator
+from maavideo2copilot.resources.errors import MissingResource, ResourceError, UnknownOperator
 from maavideo2copilot.resources.upstream import GAMEDATA, MAA, UPSTREAMS, GitHub, Upstream
 
 __all__ = [
@@ -24,8 +25,10 @@ __all__ = [
     "GAMEDATA",
     "MAA",
     "UPSTREAMS",
+    "CostOptions",
     "GitHub",
     "Manifest",
+    "MissingResource",
     "OcrModels",
     "Operator",
     "ResourceCache",

@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from maavideo2copilot.resources import validate
-from maavideo2copilot.resources.errors import ResourceError
+from maavideo2copilot.resources.errors import MissingResource, ResourceError
 from maavideo2copilot.resources.validate import Validator
 
 FULL_SHA = re.compile(r"[0-9a-f]{40}")
@@ -32,6 +32,8 @@ TILE_DIR = "resource/Arknights-Tile-Pos/"
 STAGE_INDEX = TILE_DIR + "overview.json"
 BATTLE_DATA = "resource/battle_data.json"
 DETECTOR_MODEL = "resource/onnx/operators_det.onnx"
+# 技能就绪分类器：MAA 判断场上单位头顶有没有技能就绪标记用的模型（BattlefieldClassifier 的 skill_ready）。
+SKILL_READY_MODEL = "resource/onnx/skill_ready_cls.onnx"
 OCR_DET_MODEL = "resource/PaddleOCR/det/inference.onnx"
 OCR_REC_MODEL = "resource/PaddleOCR/rec/inference.onnx"
 OCR_KEYS = "resource/PaddleOCR/rec/keys.txt"
@@ -43,6 +45,8 @@ ROLE_ICONS = {
     role.lower(): f"resource/template/Battle/OperRole/BattleOperRole{role}.png"
     for role in ("Caster", "Drone", "Medic", "Pioneer", "Sniper", "Special", "Support", "Tank", "Warrior")
 }
+# 结算画面左上角“OPERATION”后面的关卡标志模板（1280×720 画面上的大小），MAA 用它判断是不是磨难关卡。
+TOUGH_EMBLEM = "resource/template/Battle/StageDrops/StageDrops-Difficulty-Tough.png"
 
 _EXCEL = "zh_CN/gamedata/excel/"
 CHARACTER_TABLE = _EXCEL + "character_table.json"
@@ -60,6 +64,7 @@ MAA = Upstream(
         (STAGE_INDEX, validate.stage_index),
         (BATTLE_DATA, validate.battle_data),
         (DETECTOR_MODEL, validate.onnx_model),
+        (SKILL_READY_MODEL, validate.onnx_model),
         (OCR_DET_MODEL, validate.onnx_model),
         (OCR_REC_MODEL, validate.onnx_model),
         (OCR_KEYS, validate.ocr_keys),
@@ -160,7 +165,8 @@ class GitHub:
         try:
             return _opener.open(urllib.request.Request(url, headers=headers), timeout=TIMEOUT_SECONDS)
         except urllib.error.HTTPError as e:
-            raise ResourceError(f"请求失败：{url}（HTTP {e.code}）") from e
+            error = MissingResource if e.code == 404 else ResourceError
+            raise error(f"请求失败：{url}（HTTP {e.code}）") from e
         except (urllib.error.URLError, OSError, http.client.HTTPException) as e:
             reason = getattr(e, "reason", e)
             raise ResourceError(f"无法访问 {url}：{reason}") from e

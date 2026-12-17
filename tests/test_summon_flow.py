@@ -16,25 +16,30 @@ from test_summon_identity import UP, event
 from maavideo2copilot.analyze import pipeline
 from maavideo2copilot.analyze.deploy import DeployFinder, Sample, StageGeometry
 from maavideo2copilot.analyze.detector import Box
+from maavideo2copilot.analyze.gameclock import ClockCheck
 from maavideo2copilot.analyze.identity import Identifier
 from maavideo2copilot.analyze.ocr import Text
 from maavideo2copilot.analyze.pipeline import stage_devices, summons_of
 from maavideo2copilot.analyze.screen import Card, PanelText, Reading, Screen
 from maavideo2copilot.analyze.video import UnsupportedVideo
 from maavideo2copilot.draft import DraftRejected, compile_draft, finalize_draft, load_protocol
+from maavideo2copilot.draft.compiler import DOUBT_REASONS
 from maavideo2copilot.draft.finalize import copilot_units, skill_less_operators
 from maavideo2copilot.draft.format import ACTION, CATEGORY, FIELD
 from maavideo2copilot.evaluate.compare import NOT_COMPARED, compare, reference_deploys
 from maavideo2copilot.observation import (
     Candidate,
+    Departure,
     DeploymentObservation,
     Difficulty,
     DifficultyBasis,
     DifficultyDecision,
     Direction,
+    Doubt,
     Estimate,
     Evidence,
     Flag,
+    LeaveReason,
     Source,
     SpeedState,
     TimeSpan,
@@ -54,8 +59,9 @@ def res(fake):
 
 
 def test_summons_costs_and_stage_level_come_from_the_pinned_data(res):
+    # Mon3tr 被击倒后会伤害周围的敌人：写在凯尔希的天赋里
     assert res.summons("char_9108_kalts") == [
-        Token("token_9201_kalts_mon3tr", "Mon3tr", (10, 10, 10), directional=True)
+        Token("token_9201_kalts_mon3tr", "Mon3tr", (10, 10, 10), directional=True, leave_damage=True)
     ]
     assert res.costs("char_9109_monstr") == (16, 18, 18)
     level = res.stage_level(res.find_stages("act56side_ex04#f#")[0])
@@ -187,7 +193,7 @@ def find(res, segments, tmp_path, roster=()):
         tmp_path,
         Identifier(res),
         tuple(roster),
-        stage_devices(res, stage_map.info),
+        stage_devices(res.stage_level(stage_map.info)),
         summons_of(res),
     )
     samples = []
@@ -247,11 +253,11 @@ def test_repeated_summon_deploys_are_not_flagged_as_redeploys(res, tmp_path):
 EVIDENCE = (Evidence("stage-title.jpg", "开场标题", 10.0),)
 
 
-def draft_of(res, events, units=None, roster=()):
+def draft_of(res, events, units=None, roster=(), retreats=(), departures=(), **extra):
     units = (
         units
         if units is not None
-        else (*summons_of(res)("凯尔希"), *stage_devices(res, res.find_stages("act56side_ex04#f#")[0]))
+        else (*summons_of(res)("凯尔希"), *stage_devices(res.stage_level(res.find_stages("act56side_ex04#f#")[0])))
     )
     obs = DeploymentObservation(
         source=Source("sample.mp4"),
@@ -264,6 +270,9 @@ def draft_of(res, events, units=None, roster=()):
         deployments=tuple(events),
         battle_end=Evidence("battle-end.jpg", "结算", 99.0),
         units=tuple(units),
+        retreats=tuple(retreats),
+        departures=tuple(departures),
+        **extra,
     )
     return compile_draft(obs, res.versions, load_protocol(res).minimum_required)
 
@@ -313,15 +322,16 @@ def test_summon_and_device_names_pass_without_tile_type_checks(res):
     events = [
         deploy_event("凯尔希", (2, 0)),
         deploy_event("Mon3tr", (0, 0), UnitKind.SUMMON, t=30.0),  # 突袭地图 (0, 0) 不可部署：召唤物不按格子类型拦截
-        deploy_event("障碍物", (2, 0), UnitKind.DEVICE, direction=None, t=40.0),
-        deploy_event("障碍物", (2, 0), UnitKind.DEVICE, direction=None, t=50.0),  # 同一格再放：不做占用检查
+        deploy_event("障碍物", (1, 1), UnitKind.DEVICE, direction=None, t=40.0),
+        deploy_event("障碍物", (1, 1), UnitKind.DEVICE, direction=None, t=50.0),  # 同一格再放：前一个已经离场
     ]
-    copilot = finalize(choose(draft_of(res, events)))
+    gone = Departure(2, 45.0, LeaveReason.DEFEATED, (Evidence("leave-01-after.jpg", "离场后", 45.0),))
+    copilot = finalize(choose(draft_of(res, events, departures=[gone])))
     assert copilot["opers"] == [{"name": "凯尔希", "skill": 1, "skill_usage": 0}]
     assert copilot["actions"][1:4] == [
         {"type": "Deploy", "name": "Mon3tr", "location": [0, 0], "direction": "Up"},
-        {"type": "Deploy", "name": "障碍物", "location": [2, 0], "direction": "None"},
-        {"type": "Deploy", "name": "障碍物", "location": [2, 0], "direction": "None"},
+        {"type": "Deploy", "name": "障碍物", "location": [1, 1], "direction": "None"},
+        {"type": "Deploy", "name": "障碍物", "location": [1, 1], "direction": "None"},
     ]
 
 
@@ -423,7 +433,9 @@ def test_synthetic_readings_to_draft_finalize_and_evaluate(res, tmp_path):
 
     # 召唤物 Mon3tr：不进干员表、不写 role；跨类别分不开的第二个 Mon3tr 列为类别型待确认项
     assert draft["unit_kinds"] == ["operator", "summon", "device", "operator", None]
-    assert actions[1] == {"type": "Deploy", "name": "Mon3tr", "location": [1, 0], "direction": "Up"}
+    # 卡片可部署以后不到界线就拖了：即时部署，不加条件
+    mon3tr = {"type": "Deploy", "name": "Mon3tr", "location": [1, 0], "direction": "Up"}
+    assert actions[1] == mon3tr
     assert actions[2]["direction"] == "None"
     assert draft["generated_opers"] == ["凯尔希", "Mon3tr"]
     (category,) = [p for p in draft["pending"] if p["kind"] == CATEGORY]
@@ -473,7 +485,7 @@ MON3TR_OPERATOR = Segment("Mon3tr", None, (20, 4), (2, 1))  # 降 16：干员 Mo
 
 @pytest.mark.parametrize("tail", [[], [CRATE]], ids=["凯尔希是最后一次骤降", "之后还有一次骤降"])
 def test_without_roster_summons_of_owners_identified_later_still_decide_the_role(res, tmp_path, tail):
-    # 没拍到编队：干员 Mon3tr 先部署、凯尔希后部署，召唤物候选取这一局识别出的全部干员的召唤物
+    # 没拍到编队：干员 Mon3tr 先部署、凯尔希后部署，召唤物候选取这个对局识别出的全部干员的召唤物
     events, finder = find(res, [MON3TR_OPERATOR, KALTSIT, *tail], tmp_path)
     assert "Mon3tr" in {u.name for u in finder.units}
     draft = draft_of(res, events, finder.units)
@@ -596,6 +608,11 @@ class AnalyzedVideo:
         for i in range(max(0, start), min(stop, self.frame_count)):
             yield i, self.frame(i)
 
+    def pick(self, indices):
+        for i in sorted(set(indices)):
+            if 0 <= i < self.frame_count:
+                yield i, self.frame(i)
+
     def scan(self, step):
         for i in range(0, self.frame_count, step):
             yield i, self.frame(i), 12.0 if i == DROPPED else (1.5, 2.5, 2.0)[i // step % 3]
@@ -645,6 +662,7 @@ def fake_models(res, monkeypatch, reader):
     monkeypatch.setattr(pipeline, "RoleIcons", lambda *args: None)
     monkeypatch.setattr(pipeline, "ScreenReader", lambda *args: reader)
     monkeypatch.setattr(pipeline, "OperatorDetector", lambda *args: lambda img: [])
+    monkeypatch.setattr(pipeline, "SkillReadyClassifier", lambda *args: lambda img, boxes: [None] * len(boxes))
 
 
 def analyze_device_deploy(res, tmp_path, monkeypatch, placed):
@@ -659,16 +677,34 @@ def test_fast_device_drag_is_not_rejected_by_admission_before_deploys_are_found(
     assert [(a["name"], a["direction"]) for a in deploys] == [("障碍物", "None")]
     assert "device" in draft["unit_kinds"]
     assert not [p for p in draft["pending"] if p["kind"] == "review"]
-    # 同样的画面，待部署区看不出变化：读数里没有任何部署的迹象，费用变少加画面突变按跳剪拒收
+    # 同样的画面，待部署区看不出变化：扫描帧之间的第 65 帧是拖卡界面，准入逐帧补看后不按跳剪拒收；部署识别照样找到
+    # 这次拖卡，没有确认信号，保留部署并列为操作型待确认项
+    draft = analyze_device_deploy(res, tmp_path / "unconfirmed", monkeypatch, Card("drone", 5, 3, False))
+    deploys = [a for a in draft["copilot"]["actions"] if a["type"] == "Deploy"]
+    assert [(a["name"], a["direction"]) for a in deploys] == [("障碍物", "None")]
+    (item,) = [p for p in draft["pending"] if p["kind"] == ACTION]
+    assert item["pointer"] == f"/actions/{draft['copilot']['actions'].index(deploys[0])}"
+    assert item["reason"].startswith(DOUBT_REASONS[Doubt.NO_SIGNAL])
+    assert [c["value"] for c in item["candidates"]] == ["keep", "delete"]
+
+
+def test_cut_without_any_panel_between_scanned_frames_is_still_rejected(res, tmp_path, monkeypatch):
+    """同样的突变和费用变少，扫描帧之间也没有拖卡界面（真正的剪辑）：仍按跳剪拒收。"""
+
+    class CutReader(AnalyzedReader):
+        def side_panel(self, img):
+            return False
+
+    fake_models(res, monkeypatch, CutReader(Card("drone", 5, 3, False)))
     with pytest.raises(UnsupportedVideo, match="费用从 20 变成 15，读数里却没有拖卡界面"):
-        analyze_device_deploy(res, tmp_path / "unconfirmed", monkeypatch, Card("drone", 5, 3, False))
+        pipeline.analyze(AnalyzedVideo(), tmp_path, Source("device.mp4"), res)
 
 
 # ---- 最终评审修复轮 ----
 
 
-# FR-3：两局按转场切开，10 帧/秒，扫描每 2 帧取一帧。帧 0–19 是第一局的开场转场，20–79 是第一局战斗：60–65 拖障碍物
-# （费用一直是 99，没有骤降），之后待部署区读不出，只有第一局的最后一个战斗帧 78 读到障碍物的卡 ×3 → ×2。
+# FR-3：两个对局按转场切开，10 帧/秒，扫描每 2 帧取一帧。帧 0–19 是第一个对局的开场转场，20–79 是第一个对局战斗：60–65 拖障碍物
+# （费用一直是 99，没有骤降），之后待部署区读不出，只有第一个对局的最后一个战斗帧 78 读到障碍物的卡 ×3 → ×2。
 # 80–119 是转场（100 起是第二局的开场标题），120–179 是第二局战斗，180 起是结算。
 
 
@@ -718,3 +754,35 @@ def test_last_battle_frame_of_a_battle_reaches_deploy_detection(res, tmp_path, m
     draft = pipeline.analyze(TwoBattleVideo(), tmp_path, Source("two.mp4"), res, battle)
     assert [a["name"] for a in draft["copilot"]["actions"] if a["type"] == "Deploy"] == deploys
     assert Screen.SETTLEMENT not in seen  # 有结算画面的对局，结算画面不传给部署识别
+
+
+@pytest.mark.parametrize("ratio", [2.0, 1.0], ids=["post-sped-up", "no-speed-change"])
+def test_final_skill_events_are_judged_by_the_corrected_game_clock(res, tmp_path, monkeypatch, ratio):
+    # 核对出后期加速 2 倍：最终观测里的技能事件按校正后的时钟判定；没有后期变速时只判一次
+    calls = []
+    judge = pipeline.skill_events
+
+    def recording(*args):
+        result = judge(*args)
+        calls.append((args[7], result))
+        return result
+
+    observed = []
+    compile_ = pipeline.compile_draft
+
+    def capture(obs, *args):
+        observed.append(obs)
+        return compile_(obs, *args)
+
+    fake_models(res, monkeypatch, AnalyzedReader(Card("drone", 5, 2, False)))
+    monkeypatch.setattr(pipeline, "skill_events", recording)
+    monkeypatch.setattr(pipeline, "compile_draft", capture)
+    monkeypatch.setattr(pipeline, "check_clock", lambda *a, **k: ClockCheck(ratio, 100, 100.0))
+    tmp_path.mkdir(exist_ok=True)
+    pipeline.analyze(AnalyzedVideo(), tmp_path, Source("device.mp4"), res)
+    (obs,) = observed
+    game, result = calls[-1]
+    assert tuple(result) == obs.skill_events
+    t = obs.battle.end
+    assert game(t) == pytest.approx(obs.game_clock.at(t))
+    assert len(calls) == (2 if ratio != 1 else 1)

@@ -34,6 +34,7 @@ from maavideo2copilot.evaluate import (
     evaluate,
     prepare,
     run_analyze,
+    self_triggered_skills,
     summary_lines,
 )
 from maavideo2copilot.observation import Difficulty, Source
@@ -282,6 +283,7 @@ def _evaluate(args: argparse.Namespace) -> int:
             units=functools.partial(copilot_units, res, protocol),
             skill_less=functools.partial(skill_less_operators, res),
             symmetric=functools.partial(symmetric_operators, res),
+            self_triggered=functools.partial(self_triggered_skills, res),
         )
     except ManifestError as e:
         print(f"错误：{e}")

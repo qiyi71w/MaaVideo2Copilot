@@ -9,7 +9,7 @@ from maavideo2copilot.analyze.pipeline import (
     last_formation,
     speed_timeline,
 )
-from maavideo2copilot.analyze.screen import Reading, Screen, SpeedIcon
+from maavideo2copilot.analyze.screen import PARADOX_TITLE, Reading, Screen, SpeedIcon
 from maavideo2copilot.analyze.video import UnsupportedVideo
 from maavideo2copilot.observation import Difficulty, DifficultyBasis
 from maavideo2copilot.resources import StageInfo
@@ -102,6 +102,10 @@ STAGES = {
         StageInfo("act1_isw_a", "level_a", "ISW-NO", "饥渴", 8, 8, "a.json"),
         StageInfo("act1_isw_b", "level_b", "ISW-NO", "饥渴祭坛", 11, 7, "b.json"),
     ],
+    # 悖论模拟：MAA 关卡总表里代号就是关卡 id；另有一关普通关卡也叫“玩家”。
+    "mem_whitw2_1": [StageInfo("mem_whitw2_1", "level_memory_whitw2_1", "mem_whitw2_1", "玩家", 11, 8, "m1.json")],
+    "mem_texas_1": [StageInfo("mem_texas_1", "level_memory_texas_1", "mem_texas_1", "玩家之间", 9, 7, "m2.json")],
+    "PL-1": [StageInfo("act_pl_01", "level_pl_01", "PL-1", "玩家", 9, 7, "pl01.json")],
 }
 
 
@@ -111,6 +115,9 @@ class FakeStages:
 
     def stages(self):
         return [info for infos in STAGES.values() for info in infos]
+
+    def paradox_stages(self):
+        return [info for info in self.stages() if info.stage_id.startswith("mem_")]
 
 
 def opening(*runs) -> list[Scanned]:
@@ -181,9 +188,9 @@ def test_normal_pre_battle_screen_means_normal():
     )
 
 
-def test_without_pre_battle_screen_difficulty_is_normal():
+def test_without_pre_battle_screen_difficulty_is_left_to_the_user():
     samples = screens((Screen.FORMATION, None, 5), (Screen.TRANSITION, None, 3), (Screen.BATTLE, None, 10))
-    assert judge_difficulty(samples, samples[8], EX4) == (Difficulty.NORMAL, DifficultyBasis.NO_PRE_BATTLE, None)
+    assert judge_difficulty(samples, samples[8], EX4) == (None, DifficultyBasis.NO_PRE_BATTLE, None)
 
 
 def test_raid_button_before_an_earlier_battle_does_not_count():
@@ -194,7 +201,7 @@ def test_raid_button_before_an_earlier_battle_does_not_count():
         (Screen.TRANSITION, None, 3),
         (Screen.BATTLE, None, 10),
     )
-    assert judge_difficulty(samples, samples[18], EX4) == (Difficulty.NORMAL, DifficultyBasis.NO_PRE_BATTLE, None)
+    assert judge_difficulty(samples, samples[18], EX4) == (None, DifficultyBasis.NO_PRE_BATTLE, None)
     assert judge_difficulty(samples, samples[2], EX4)[0] == Difficulty.RAID
 
 
@@ -215,7 +222,7 @@ def test_pre_battle_screen_of_another_or_unknown_stage_does_not_count(header):
         (Screen.FORMATION, None, 5),
         (Screen.BATTLE, None, 10),
     )
-    assert judge_difficulty(samples, samples[8], EX4) == (Difficulty.NORMAL, DifficultyBasis.NO_PRE_BATTLE, None)
+    assert judge_difficulty(samples, samples[8], EX4) == (None, DifficultyBasis.NO_PRE_BATTLE, None)
 
 
 def test_only_pre_battle_frames_of_this_stage_decide():
@@ -376,3 +383,29 @@ def test_full_stage_name_beats_a_name_contained_in_it():
     assert [c.value for c in guess_stage(samples, samples[5], FakeStages()).stage] == ["act1_isw_b"]
     samples = titled("ISW-NO", "饥渴")
     assert [c.value for c in guess_stage(samples, samples[5], FakeStages()).stage] == ["act1_isw_a"]
+
+
+@pytest.mark.parametrize(
+    ("name", "stage"),
+    [("玩家", "mem_whitw2_1"), (" 玩家之间", "mem_texas_1"), ("一玩家之间：", "mem_texas_1")],
+    ids=["exact", "exact-with-space", "longest-with-clutter"],
+)
+def test_paradox_simulation_stage_is_found_by_its_name(name, stage):
+    samples = titled(PARADOX_TITLE, name)
+    guess = guess_stage(samples, samples[5], FakeStages())
+    assert [(c.value, c.confidence) for c in guess.stage] == [(stage, 1.0)]
+
+
+@pytest.mark.parametrize("name", ["玩家之", "一玩家："], ids=["truncated", "clutter"])
+def test_paradox_name_that_may_be_cut_short_is_not_guessed(name):
+    # 读到的名字里只有“玩家”，可能是“玩家之间”读残了：两关都是候选，把握各半，列为待确认项
+    samples = titled(PARADOX_TITLE, name)
+    guess = guess_stage(samples, samples[5], FakeStages())
+    assert [(c.value, c.confidence) for c in guess.stage] == [("mem_whitw2_1", 0.5), ("mem_texas_1", 0.5)]
+
+
+@pytest.mark.parametrize("name", [None, "荒芜"], ids=["unread", "unknown"])
+def test_paradox_simulation_without_a_known_stage_name_is_an_error(name):
+    samples = titled(PARADOX_TITLE, name)
+    with pytest.raises(AnalysisError, match="悖论模拟"):
+        guess_stage(samples, samples[5], FakeStages())

@@ -9,13 +9,16 @@
   不再看检测框；没读到标题时，还要求场上没有干员（见 opening_problem）。
 - 跳剪：常规机位下，一帧的整体差异分数远高于前后正常画面的水平，或者画面变黑又恢复（见 _previous），即画面整体
   突变，而且不能用画面状态变化解释：
-  前后 _MARGIN 秒内没有侧视机位（机位切换、拖卡界面）或暂停，不在对局开头的淡入里，也不在对局结束以后（倍速按钮
-  变暗，“任务完成”横幅滑入，转入结算）。这样的突变按 HUD 读数分两种（见 _sudden_changes）：
+  前后 _MARGIN 秒内没有侧视机位（机位切换、拖卡界面、点开场上单位）或暂停，不在对局开头的淡入里，也不在对局结束
+  以后（倍速按钮变暗，“任务完成”横幅滑入，转入结算）。扫描帧之间没扫描的帧也算：点开场上单位放技能、很快的拖卡
+  可能整段落在两张扫描帧之间，扫描只拍到面板淡出的残影。所以扫描帧解释不了、又有依据的突变，再逐帧看一遍突变
+  之前 _MARGIN 秒到突变后下一张扫描帧之间没扫描的帧里有没有侧视机位（见 _window）。这样的突变按 HUD 读数分两种：
   - 强依据，拒收：费用对不上，即一次涨至少 _HUD_JUMP 点（自然回费在相邻扫描帧之间通常不超过 1 点），或者变少了、
     读数里却没有部署的迹象（见 _deployed）；另外，击杀数回退也是强依据。
-  - 弱依据，不拒收：费用接得上，击杀数一次涨至少 _HUD_JUMP 个。技能、召唤物爆炸也会这样，认不出来，所以只在那个
-    位置列一个核对型待确认项（见 SuspectedCut）。
-  只有画面突变、HUD 读数连续的，是技能特效、弹窗一类，不算跳剪。费用跳涨不单独算依据，技能也会立即回费。
+  - 弱依据，不拒收：费用接得上，击杀数一次涨至少 _HUD_JUMP 个。技能、召唤物爆炸也会这样，准入时还认不出来，先记下
+    这个位置（见 SuspectedCut）；技能和离场识别出来以后，解释不了的在那个位置列一个核对型待确认项（见 jumpcut.py）。
+  只有画面突变、HUD 读数连续的，是技能特效、弹窗一类，不算跳剪。没有画面整体突变的费用跳涨准入时不看（技能也会立即
+  回费），技能、撤退返还和关卡机制都解释不了的同样列为核对型待确认项（见 jumpcut.py）。
   击杀数先去掉误读（见 _without_kills_misreads）。
 """
 
@@ -105,6 +108,9 @@ class AdmissionFrame:
     change: float = 0.0  # 整体差异分数：与上一个扫描帧之间，相邻两帧逐像素灰度差平均值的最大值
     operators: int | None = None  # 场上检测到的干员数量；只在候选对局的第一个战斗帧上检测
     level: float | None = None  # 常规机位画面战场中央的平均灰度，用来标出暂停
+    # 画面中央有“暂停中”字样（见 screen.Reading.paused）：侧视机位扫描时就读；常规机位只在画面变暗的帧上补读
+    # （dim_frames），没读的为 None
+    paused: bool | None = None
     title: str | None = None  # 读到的关卡代号
     speed_active: bool | None = None  # 常规机位上倍速按钮可点；对局结束后按钮变暗，读不出按钮时为 None
     remaining: int | None = None  # “剩余可放置角色”
@@ -113,13 +119,14 @@ class AdmissionFrame:
 
 @dataclass(frozen=True)
 class SuspectedCut:
-    """可能剪掉了一段的位置，草稿里列为核对型待确认项：观测序列第 before、after 帧之间画面整体突变、击杀数一下子
-    多了 _HUD_JUMP 个以上，费用接得上，又没有画面状态变化可以解释。认不出技能释放和召唤物爆炸，它们造成的这种画面
-    也会列出来。"""
+    """可能剪掉了一段的位置，草稿里列为核对型待确认项：观测序列第 before、after 帧之间。准入找的是连杀：画面整体突变、
+    击杀数一下子多了 _HUD_JUMP 个以上，费用接得上，又没有画面状态变化可以解释；技能释放、召唤物爆炸也会这样，部署、
+    技能和离场识别出来以后再去掉能解释的。cost 为真的是之后找到的解释不了的费用跳涨（都见 jumpcut.py）。"""
 
     before: int
     after: int
     note: str  # 给用户看的说明
+    cost: bool = False
 
 
 @dataclass(frozen=True)
@@ -212,19 +219,38 @@ def _next_stage(frames: Sequence[AdmissionFrame], first: int, k: int) -> int | N
     return start if before is not None and before > 0 else None
 
 
-def mark_pauses(frames: Sequence[AdmissionFrame], battle: Battle) -> list[AdmissionFrame]:
-    """把对局里明显比本对局常规机位画面暗的常规机位帧标为暂停。"""
+def _dim(frames: Sequence[AdmissionFrame], battle: Battle) -> float | None:
     inside = range(battle.first, battle.end + 1)
     levels = [frames[k].level for k in inside if frames[k].screen == Screen.BATTLE and frames[k].level is not None]
-    if not levels:
-        return list(frames)
-    dim = statistics.median(levels) * _PAUSE_LEVEL
+    return statistics.median(levels) * _PAUSE_LEVEL if levels else None
+
+
+def dim_frames(frames: Sequence[AdmissionFrame], battle: Battle) -> list[int]:
+    """对局里明显比本对局常规机位画面暗的常规机位帧（观测序列里的位置）：可能是暂停，要再看画面中央有没有暂停字样。"""
+    dim = _dim(frames, battle)
     return [
-        replace(f, screen=Screen.PAUSE)
-        if k in inside and f.screen == Screen.BATTLE and f.level is not None and f.level < dim
-        else f
-        for k, f in enumerate(frames)
+        k
+        for k in range(battle.first, battle.end + 1)
+        if dim is not None
+        and frames[k].screen == Screen.BATTLE
+        and frames[k].level is not None
+        and frames[k].level < dim
     ]
+
+
+def mark_pauses(frames: Sequence[AdmissionFrame], battle: Battle, side: bool = True) -> list[AdmissionFrame]:
+    """把对局里的暂停帧标为暂停：常规机位明显比本对局常规机位画面暗的算，补读过暂停字样的（paused 不为 None）还要
+    读到字样才算（暗色地图上画面暗不一定是暂停）；side 为真时侧视机位（点开单位或拖卡以后又暂停，面板还开着）画面
+    中央读到“暂停中”字样的也算。"""
+    inside = range(battle.first, battle.end + 1)
+    dim = _dim(frames, battle)
+
+    def paused(f: AdmissionFrame) -> bool:
+        if f.screen == Screen.BATTLE:
+            return dim is not None and f.level is not None and f.level < dim and f.paused is not False
+        return side and f.screen == Screen.BATTLE_SIDE and bool(f.paused)
+
+    return [replace(f, screen=Screen.PAUSE) if k in inside and paused(f) else f for k, f in enumerate(frames)]
 
 
 def opening_problem(frames: Sequence[AdmissionFrame], battle: Battle) -> str | None:
@@ -382,9 +408,28 @@ def _previous(frames: Sequence[AdmissionFrame], battle: Battle, k: int) -> tuple
     return p, f"画面变黑又恢复（中间 {seconds(f.time - frames[p].time):g} 秒）"
 
 
-def _sudden_changes(frames: Sequence[AdmissionFrame], battle: Battle) -> tuple[str | None, tuple[SuspectedCut, ...]]:
+HiddenSide = Callable[[int, int], bool]  # hidden_side(a, b)：视频第 a 到第 b 帧（含两端）里有没有侧视机位的画面
+
+
+def _window(frames: Sequence[AdmissionFrame], battle: Battle, p: int, k: int) -> tuple[int, int]:
+    """第 p、k 帧之间的突变要逐帧补看的范围（视频帧号，含两端）：从 p 之前 _MARGIN 秒以内最远的扫描帧，到 k 之后的
+    下一张扫描帧。补看找的是能解释这次突变的面板：面板在突变之前或之间（110121 的点选面板在 p 之前、淡出造成突变），
+    或者紧接着 k 出现（k 是镜头移向单位、面板还没出来的过渡帧）。更晚的面板和这次突变无关，不算。
+    已扫描到的侧视机位仍按 _explained 的前后各 _MARGIN 秒（里程碑 1 的口径，在评估视频上校准过）。"""
+    lo = p
+    while lo > battle.first and seconds(frames[p].time - frames[lo - 1].time) <= _MARGIN:
+        lo -= 1
+    return frames[lo].index, frames[min(k + 1, battle.end)].index
+
+
+def _sudden_changes(
+    frames: Sequence[AdmissionFrame], battle: Battle, hidden_side: HiddenSide | None = None
+) -> tuple[str | None, tuple[SuspectedCut, ...]]:
     """对局里画面整体突变、又不能用画面状态解释的地方：有强依据时返回拒收的原因，否则返回可能剪掉了一段的位置。
-    击杀数回退也是强依据。frames 里的暂停应已标出（mark_pauses）。"""
+    击杀数回退也是强依据。frames 里的暂停应已标出（mark_pauses）。
+    扫描帧解释不了、又有依据（强或弱）的突变，用 hidden_side 逐帧补看突变前后没扫描的帧（范围见 _window）：其中有
+    侧视机位（点开场上单位、很快的拖卡）时，突变由画面状态变化解释，不算依据。部署识别之后照样逐帧找拖卡界面，补看
+    只决定准入，不决定部署。没有给 hidden_side 时只看扫描帧。"""
     frames = _without_kills_misreads(frames, battle)
     ended = _ended(frames, battle)
     cuts = []
@@ -397,11 +442,13 @@ def _sudden_changes(frames: Sequence[AdmissionFrame], battle: Battle) -> tuple[s
             continue
         span = f"{clock(frames[p].time)}–{clock(f.time)} 之间{how}"
         cost = _cost_break(frames, battle, p, k)
+        before = frames[p].kills
+        kills = before is not None and f.kills is not None and f.kills - before >= _HUD_JUMP
+        if (cost is None and not kills) or (hidden_side is not None and hidden_side(*_window(frames, battle, p, k))):
+            continue
         if cost is not None:
             return f"有跳剪：{span}，{cost}，不是机位切换、暂停或拖卡造成的", ()
-        before = frames[p].kills
-        if before is not None and f.kills is not None and f.kills - before >= _HUD_JUMP:
-            cuts.append(SuspectedCut(p, k, f"{span}，击杀数从 {before} 变成 {f.kills}，前后没有机位切换、暂停或拖卡"))
+        cuts.append(SuspectedCut(p, k, f"{span}，击杀数从 {before} 变成 {f.kills}，前后没有机位切换、暂停或拖卡"))
     regression = _kills_regression(frames, battle)
     return (regression, ()) if regression is not None else (None, tuple(cuts))
 
@@ -424,17 +471,31 @@ def _kills_regression(frames: Sequence[AdmissionFrame], battle: Battle) -> str |
     return None
 
 
-def assess(frames: Sequence[AdmissionFrame], battle: Battle) -> tuple[str | None, tuple[SuspectedCut, ...]]:
-    """候选对局不受支持的原因（受支持时为 None），以及对局里可能剪掉了一段的位置。第一个战斗帧上应已检测干员数量。"""
+def assess(
+    frames: Sequence[AdmissionFrame], battle: Battle, hidden_side: HiddenSide | None = None
+) -> tuple[str | None, tuple[SuspectedCut, ...]]:
+    """候选对局不受支持的原因（受支持时为 None），以及对局里可能剪掉了一段的位置。第一个战斗帧上应已检测干员数量。
+    hidden_side 见 _sudden_changes。"""
     problem = opening_problem(frames, battle)
-    return (problem, ()) if problem is not None else _sudden_changes(mark_pauses(frames, battle), battle)
+    # 突变判断只把常规机位的暂停标出来：侧视机位本身就能解释突变，标成暂停反而会让 _previous 越过它往前找
+    return (
+        (problem, ())
+        if problem is not None
+        else _sudden_changes(mark_pauses(frames, battle, side=False), battle, hidden_side)
+    )
 
 
-def admit(frames: Sequence[AdmissionFrame], count_operators: Callable[[int], int], choice: int | None = None) -> Battle:
+def admit(
+    frames: Sequence[AdmissionFrame],
+    count_operators: Callable[[int], int],
+    choice: int | None = None,
+    hidden_side: HiddenSide | None = None,
+) -> Battle:
     """确定要处理的对局，返回时带上对局里可能剪掉了一段的位置（Battle.cuts）。
 
     count_operators(k) 检测观测序列第 k 帧场上的干员数量，只对需要判定的对局调用。choice 是 --battle 给的编号
     （从 1 开始）。指定了对局时只判定这一个；没有指定时，只有一个对局就判定它，有多个对局就列出每个对局。
+    hidden_side 逐帧补看扫描帧之间的画面（见 _sudden_changes）。
     不受支持时抛出 UnsupportedVideo，需要指定对局或编号不存在时抛出 BattleChoiceNeeded。
     """
     battles = split_battles(frames)
@@ -444,7 +505,7 @@ def admit(frames: Sequence[AdmissionFrame], count_operators: Callable[[int], int
     def judged(battle: Battle) -> tuple[str | None, tuple[SuspectedCut, ...]]:
         measured = list(frames)
         measured[battle.first] = replace(frames[battle.first], operators=count_operators(battle.first))
-        return assess(measured, battle)
+        return assess(measured, battle, hidden_side)
 
     if (choice is None and len(battles) == 1) or (choice is not None and 1 <= choice <= len(battles)):
         battle = battles[(choice or 1) - 1]
