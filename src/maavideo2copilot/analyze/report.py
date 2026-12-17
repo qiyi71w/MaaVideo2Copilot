@@ -322,12 +322,19 @@ def _timing(timing: ActionTimingJSON | None, action: Any) -> tuple[str, set[str]
         else:
             head = f"即时：{_e(condition)}后 {_e(waited)}执行"
         floor = next((a for a in anchors if a.get("field") == "kills"), None)
-        tail = (
-            f"，只写击杀数下限 <code>kills</code> {_e(floor.get('value'))}（执行那一刻的击杀数），"
-            "不写 <code>pre_delay</code>"
-            if floor is not None
-            else "，不加条件"
-        )
+        pre_delay = action.get("pre_delay") if isinstance(action, dict) else None
+        if floor is None:
+            tail = "，不加条件"
+        elif _number(pre_delay):
+            tail = (
+                f"，写击杀数下限 <code>kills</code> {_e(floor.get('value'))}（执行那一刻的击杀数），"
+                f"再等 <code>pre_delay</code> {_e(pre_delay)} 毫秒（从卡片可部署和击杀数达到中较晚的那一刻算起）"
+            )
+        else:
+            tail = (
+                f"，只写击杀数下限 <code>kills</code> {_e(floor.get('value'))}（执行那一刻的击杀数），"
+                "不写 <code>pre_delay</code>"
+            )
         return f'<p class="timing-line">{head}{tail}</p>{unsure}', set()
     wait = []
     for anchor in anchors:

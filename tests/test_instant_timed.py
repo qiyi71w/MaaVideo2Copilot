@@ -34,7 +34,8 @@ def near_boundary_deploy(kills):
 
 
 def test_delay_within_the_clock_error_of_the_boundary_is_instant_when_kills_did_not_rise():
-    # 延迟离界线不超过时钟误差：不看延迟。击杀数开局就是 3、一直没涨，费用涨了也不算，按即时部署只写击杀数下限
+    # 延迟离界线不超过时钟误差：不看延迟。击杀数开局就是 3、一直没涨，费用涨了也不算，按即时部署写击杀数下限，
+    # pre_delay 从卡片可部署（25.3 秒，晚于击杀数达到）补到拿起卡（29.5 秒）
     draft = compile_(near_boundary_deploy(((12.0, 3), (20.0, 3), (29.0, 3))))
     assert actions(draft)[0] == {
         "type": "Deploy",
@@ -42,6 +43,7 @@ def test_delay_within_the_clock_error_of_the_boundary_is_instant_when_kills_did_
         "location": [1, 1],
         "direction": "Right",
         "kills": 3,
+        "pre_delay": 4200,
     }
     timing = draft["action_timing"][0]
     assert (timing["timed"], timing["delay"], timing["clock_error"]) == (False, 4.2, 0.5)
@@ -549,7 +551,11 @@ def test_instant_deploy_carries_the_kills_at_its_execution_and_timed_deploy_with
     costs = ((14.0, 4), (20.0, 10), (21.0, 10), (30.0, 10), (45.0, 18), (46.0, 18))
     draft = compile_(replace(observe(deploys), kills=kills, costs=costs))
     assert "kills" not in actions(draft)[0]
-    assert actions(draft)[1] == {"type": "Deploy", "name": "冻河", "location": [2, 2], "direction": "Right", "kills": 5}
+    # 冻河：击杀数 28.8 秒到 5，卡片 29 秒可部署，pre_delay 从较晚的 29 秒补到拿起卡（29.5 秒）
+    assert actions(draft)[1] == {"type": "Deploy", "name": "冻河", "location": [2, 2], "direction": "Right"} | {
+        "kills": 5,
+        "pre_delay": 500,
+    }
     timing = draft["action_timing"][1]
     assert timing["timed"] is False and [(a["field"], a["value"]) for a in timing["anchors"]] == [("kills", 5)]
     assert actions(draft)[2] == {"type": "Deploy", "name": "德克萨斯", "location": [3, 3], "direction": "Right"} | {
@@ -569,6 +575,63 @@ def test_deploy_without_a_known_available_time_is_instant_with_the_kills_floor()
         None,
         None,
     )
+
+
+def test_instant_deploy_waits_after_the_kills_floor_as_long_as_the_author_did():
+    # 2 倍速，卡片 24 秒可部署，击杀数 24.8 秒才到 5，作者 26.3 秒拿起卡。MAA 先等击杀数和卡片，
+    # 再等 pre_delay，所以从击杀数达到补 1.5 游戏秒，2 倍速下是 750 ms；不写的话 MAA 一到 5 就部署，早了 1.5 游戏秒
+    deploys = [timed_deploy(27.0, "塔露拉", drag=26.3, available=24.0)]
+    draft = compile_(replace(observe(deploys, initial=2), kills=((12.0, 0), (20.0, 3), (24.8, 5), (25.5, 5))))
+    assert actions(draft)[1] == {"type": "Deploy", "name": "塔露拉", "location": [1, 1], "direction": "Right"} | {
+        "kills": 5,
+        "pre_delay": 750,
+    }
+    timing = draft["action_timing"][1]
+    assert (timing["timed"], timing["delay"], timing["pre_delay"]) == (False, 2.3, 750)
+
+
+def test_instant_deploy_pre_delay_counts_from_the_card_when_the_kills_came_first():
+    # 击杀数 22 秒到 5，卡片 25 秒才可部署，26 秒拿起：pre_delay 从卡片可部署算起
+    (timing,) = plan([Step(26.0, 26.5, 25.0, floor=True)], 12.0, None, ((12.0, 0), (22.0, 5), (23.0, 5)), [1.0])
+    assert (timing.timed, timing.kills.value, timing.kills.time, timing.pre_delay) == (False, 5, 22.0, 1000)
+
+
+def test_instant_deploy_pre_delay_counts_from_the_previous_action_when_both_were_met_before_it_ended():
+    # 卡片 18 秒可部署、击杀数 15 秒到 4，都早于上一个动作结束（21 秒）：从 21 秒补到 22 秒，2 倍速下 500 ms
+    steps = [Step(20.0, 21.0, None), Step(22.0, 22.5, 18.0, floor=True)]
+    (_, timing) = plan(steps, 12.0, None, ((12.0, 0), (15.0, 4), (16.0, 4)), [2.0, 2.0])
+    assert (timing.timed, timing.condition, timing.kills.value, timing.pre_delay) == (False, 21.0, 4, 500)
+
+
+@pytest.mark.parametrize(
+    ("available", "kills_at", "drag", "wait", "usage_first"),
+    [
+        # 卡片 44 秒可部署，离技能动作（35.5 秒）超过 1500 ms：技能用法排在冻河前面，在 MAA 等冻河的条件之前结束
+        (44.0, 42.0, 46.0, 2000, True),
+        # 卡片 36 秒可部署，离技能动作不到 1500 ms：技能用法排在冻河后面，这时已经过了 1500 ms，不再补
+        (36.0, 35.8, 37.5, 1500, False),
+    ],
+    ids=["usage-before-deploy", "usage-after-deploy"],
+)
+def test_skill_usage_never_delays_an_instant_deploy_with_a_kills_floor(available, kills_at, drag, wait, usage_first):
+    # 冻河即时部署，带击杀数下限 6 和从卡片可部署算起的 pre_delay。对照没有技能用法动作（塔露拉只放一次）的同一局：
+    # 冻河的条件、pre_delay 和执行时刻都不变
+    def frost_draft(*releases):
+        obs = with_frost(tallulah_releases(*releases), placed=drag + 0.5, drag=drag, available=available)
+        return compile_(replace(obs, kills=((12.0, 0), (kills_at, 6), (kills_at + 0.7, 6))))
+
+    draft = frost_draft((30.0, 35.0), (50.0, 50.2))
+    alone = frost_draft((30.0, 35.0))
+    frost = FROST | {"kills": 6, "pre_delay": wait}
+    then = [ONCE | {"pre_delay": 1500}, frost] if usage_first else [frost, ONCE]
+    assert actions(draft)[1:] == [
+        {"type": "Skill", "name": "塔露拉", "pre_delay": 21000},
+        *then,
+        {"type": "SkillDaemon"},
+    ]
+    assert actions(alone)[2] == frost
+    k = actions(draft).index(frost)
+    assert {**draft["action_timing"][k], "evidence": None} == {**alone["action_timing"][2], "evidence": None}
 
 
 def pointers(draft) -> list[str]:

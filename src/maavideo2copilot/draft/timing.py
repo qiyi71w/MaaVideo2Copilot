@@ -15,8 +15,10 @@
 - 游戏时钟在变速分界附近说不准（GameClock.unsure）时，量出的延迟离界线不超过误差秒数的，不拿延迟判断：有击杀数锚点就按
   择时写（锚点是画面上的读数，不受时钟误差影响），没有就按即时处理。
 - 即时部署的击杀数下限：部署（以及后面接部署的子弹时间）判即时、或看不出条件满足时刻按即时处理时，也写执行那一刻
-  的击杀数（为 0 时不写），不写 pre_delay。判即时时“条件满足”是卡片在视频里能部署的那一刻，使用者的卡片费用不同，
-  这一刻就会前后移动；击杀数让 MAA 不早于作者部署。
+  的击杀数（为 0 时不写）。判即时时“条件满足”是卡片在视频里能部署的那一刻，使用者的卡片费用不同，这一刻就会前后
+  移动；击杀数让 MAA 不早于作者部署。量到了条件满足时刻的，再写 pre_delay：从击杀数达到和条件满足中较晚的那一刻
+  补到执行。MAA 先等击杀数到了、卡片能部署了，才开始等 pre_delay，所以这样补的只是作者在两者都满足以后多等的时间。
+  看不出条件满足时刻的不写 pre_delay。
 - 技能用法动作的位置（usage_slot）：离同一名干员的技能动作至少 USAGE_GAP 现实毫秒，又不推迟任何别的动作。
 """
 
@@ -73,7 +75,8 @@ class Timing:
     delay 是 condition 到执行的游戏秒数；看不出条件满足时刻、按即时处理的部署两者都是 None。timed 为真时 kills 是
     击杀数锚点（上一个动作结束以后击杀数没涨过时为 None），pre_delay 是毫秒，从击杀数达到、没有锚点时从上一个动作
     结束算起；没有补足的时间时为 None。即时部署的 kills 是击杀数下限（执行那一刻的击杀数，为 0 时为 None），其余即时
-    动作为 None。error 是这段时间里游戏时钟可能差的秒数（变速分界附近），其余为 None。held 是从这一步自己的条件满足
+    动作为 None；有下限、condition 不是 None 时 pre_delay 从下限达到和 condition 中较晚的那一刻算起，其余即时动作为
+    None。error 是这段时间里游戏时钟可能差的秒数（变速分界附近），其余为 None。held 是从这一步自己的条件满足
     （不夹到上一个动作结束，例如技能就绪）到执行的游戏秒数；条件是上一个动作结束或看不出时为 None。"""
 
     previous: float
@@ -86,7 +89,7 @@ class Timing:
     held: float | None = None
 
     def fields(self) -> dict[str, int]:
-        """写进动作的时机条件字段：择时动作的击杀数和 pre_delay，即时部署的击杀数下限；其余即时动作为空。"""
+        """写进动作的时机条件字段：择时动作的击杀数和 pre_delay，即时部署的击杀数下限和 pre_delay；其余即时动作为空。"""
         result = {KILLS: self.kills.value} if self.kills else {}
         if self.pre_delay:
             result[PRE_DELAY] = self.pre_delay
@@ -141,6 +144,12 @@ def kills_floor(kills: Sequence[tuple[float, int]], start: float) -> Anchor | No
     return anchor if anchor is not None and anchor.value > 0 else None
 
 
+def _pre_delay(clock: GameClock | None, since: float, start: float, rate: float) -> int | None:
+    """从 since 到执行（start）的游戏秒数按比例 rate 换成的现实毫秒；没有补足的时间时为 None。"""
+    rest = _game(clock, start) - _game(clock, since)
+    return round(rest / rate * 1000) if rest > 0 else None
+
+
 def plan(
     steps: Sequence[Step],
     battle_start: float,
@@ -179,13 +188,13 @@ def plan(
             timed = anchor is not None  # 时钟说不准：只用画面上的击杀数
         else:
             timed = delay > boundary
-        pre_delay = None
         if timed:
             since = anchor.time if anchor else previous
-            rest = _game(clock, step.start) - _game(clock, since)
-            pre_delay = round(rest / rate * 1000) if rest > 0 else None
         else:
             anchor = kills_floor(kills, step.start) if step.floor else None
+            # MAA 先等击杀数和卡片可部署，再等 pre_delay：从两者中较晚的那一刻补到执行
+            since = max(anchor.time, condition) if anchor else None
+        pre_delay = _pre_delay(clock, since, step.start, rate) if since is not None else None
         held = round(_game(clock, step.start) - _game(clock, step.condition), 3) if step.condition > PREVIOUS else None
         result.append(Timing(previous, condition, delay, timed, anchor, pre_delay, error, held))
         previous = max(previous, step.end)
@@ -205,7 +214,8 @@ def step_rates(types: Sequence[str | None], initial: int = 1) -> list[float]:
 
 def _gate(timing: Timing | None) -> float | None:
     """MAA 等这一步的条件时，不看上一个动作什么时候结束也要等到的视频时刻：择时动作的击杀数锚点，即时动作的条件满足
-    （以及即时部署的击杀数下限）。条件就是上一个动作结束（或者从它算 pre_delay）的步为 None。"""
+    （以及即时部署的击杀数下限）。条件就是上一个动作结束（或者从它算 pre_delay）的步为 None。这一步的 pre_delay
+    从这一刻（夹到上一个动作结束以后）才开始算，所以在它之前结束的技能用法动作不会推迟这一步。"""
     if timing is None:
         return None
     if timing.timed:

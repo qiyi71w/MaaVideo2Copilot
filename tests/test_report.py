@@ -459,7 +459,7 @@ def test_timed_action_shows_its_wait_condition_and_both_frames(tmp_path):
         "evidence/0029.5.png",
         "evidence/0030.0.png",
     ]
-    assert "即时：卡片可部署后 0.3 游戏秒执行，只写击杀数下限 kills 4" in page.text["a2"]
+    assert "即时：卡片可部署后 0.3 游戏秒执行，写击杀数下限 kills 4" in page.text["a2"]
     assert "提前结束技能 塔露拉" in page.text["a3"]
 
 
@@ -472,6 +472,34 @@ def test_deploy_without_a_known_available_time_reads_as_instant_with_its_kills_f
     obs = replace(observe([timed_deploy(30.0, "自爆榴弹", drag=29.5, available=None)]), kills=((12.0, 0), (25.0, 7)))
     page = render(tmp_path, compile_(obs))
     assert "即时：看不出卡片什么时候可部署，按即时处理，只写击杀数下限 kills 7" in page.text["a1"]
+
+
+@pytest.mark.parametrize(
+    ("available", "line"),
+    [
+        # 卡片 29 秒可部署、29.5 秒拿起：作业带 pre_delay，说明和作业一致
+        (
+            29.0,
+            (
+                "即时：卡片可部署后 0.5 游戏秒执行，写击杀数下限 kills 7（执行那一刻的击杀数），"
+                "再等 pre_delay 500 毫秒（从卡片可部署和击杀数达到中较晚的那一刻算起）"
+            ),
+        ),
+        # 拿起卡的那一刻卡片才可部署：没有要补的时间，照旧只写下限
+        (29.5, "即时：卡片可部署后 0.0 游戏秒执行，只写击杀数下限 kills 7（执行那一刻的击杀数），不写 pre_delay"),
+    ],
+    ids=["with-pre-delay", "without-pre-delay"],
+)
+def test_instant_deploy_with_a_kills_floor_reads_the_same_as_its_action(tmp_path, available, line):
+    from dataclasses import replace
+
+    from test_draft_compiler import compile_, observe
+    from test_instant_timed import timed_deploy
+
+    deploys = [timed_deploy(30.0, "塔露拉", drag=29.5, available=available)]
+    draft = compile_(replace(observe(deploys), kills=((12.0, 0), (25.0, 7))))
+    assert ("pre_delay" in draft["copilot"]["actions"][0]) == ("再等" in line)
+    assert line in render(tmp_path, draft).text["a1"]
 
 
 def test_timed_action_decided_by_kills_within_the_clock_error_does_not_claim_the_delay_passed_the_boundary(tmp_path):
