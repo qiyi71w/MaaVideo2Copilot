@@ -295,10 +295,11 @@ def token_read(time: float, cards: Sequence[Card]) -> TokenRead:
     return time, len(drones), sum(c.count if c.count is not None else 1 for c in drones)
 
 
-def token_jumped(tokens: Sequence[TokenRead], select: UnitSelect) -> float | None:
-    """点开以后待部署区随即多出召唤物卡的时刻：和点开以前 _TOKEN_GAP 秒以内的读数（取卡的张数、数量合计最多的）比，
+def token_jumped(tokens: Sequence[TokenRead], select: UnitSelect) -> tuple[TokenRead, TokenRead] | None:
+    """点开以后待部署区随即多出召唤物卡：和点开以前 _TOKEN_GAP 秒以内的读数（取卡的张数、数量合计最多的）比，
     面板消失以后 _TOKEN_WITHIN 秒以内的一次读数和紧接着的下一次读数（相隔不超过 _TOKEN_GAP 秒，不是一帧误读）都多出了
-    召唤物卡：卡多了一张，或者数量合计多了 _TOKEN_JUMP 个以上。点开以前这段时间没有读数、或者没有多出时为 None。
+    召唤物卡：卡多了一张，或者数量合计多了 _TOKEN_JUMP 个以上。返回 (点开以前的读数, 多出召唤物卡的那次读数)，点开以前
+    的一次取张数、数量合计最多的（一样多时取最晚的），证据图用；点开以前这段时间没有读数、或者没有多出时为 None。
     tokens 是按时间排列的 token_read 读数。"""
     before = [r for r in tokens if select.start - _TOKEN_GAP <= r[0] < select.start]
     if not before:
@@ -313,7 +314,7 @@ def token_jumped(tokens: Sequence[TokenRead], select: UnitSelect) -> float | Non
         if a[0] > select.end + _TOKEN_WITHIN:
             break
         if b[0] - a[0] <= _TOKEN_GAP and more(a) and more(b):
-            return a[0]
+            return max(before, key=lambda r: (r[1], r[2], r[0])), a
     return None
 
 
@@ -513,22 +514,22 @@ def _token_releases(
     left: Callable[[int], bool],
     present: Callable[[int, float], bool | None],
     tokens: Sequence[TokenRead],
-) -> set[int]:
-    """点开以后待部署区随即多出召唤物卡、按释放算的点选（selects 的下标）：几技能的候选都是放出来会立即多出召唤物卡的
-    手动技能，面板只开了一会儿（不到 READY_LOOK，没去读 READY）或者面板上读到过 READY。面板开够 READY_LOOK 却没读到
-    READY 的点选技能没就绪，不看这项依据。待部署区是全场共用的，同一次多出只算给它之前最后一次点开的这类单位（同
-    _cost_releases）。"""
-    jumps: dict[float, int] = {}
+) -> dict[int, tuple[TokenRead, TokenRead]]:
+    """点开以后待部署区随即多出召唤物卡、按释放算的点选（selects 的下标）和前后的读数（见 token_jumped）：几技能的
+    候选都是放出来会立即多出召唤物卡的手动技能，面板只开了一会儿（不到 READY_LOOK，没去读 READY）或者面板上读到过
+    READY。面板开够 READY_LOOK 却没读到 READY 的点选技能没就绪，不看这项依据。待部署区是全场共用的，同一次多出只算给
+    它之前最后一次点开的这类单位（同 _cost_releases）。"""
+    jumps: dict[float, tuple[int, tuple[TokenRead, TokenRead]]] = {}
     for k, s in enumerate(selects):
         if s.deploy is None or s.stop or left(k) or (s.ready is None and s.end - s.start > READY_LOOK):
             continue
         manual = _possible(deploys[s.deploy], SkillTrigger.MANUAL)
         if not manual or not _agreed(m.gives_token for m in manual):
             continue
-        t = token_jumped(tokens, s)
-        if t is not None and present(s.deploy, s.end) is not False:
-            jumps[t] = k
-    return set(jumps.values())
+        jump = token_jumped(tokens, s)
+        if jump is not None and present(s.deploy, s.end) is not False:
+            jumps[jump[1][0]] = k, jump
+    return dict(jumps.values())
 
 
 def skill_events(
@@ -541,11 +542,13 @@ def skill_events(
     costs: Sequence[tuple[float, int]] = (),
     game: Callable[[float], float] = lambda t: t,
     tokens: Sequence[TokenRead] = (),
+    token_evidence: Callable[[TokenRead, TokenRead], tuple[Evidence, ...]] = lambda before, after: (),
 ) -> list[SkillEvent]:
     """技能就绪和释放的事件，按时间排列。readings 是各部署（deployments 的下标）在场时常规机位扫描帧上的标记读数；
     left(k) 说第 k 次点选以后这名单位不在原来的格子上了（撤退）；ready_evidence 给出一段就绪的证据图；present(d, t)
     说 t 以后第 d 次部署的单位还在不在原来的格子上（看不出为 None）；costs 是 (视频时间, 费用) 读数；game 把视频时间
-    换成游戏时钟（技能机制按游戏秒比较）；tokens 是常规机位扫描帧上待部署区召唤物卡的读数（见 token_read）。面板上
+    换成游戏时钟（技能机制按游戏秒比较）；tokens 是常规机位扫描帧上待部署区召唤物卡的读数（见 token_read），
+    token_evidence(before, after) 给出按召唤物卡认出的释放前后两次读数的待部署区证据图，接在点选的证据后面。面板上
     技能按钮显示 STOP 的点选（技能正在持续）不是释放，提前结束技能另见 skill_stops。规则见模块说明。"""
     events: list[SkillEvent] = []
     by_cost = _cost_releases(deploys, selects, left, present, costs)
@@ -623,7 +626,7 @@ def skill_events(
                 earlier = [t for t in done if t < s.end]
                 if mech is not None and earlier and not _recharged(game(s.end) - game(max(earlier)), mech):
                     continue
-                add(None, s.end, ReleaseBasis.TOKEN, k, items=s.evidence)
+                add(None, s.end, ReleaseBasis.TOKEN, k, items=s.evidence + token_evidence(*by_token[k]))
             elif any(s.start < o <= s.end + _ACTIVE_WITHIN for o in onsets):
                 # 点开以后开始一段深色标记，但点开以前没读到就绪：没看到按技能的直接后果（标记消失、费用跳升），
                 # 也可能只是点开看了看、技能自己生效。按放了算，要核对

@@ -5,6 +5,7 @@ import json
 import weakref
 from dataclasses import dataclass, replace
 
+import cv2
 import pytest
 from fake_upstream import _phases, gamedata_files, maa_files
 from test_deploy_confirm import BARRICADE, PREPLACED, SCREEN, TERMINAL, F, Timeline, drag, finder_of, side, timeline
@@ -787,6 +788,55 @@ def test_long_panel_without_ready_or_new_cards_is_judged_as_before(wang_res, tmp
     _, selects, skills, _ = follow(wang_res, frames, tmp_path, [wang(wang_res)])
     assert [(s.start, s.ready) for s in selects] == [(22.0, 22.0 if ready else None)]
     assert [e.released for e in skills] == []
+
+
+@pytest.mark.parametrize(
+    ("panel", "before", "after", "cards", "reading"),
+    [
+        (3, (), PIECES, "召唤物卡 0 张、合计 ×0", "召唤物卡 ×0 → ×8（0 张 → 1 张）"),
+        (9, WAITING, MORE, "召唤物卡 1 张、合计 ×6", "召唤物卡 ×6 → ×14（1 张 → 2 张）"),
+    ],
+    ids=["cards-appear", "cards-jump"],
+)
+def test_summon_card_release_shows_the_cards_before_and_after(wang_res, tmp_path, panel, before, after, cards, reading):
+    # 依据召唤物卡认出的释放：证据除了点开的面板，还有待部署区点开以前和面板关闭以后的卡片，说明文字写出读数
+    frames = brief_panel(panel=panel, before=before, after=after)
+    _, selects, skills, _ = follow(wang_res, frames, tmp_path, [wang(wang_res)])
+    (event,), panel_items = skills, selects[0].evidence
+    assert event.basis == ReleaseBasis.TOKEN
+    assert event.evidence[: len(panel_items)] == panel_items
+    shown_before, shown_after = event.evidence[len(panel_items) :]
+    assert shown_before.video_time < selects[0].start and shown_after.video_time > selects[0].end
+    assert shown_before.note.startswith("待部署区卡片") and cards in shown_before.note
+    assert shown_after.note.startswith("待部署区卡片") and reading in shown_after.note
+    for item in (shown_before, shown_after):
+        image = cv2.imread(str(tmp_path / item.image))
+        assert image is not None and image.size > 0
+
+
+@pytest.mark.parametrize("case", ["ready-marker-vanished", "cost-jump"])
+def test_releases_on_other_grounds_keep_their_evidence(wang_res, tmp_path, case):
+    # 召唤物卡同样随即多出，但释放的依据是头顶就绪标记随点开消失、或者点开后费用跳升：证据和以前一样，不加卡片对比
+    on = {"boxes": ((0, 0),)}
+    event = wang(wang_res)
+    if case == "ready-marker-vanished":
+        frames = g_frames(
+            (200, normal(**on)),
+            (20, normal(marker=READY, **on)),
+            (3, g_side(10, "望", ready=True)),
+            (100, normal(cards=PIECES, **on)),
+        )
+    else:
+        frames = g_frames((220, G(cost=9, **on)), (3, g_side(9, "望")), (100, G(cost=18, cards=PIECES, **on)))
+        event = replace(event, skills=(SkillInfo(3, SkillTrigger.MANUAL, gives_cost=True, gives_token=True),))
+    _, selects, skills, _ = follow(wang_res, frames, tmp_path, [event])
+    (release,) = [e for e in skills if e.released is not None]
+    if case == "ready-marker-vanished":
+        assert release.basis == ReleaseBasis.SELECT
+        assert [e.image for e in release.evidence] == ["skill-01-ready.jpg", *(e.image for e in selects[0].evidence)]
+    else:
+        assert release.basis == ReleaseBasis.COST
+        assert release.evidence == selects[0].evidence
 
 
 def summoner(skill=3):

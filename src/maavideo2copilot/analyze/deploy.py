@@ -74,6 +74,7 @@ from maavideo2copilot.analyze.skills import (
     merge_marker_reads,
     operator_deploy,
     overlaps,
+    token_read,
 )
 from maavideo2copilot.analyze.video import FRAME_HEIGHT, FRAME_WIDTH, UnsupportedVideo, Video
 from maavideo2copilot.draft import DEFAULT_THRESHOLDS
@@ -1805,18 +1806,15 @@ class DeployFinder:
         total = sum(w for _, w in best)
         return values, {t: w / total * _DROP_ONLY for t, w in best}
 
-    def _card_evidence(self, before: Sample, after: Sample, change: CardChange | None, number: int) -> Evidence:
-        """待部署区卡片的前后对比：上面是拖卡前，下面是放下后，黄框标出那张卡。"""
-        boxes = [c.box for c in (*before.cards, *after.cards)]
-        x0 = min((b[0] for b in boxes), default=self.video.frame(before.index).shape[1] // 2)
+    def _card_strips(self, shots: Sequence[tuple[Sample, Sequence[Card], str]]) -> list[np.ndarray]:
+        """待部署区卡片那一排的画面：shots 里每项是 (扫描帧, 要框出的卡, 图上的英文标签)，各张的裁剪范围相同。"""
+        boxes = [c.box for sample, _, _ in shots for c in sample.cards]
+        x0 = min((b[0] for b in boxes), default=self.video.frame(shots[0][0].index).shape[1] // 2)
         y0 = min((b[1] for b in boxes), default=0)
         strips = []
-        for sample, card, label in (
-            (before, change.before if change else None, "before"),
-            (after, change.after if change else None, "after"),
-        ):
+        for sample, marked, label in shots:
             img = self.video.frame(sample.index)
-            if card is not None:
+            for card in marked:
                 img = evidence.mark_region(img, card.box)
             strip = img[max(0, y0 - 28) :, max(0, x0 - 4) :].copy()
             # OpenCV 的字体没有汉字，图上只写英文和时间，说明写在证据的文字里
@@ -1824,6 +1822,16 @@ class DeployFinder:
             for color, thick in (((0, 0, 0), 4), ((0, 255, 255), 2)):
                 cv2.putText(strip, text, (6, 20), cv2.FONT_HERSHEY_SIMPLEX, 0.6, color, thick, cv2.LINE_AA)
             strips.append(strip)
+        return strips
+
+    def _card_evidence(self, before: Sample, after: Sample, change: CardChange | None, number: int) -> Evidence:
+        """待部署区卡片的前后对比：上面是拖卡前，下面是放下后，黄框标出那张卡。"""
+        strips = self._card_strips(
+            [
+                (before, [change.before] if change and change.before else [], "before"),
+                (after, [change.after] if change and change.after else [], "after"),
+            ]
+        )
         path = evidence.save(self.out_dir, f"deploy-{number:02d}-cards.jpg", np.vstack(strips))
         if change is None:
             note = "待部署区卡片：上面是拖卡前，下面是放下后；没有看出费用和降幅对得上的卡有变化"
@@ -1832,6 +1840,27 @@ class DeployFinder:
         else:
             note = f"待部署区卡片：上面是拖卡前，下面是放下后；黄框是拖下去的那张卡（{_card_name(change.before)}），{change.note}"
         return Evidence(path, note, self.video.time(after.index))
+
+    def token_evidence(self, before: Sample, after: Sample, number: int) -> tuple[Evidence, ...]:
+        """按召唤物卡认出的技能释放：待部署区卡片在点开面板以前（before）和面板关闭以后（after）各一张，黄框标出召唤物卡
+        （职业图标是召唤物图标的卡），说明写出两次的张数和数量合计。"""
+        drones = [[c for c in s.cards if c.role == DRONE] for s in (before, after)]
+        first, second = self._card_strips([(before, drones[0], "before"), (after, drones[1], "after")])
+        (_, cards, total), (_, more, now) = token_read(before.time, before.cards), token_read(after.time, after.cards)
+        boxed = "；黄框是召唤物卡" if cards else ""
+        return (
+            Evidence(
+                evidence.save(self.out_dir, f"token-{number:02d}-before.jpg", first),
+                f"待部署区卡片：点开面板以前，召唤物卡 {cards} 张、合计 ×{total}{boxed}",
+                self.video.time(before.index),
+            ),
+            Evidence(
+                evidence.save(self.out_dir, f"token-{number:02d}-after.jpg", second),
+                f"待部署区卡片：面板关闭以后，召唤物卡 ×{total} → ×{now}（{cards} 张 → {more} 张），随即多出召唤物卡，"
+                "按放了技能算；黄框是召唤物卡",
+                self.video.time(after.index),
+            ),
+        )
 
     def _drop_evidence(
         self,

@@ -66,6 +66,7 @@ from maavideo2copilot.analyze.screen import (
 from maavideo2copilot.analyze.skills import (
     SkillReadyClassifier,
     Span,
+    TokenRead,
     corroborates,
     lookback_windows,
     operator_deploy,
@@ -811,9 +812,17 @@ def follow_up(
 
     costs = [(s.time, s.cost) for s in samples if s.cost is not None]
     tokens = [token_read(s.time, s.cards) for s in samples if s.cards is not None]
+    carded = {s.time: s for s in samples if s.cards is not None}
+    token_count = itertools.count(1)
+
+    @functools.cache
+    def token_evidence(before: TokenRead, after: TokenRead) -> tuple[Evidence, ...]:
+        return finder.token_evidence(carded[before[0]], carded[after[0]], next(token_count))
 
     def judge(clock_at: Callable[[float], float]) -> list[SkillEvent]:
-        return skill_events(events, selects, readings, left, ready_evidence, present, costs, clock_at, tokens)
+        return skill_events(
+            events, selects, readings, left, ready_evidence, present, costs, clock_at, tokens, token_evidence
+        )
 
     events_out = judge(game)
     report_skill_events(events_out)

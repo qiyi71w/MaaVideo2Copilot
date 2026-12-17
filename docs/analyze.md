@@ -46,6 +46,8 @@ mv2c analyze 通关视频.mp4 --out 输出目录 [--battle 编号] [--difficulty
 ├── leave-01-before.jpg …   离场：最后一次看到单位还在的常规机位画面，叠加格子网格，突出它所在的格子
 ├── leave-01-after.jpg …    离场：第一次看出单位不在了的常规机位画面，突出同一格
 ├── skill-01-ready.jpg …     场上单位头顶出现技能就绪标记的常规机位画面，框出标记的位置
+├── token-01-before.jpg …    按召唤物卡认出的技能释放：点开面板以前右下角待部署区的卡片，黄框标出召唤物卡
+├── token-01-after.jpg …     同一次释放面板关闭以后的待部署区卡片：召唤物卡出现或张数、数量跳升，说明写出前后读数
 └── battle-end.jpg           第一张结算画面，SkillDaemon 的证据
 ```
 
