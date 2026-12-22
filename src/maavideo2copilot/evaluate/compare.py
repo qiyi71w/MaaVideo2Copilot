@@ -1176,8 +1176,11 @@ def _hits(tool: _Act, ref: _Act) -> bool:
         return bool(ref.names & tool.names)
     if ref.keys & tool.keys:
         return True
-    unresolved = any(act.top is not None and act.top[0] == "tile" for act in (tool, ref))
-    return bool(ref.blind and unresolved and ref.tiles & (tool.tiles | {tool.place}))
+    if not ref.blind:
+        return False
+    if ref.top[0] == "tile":
+        return bool(ref.tiles & (tool.tiles | {tool.place}))
+    return any(("tile", *tile) in tool.keys for tile in ref.tiles)
 
 
 def _match_targets(tool: list[_Act], ref: list[_Act]) -> tuple[list[tuple[int, int]], list[tuple[int, int]]]:
@@ -1426,12 +1429,13 @@ class _Usage:
     def pending(self) -> bool:
         return any(p.pending for _, p in self.tool_phases)
 
-    def verdict(self, skills: list[_Act], full: list[int], matched: Collection[int]) -> _Verdict:
-        """草稿的释放和人写作业比较。skills 是草稿的全部技能动作，full 是人写作业里这个对象的技能动作的下标，matched 是已经
-        对应上的草稿技能动作的下标。释放效果不同时只比较两边的设定；设定也不同时，再看选“删除”能不能纠正。"""
+    def verdict(self, skills: list[_Act], ids: list[int], full: list[int], matched: Collection[int]) -> _Verdict:
+        """草稿的释放和人写作业比较。skills 是草稿的全部技能动作，ids 是其中算作这个对象的释放的（序号），full 是人写作业里这个
+        对象的技能动作的下标，matched 是已经对应上的草稿技能动作的下标。释放效果不同时只比较两边的设定；设定也不同时，再看选
+        “删除”能不能纠正。"""
         if self.unprompted:
             return _Verdict(PENDING_HIT if self.pending else CORRECT, True, UNPROMPTED_NOTE)
-        explicit = [skills[k].index for k in self.explicit]
+        explicit = [skills[k].index for k in ids]
         reference_all, reference_auto = _effect(self.ref_phases, full)[0], _effect(self.ref_phases, [])[0]
         if self.pending:
             absorbed = any(_same_effect(v, reference_all) for v in _effect(self.tool_phases, explicit))
@@ -1443,7 +1447,7 @@ class _Usage:
             return _Verdict(result, True, note, verified)
         if _effect(self.tool_phases, [])[0] == reference_auto:
             return _Verdict(CORRECT)
-        deletable = [skills[k].index for k in self.explicit if skills[k].deletable]
+        deletable = [skills[k].index for k in ids if skills[k].deletable]
         for removed in _skill_deletions([pos for pos, _ in self.tool_phases], deletable, matched):
             effect = _effect(self.tool_phases, [index for index in explicit if index not in removed])[0]
             found, reason, verified = _judge_release(effect, reference_all, self.noted, self.seen)
@@ -1561,7 +1565,7 @@ def _usage_rows(usages: Mapping[tuple[Any, ...], _Usage], plan: "_Plan", ref: li
                 "unmatched_skills": len(missing),
             },
             "result": verdict.result,
-            "normalized": len(extra & plan.free) + len(missing) if verdict.absorbed else 0,
+            "normalized": list(plan.free.values()).count(subject) + len(missing) if verdict.absorbed else 0,
         }
         if verdict.verified is not None:
             entry["verified"] = verdict.verified
@@ -1604,7 +1608,7 @@ class _Plan:
 
     clear: dict[str, list[tuple[int, int]]]  # 和人写作业里看得清的动作对应上的
     marks: dict[str, list[tuple[int, int]]]  # 算作人写作业里参照无法核对的动作的
-    free: set[int]  # 归入技能用法的草稿技能动作
+    free: dict[int, tuple[Any, ...]]  # 归入技能用法的草稿技能动作 -> 归入哪个对象的
     covered: set[int]  # 归入技能用法的人写作业技能动作
     verdicts: dict[tuple[Any, ...], tuple[_Verdict, int]]  # 技能用法的对象 -> 结果，算作它的释放的参照无法核对的动作数
     releases: dict[tuple[Any, ...], list[int]]  # 技能用法的对象 -> 人写作业里它的看得清的技能动作
@@ -1754,10 +1758,16 @@ class _Allocator:
                 steps += _with((0, 0, 0, int(not near)), (slot,), ("mark", number, i, slot), bullets)
         return steps
 
-    def _extra(self, number: int, i: int, fold: tuple[int, ...] | None) -> list[Step]:
+    def _counted(self, i: int, subject: tuple[Any, ...]) -> bool:
+        """归到 subject 的格里的草稿技能动作，也算作它的释放：按写下的目标算。目标列为待确认项、又有标注时按归到的格算，和它
+        怎样对应用的是同一个单位。写错名字的部署的动作可能归到别的对象的格，但它的释放算在写下的名字上。"""
+        act = self.tool[SKILL][i]
+        return act.subject == subject or self.marked and act.pending
+
+    def _extra(self, number: int, i: int, subject: tuple[Any, ...], fold: tuple[int, ...] | None) -> list[Step]:
         """草稿多出的动作。fold 是归入技能用法要用掉的名额，不能归入时是 None；不用名额时一律归入。代价相同时宁可对应上、不归入。"""
         bullet = self.before[0].get((GROUPS[number], i))
-        steps = [] if fold is None else _with((0, 0, 0, 1), fold, ("free", i), self._bullet(bullet, None))
+        steps = [] if fold is None else _with((0, 0, 0, 1), fold, ("free", i, subject), self._bullet(bullet, None))
         if fold != ():
             deletable = self.tool[GROUPS[number]][i].deletable
             steps += self._deleted(number, i) if deletable else _with(SILENT, (), (), self._bullet(bullet, None))
@@ -1811,8 +1821,8 @@ class _Allocator:
         kind = GROUPS[number]
         start: Ways = {self.empty: (NOTHING, ())}
         partner = {i: j for i, j in self.matched[kind] if i in tool and j in ref}
-        # 写错名字的部署的动作可能归到别的对象的格，但它的释放算在写下的名字上，不归入别的对象的技能用法
-        extras = {i: self._extra(number, i, folds[0] if self.tool[kind][i].subject == subject else None) for i in tool}
+        folded = {i: folds[0] if folds[0] is not None and self._counted(i, subject) else None for i in tool}
+        extras = {i: self._extra(number, i, subject, folded[i]) for i in tool}
         losses = {j: self._lost(number, j, folds[1]) for j in ref}
         ways = start
         steps = [self._pair(number, i, partner[i]) if i in partner else extras[i] for i in tool]
@@ -1884,11 +1894,14 @@ class _Allocator:
         room = None
         if limit is not None:
             room = max(0, limit - (sum(total) if all(map(is_int, total)) else len(ref)))
+        # 算作它的释放的草稿技能动作
+        written = [i for i in usage.explicit if i in tool or not (self.marked and skills[i].pending)]
+        ids = sorted({*written, *(i for i in tool if self._counted(i, subject))})
         # 再多算也没有用的数量：草稿的动作都有了对应，释放也不会再相同
         most = _capacity(usage.tool_phases)
         if most is None:
             most = max(2, limit or 0, sum(e["released"] is not None for e in usage.seen))
-        most = max(len(tool), most + len(usage.explicit) - len(ref))
+        most = max(len(tool), most + len(ids) - len(ref))
         most = most if room is None else min(most, room)
         matched = {skills[i].index for i, _ in self.matched[SKILL]}
         places = sorted({self.kinds[slot][4] for slot in slots})
@@ -1905,7 +1918,7 @@ class _Allocator:
             if sum(counts) > most:
                 continue
             marks = [index for group, n in zip(indexes, counts) for index in group[:n]]
-            verdict = usage.verdict(skills, full + marks, matched)
+            verdict = usage.verdict(skills, ids, full + marks, matched)
             gone = [i for i in tool if skills[i].index in verdict.deleted]
             key = verdict.absorbed, tuple(gone)
             if key not in aligned:
@@ -2022,7 +2035,7 @@ class _Allocator:
 
     def _plan(self, chosen: tuple[Decision, ...], releases: dict[tuple[Any, ...], list[int]], capped: bool) -> _Plan:
         marks: dict[str, list[tuple[int, int]]] = {SKILL: [], RETREAT: [], BULLET_TIME: []}
-        plan = _Plan({SKILL: [], RETREAT: []}, marks, set(), set(), {}, releases, capped)
+        plan = _Plan({SKILL: [], RETREAT: []}, marks, {}, set(), {}, releases, capped)
         takers: dict[tuple[str, int], list[int]] = defaultdict(list)
         for name, *rest in filter(None, chosen):
             if name == "clear":
@@ -2037,8 +2050,11 @@ class _Allocator:
             elif name == "verdict":
                 subject, verdict, counted = rest
                 plan.verdicts[subject] = verdict, counted
+            elif name == "free":
+                i, subject = rest
+                plan.free[i] = subject
             else:
-                (plan.free if name == "free" else plan.covered).add(rest[0])
+                plan.covered.add(rest[0])
         for (kind, slot), ids in takers.items():
             # 同一种标注按先后分给草稿的动作，优先前面最近一次部署相同的
             tool, ref = [self.tool[kind][i] for i in sorted(ids)], self.stock[slot]
@@ -2371,7 +2387,7 @@ def _compare_actions(
             if i in used_tool:
                 continue
             if kind == SKILL and i in plan.free:
-                record(kind, field, t.index, None, *folded(t.subject))
+                record(kind, field, t.index, None, *folded(plan.free[i]))
             else:
                 extra(kind, field, t.index, t.deletable)
         for j, r in enumerate(ref_kind):

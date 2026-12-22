@@ -2084,6 +2084,16 @@ def test_pending_draft_action_stays_with_the_clear_action_it_matches():
     assert silent(result) == {"bullet_time": 1}
 
 
+def test_pending_release_is_counted_for_the_operator_it_is_matched_as():
+    # 两次看不清的释放。草稿有三次：第三次不能一面当作塔露拉的、占掉一次，一面让塔露拉的另外两次还算两次，正好相同。
+    deploys, skill = [deploy(X, [5, 3]), deploy(Y, [5, 5])], act("Skill", name=X)
+    draft = raw_draft([*deploys, skill, skill, act("Skill", name=Y)], {X: 0, Y: 0})
+    draft.field("/actions/4/name", Y, X)
+    marks = [f"/actions/{i}/name" for i in (2, 3)]
+    result = blind(draft, raw_reference([*deploys, skill, skill], {X: 0, Y: 0}), *marks)
+    assert silent(result) == {"skill_action": 1}
+
+
 DEVICE, NEAR, FAR = "某装置", [5, 3], [5, 5]
 
 
