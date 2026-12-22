@@ -565,12 +565,18 @@ def compile_draft(
 
     for gap in sorted((*obs.possible_cuts, *obs.missed_deploys), key=lambda g: g.start):
         # 指向变化后的第一个动作之前：变化前（含变化前那一刻）的动作都排在它前面
-        where = f"/actions/{outside_bullet(sum(1 for item in timeline if item[0] <= gap.start))}"
+        first = sum(1 for item in timeline if item[0] <= gap.start)
         if isinstance(gap, MissedDeploy):
-            b.review(where, [_missed_reason(gap), MISSED_DEPLOY_REASON], gap.evidence)
+            # 只知道部署在减少前后两次读数之间：这段时间里还有别的动作时，在它们前面还是后面说不准，各个位置都列出来
+            last = max(first, sum(1 for item in timeline if item[0] <= gap.end))
+            spots = [f"/actions/{n}" for n in sorted({outside_bullet(n) for n in range(first, last + 1)})]
+            reasons = [_missed_reason(gap), *([_spots_reason(spots)] if len(spots) > 1 else []), MISSED_DEPLOY_REASON]
+            b.review(spots[0], reasons, gap.evidence)
             b.pending[-1]["missed_deploys"] = gap.count
+            if len(spots) > 1:
+                b.pending[-1]["positions"] = spots
         else:
-            b.review(where, [gap.reason, CUT_REASON], gap.evidence)
+            b.review(f"/actions/{outside_bullet(first)}", [gap.reason, CUT_REASON], gap.evidence)
 
     opers = []
     for i, (name, event) in enumerate(first_deploy.items()):
@@ -1235,6 +1241,14 @@ def _missed_reason(gap: MissedDeploy) -> str:
     return (
         f"这里缺 {gap.count} 次部署：“剩余可放置角色”从 {gap.before} 减到 {gap.after}，说明有 {entered} 个单位上场，"
         f"工具{known}"
+    )
+
+
+def _spots_reason(spots: list[str]) -> str:
+    """漏认的部署可能在几个位置时的说明。"""
+    return (
+        f"这两次读数之间还有别的动作，漏掉的部署可能在 {'、'.join(spots)} 中任何一个位置：对照视频，不在 {spots[0]} 时"
+        "把这一项的 pointer 改成对的位置；缺的几次不在同一个位置时，在其他位置手工加核对型待确认项"
     )
 
 

@@ -693,6 +693,16 @@ def test_missed_deploys_are_review_items_with_their_own_reason():
     assert "缺 2 次部署" in last["reason"] and "从 5 减到 2" in last["reason"] and "只认出了 1 次" in last["reason"]
 
 
+def test_missed_deploy_lists_every_position_when_other_actions_happen_between_the_reads():
+    # 德克萨斯在减少前后两次读数（30.0、30.4）之间部署：漏掉的那次在她前面还是后面说不准
+    deploys = [deploy(18.0, "塔露拉"), deploy(30.2, "德克萨斯"), deploy(45.0, "冻河")]
+    draft = compile_(replace(observe(deploys), missed_deploys=(missed_deploy(30.0, 7, 5), missed_deploy(35.0))))
+    unclear, clear = [p for p in draft["pending"] if p["kind"] == "review"]
+    assert (unclear["pointer"], unclear["positions"]) == ("/actions/1", ["/actions/1", "/actions/2"])
+    assert "/actions/1、/actions/2" in unclear["reason"] and "把这一项的 pointer 改成对的位置" in unclear["reason"]
+    assert clear["pointer"] == "/actions/2" and "positions" not in clear
+
+
 def test_observation_saved_before_missed_deploys_existed_still_compiles():
     obs = observe([deploy(18.0, "塔露拉")])
     del obs.__dict__["missed_deploys"]  # 旧版本保存的观测里没有这个字段

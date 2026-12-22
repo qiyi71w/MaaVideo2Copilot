@@ -1755,11 +1755,14 @@ def _entangled(battle: "_Battle", acts: tuple[Acts, Acts], scope: _Scope) -> str
         ]
         if free and (gone[0] or gone[1]):
             return f"草稿的动作 {free[0]} 和人写作业有几种对应法，会受略过的动作影响"
-    # 子弹时间按后面的动作对应：后面的动作可能对应，自己却只有一边是没有核对的单位的，会变成漏掉、多出
+    # 子弹时间按后面的动作对应：后面的动作可能对应（提前结束技能只和提前结束技能对应），自己却只有一边是没有核对的单位的，
+    # 会变成漏掉、多出
     following = [{act.index: (kind, act) for kind in (SKILL, RETREAT) for act in side[kind]} for side in acts]
     deploys = {(battle.tool[i].action, battle.ref[j].action) for i, j in battle.alignment.pairs or ()}
     for t, r in product(acts[0][BULLET_TIME], acts[1][BULLET_TIME]):
         if t.attach is None or r.attach is None or bool(scope.reason(t.top)) == bool(scope.reason(r.top)):
+            continue
+        if (t.attach in battle.stops[0]) != (r.attach in battle.stops[1]):
             continue
         (kind, after), (ref_kind, ref_after) = (side.get(b.attach, ("", None)) for side, b in zip(following, (t, r)))
         paired = after and ref_after and kind == ref_kind and (after.pending or ref_after.top in after.keys)
@@ -1995,7 +1998,12 @@ def _score_actions(
         for side, left in zip(full, out)
     )
     tool_actions, ref_actions = battle.draft["copilot"]["actions"], battle.reference["actions"]
-    reviews = [int(p["pointer"].rsplit("/", 1)[1]) for p in battle.draft["pending"] if p["kind"] == REVIEW]
+    reviews = [
+        int(where.rsplit("/", 1)[1])
+        for p in battle.draft["pending"]
+        if p["kind"] == REVIEW
+        for where in p.get("positions", [p["pointer"]])
+    ]
     pairs = alignment.pairs or []
     ordered: dict[str, list[tuple[int, int]]] = {}
     moved: dict[str, list[tuple[int, int]]] = {}

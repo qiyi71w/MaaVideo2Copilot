@@ -429,6 +429,21 @@ def test_missed_deploy_item_says_how_many_deploys_are_missing(tmp_path):
     assert "剪" not in page.text[pid] and "剪" not in row
 
 
+def test_missed_deploy_item_lists_every_position_it_may_belong_to(tmp_path):
+    from dataclasses import replace
+
+    from test_draft_compiler import compile_, deploy, missed_deploy, observe
+
+    obs = observe([deploy(18.0, "塔露拉"), deploy(30.2, "德克萨斯"), deploy(45.0, "冻河")])
+    draft = compile_(replace(obs, missed_deploys=(missed_deploy(30.0),)))
+    write_report(tmp_path, draft)
+    page = Page((tmp_path / REPORT_FILE).read_text("utf-8"))
+    (review,) = [p for p in draft["pending"] if p["kind"] == "review"]
+    where = "第 1 个动作和第 2 个动作之间，或者第 2 个动作和第 3 个动作之间"
+    assert f"{where}：可能漏认了 1 次部署" in page.text[review["id"]]
+    assert where in page.text[f"cut-{review['id']}"]
+
+
 def test_camera_move_hint_shows_its_position_and_frames(tmp_path):
     from test_draft_compiler import camera_move, compile_, deploy, observe
 

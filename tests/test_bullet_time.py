@@ -443,7 +443,12 @@ def test_review_for_missing_actions_never_splits_the_bullet_time_from_its_action
         draft = compile_(replace(obs, **{field: (gap(start),)}))
         assert kinds(draft)[size - 1 : size + 1] == [("BulletTime", "塔露拉"), ("Deploy", "德克萨斯")]
         (review,) = [p for p in draft["pending"] if p["kind"] == "review"]
-        assert int(review["pointer"].rsplit("/", 1)[1]) not in range(2, size + 1), start
+        for where in review.get("positions", [review["pointer"]]):
+            assert int(where.rsplit("/", 1)[1]) not in range(2, size + 1), start
+    # 两次读数之间盖住了整块：在这一块前面还是后面说不准，两个位置都列，中间的不列
+    wide = replace(missed_deploy(29.0), end=33.0)
+    (review,) = [p for p in compile_(replace(obs, missed_deploys=(wide,)))["pending"] if p["kind"] == "review"]
+    assert review["positions"] == ["/actions/1", f"/actions/{size + 1}"]
 
 
 def released_at(ready, start, end, k):
