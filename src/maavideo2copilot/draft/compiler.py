@@ -1,11 +1,12 @@
 """草稿编译：把一份部署观测编译成草稿。"""
 
 import math
+from bisect import bisect_right
 from collections.abc import Iterable
 from dataclasses import dataclass, replace
 from decimal import Decimal
 from enum import Enum
-from itertools import islice
+from itertools import accumulate, islice, pairwise
 from typing import Any, TypeVar
 
 from maavideo2copilot.draft.format import (
@@ -555,22 +556,32 @@ def compile_draft(
             if Flag.UNCONFIRMED not in event.flags:
                 deployed.add(name)
 
-    def outside_bullet(n: int) -> int:
-        """补动作的位置不落在子弹时间这一块（前面的设置单位坐标、子弹时间、后面的动作）中间，落在里面时挪到这一块前面。"""
-        if n > 0 and isinstance(timeline[n - 1][4], _Bullet):
-            n -= 1
-        if 0 < n < len(timeline) and isinstance(timeline[n][4], _Bullet) and isinstance(timeline[n - 1][4], _Move):
-            n -= 1
-        return n
+    # 各动作在草稿里轮到的时刻，用来找补动作的位置：子弹时间这一块（前面的设置单位坐标、子弹时间、后面的动作）不能拆开，都按
+    # 后面的动作算；排在别的动作后面的，不早于它前面的动作
+    glued = {
+        k
+        for k, (item, following) in enumerate(pairwise(timeline))
+        if isinstance(item[4], _Bullet) or isinstance(item[4], _Move) and isinstance(following[4], _Bullet)
+    }
+    turns = [item[0] for item in timeline]
+    for k in sorted(glued, reverse=True):
+        turns[k] = turns[k + 1]
+    turns = list(accumulate(turns, max))
 
     for gap in sorted((*obs.possible_cuts, *obs.missed_deploys), key=lambda g: g.start):
         # 指向变化后的第一个动作之前：变化前（含变化前那一刻）的动作都排在它前面
-        where = f"/actions/{outside_bullet(sum(1 for item in timeline if item[0] <= gap.start))}"
+        first = bisect_right(turns, gap.start)
         if isinstance(gap, MissedDeploy):
-            b.review(where, [_missed_reason(gap), MISSED_DEPLOY_REASON], gap.evidence)
+            # 只知道部署在减少前后两次读数之间：这段时间里还有别的动作时，在它们前面还是后面说不准，各个位置都列出来
+            last = bisect_right(turns, gap.end)
+            spots = [f"/actions/{n}" for n in range(first, last + 1) if n - 1 not in glued]
+            reasons = [_missed_reason(gap), *([_spots_reason(spots)] if len(spots) > 1 else []), MISSED_DEPLOY_REASON]
+            b.review(spots[0], reasons, gap.evidence)
             b.pending[-1]["missed_deploys"] = gap.count
+            if len(spots) > 1:
+                b.pending[-1]["positions"] = spots
         else:
-            b.review(where, [gap.reason, CUT_REASON], gap.evidence)
+            b.review(f"/actions/{first}", [gap.reason, CUT_REASON], gap.evidence)
 
     opers = []
     for i, (name, event) in enumerate(first_deploy.items()):
@@ -1235,6 +1246,14 @@ def _missed_reason(gap: MissedDeploy) -> str:
     return (
         f"这里缺 {gap.count} 次部署：“剩余可放置角色”从 {gap.before} 减到 {gap.after}，说明有 {entered} 个单位上场，"
         f"工具{known}"
+    )
+
+
+def _spots_reason(spots: list[str]) -> str:
+    """漏认的部署可能在几个位置时的说明。"""
+    return (
+        f"这两次读数之间还有别的动作，漏掉的部署可能在 {'、'.join(spots)} 中任何一个位置：对照视频，不在 {spots[0]} 时"
+        "把这一项的 pointer 改成对的位置；缺的几次不在同一个位置时，在其他位置手工加核对型待确认项"
     )
 
 

@@ -4,8 +4,8 @@
 1. 草稿结构；
 2. 待确认项：都已选定，指向的位置存在；干员表里生成的条目没有被插入、删除、挪动或改名；离场列表指向部署动作；
 3. 作业：先按原始位置应用选定值（含类别型待确认项）、删除选了删除的动作，再把核对型待确认项里补上的动作插到
-   它指向的位置，清理干员表，最后按作业协议和资源做检查。格子占用按撤退动作和离场列表释放：离场记录跟着它指向的
-   那个部署动作走，部署被删掉时离场记录也不再释放格子。部署或设置单位坐标落到召唤物、关卡装置占着的格子上时，
+   它指向的位置，清理干员表，最后按作业协议和资源做检查。格子占用按撤退动作、离场列表和补上的部署的离场释放：离场跟着它
+   指向的那个部署动作走，部署被删掉时离场记录也不再释放格子。部署或设置单位坐标落到召唤物、关卡装置占着的格子上时，
    推定它已经离场（离场识别跟不上放下就爆、被触发后消耗的单位）；占着格子的是干员时报占用。
 """
 
@@ -182,33 +182,81 @@ def _follow_categories(copilot: dict[str, Any], pending: list[dict[str, Any]], l
             retreat["location"] = deploy.get("location")
 
 
+def _added_departures(
+    copilot: dict[str, Any], pending: list[dict[str, Any]], protocol: CopilotProtocol
+) -> tuple[list[tuple[Any, Any, int, int]], list[str]]:
+    """核对型待确认项里补上的部署的离场（部署动作, 这一项补上的最后一个动作, 这一项的位置, 离场位置），以及写错的问题。
+    每条的 unit 是这一项 actions 里的下标，pointer 同离场列表，不能早于这一项的位置。"""
+    result: list[tuple[Any, Any, int, int]] = []
+    issues: list[str] = []
+    for item in pending:
+        raw = item.get("departures", []) if item["kind"] == REVIEW else []
+        label = f"待确认项 {item['id']}（{item['pointer']}）"
+        if not isinstance(raw, list):
+            issues.append(f"{label}：departures 必须是数组")
+            continue
+        added = item["actions"] if raw else []
+        for i, leave in enumerate(raw):
+            unit, gap = (leave.get(k) if isinstance(leave, dict) else None for k in ("unit", "pointer"))
+            target = added[unit] if is_int(unit) and 0 <= unit < len(added) else None
+            if not (isinstance(target, dict) and action_type(target, protocol) == "Deploy"):
+                issues.append(
+                    f"{label}：departures 第 {i + 1} 条的 unit 要是这一项 actions 里一个部署动作的下标（从 0 数），"
+                    f"现在是 {unit!r}"
+                )
+                continue
+            start = int(item["pointer"].rsplit("/", 1)[1])
+            n = _ACTION_POINTER.fullmatch(gap) if isinstance(gap, str) else None
+            if n is None or not start <= int(n.group(1)) <= len(copilot["actions"]):
+                issues.append(
+                    f"{label}：departures 第 {i + 1} 条的 pointer 要是 /actions/N，写离场之后的第一个动作，"
+                    f"不能早于这一项的位置，现在是 {gap!r}"
+                )
+                continue
+            result.append((target, added[-1], start, int(n.group(1))))
+    return result, issues
+
+
 def _frees(
-    originals: list[Any], actions: list[Any], slots: list[int], departures: list[tuple[int, int]]
+    originals: list[Any],
+    actions: list[Any],
+    slots: list[int],
+    departures: list[tuple[int, int]],
+    added: list[tuple[Any, Any, int, int]],
 ) -> dict[int, list[int]]:
-    """离场列表换算到删除、补上动作以后的位置：第 k 个动作之前离场的部署动作（id）。slots 是最终各动作在原始动作里
+    """离场换算到删除、补上动作以后的位置：第 k 个动作之前离场的部署动作（id）。slots 是最终各动作在原始动作里
     的位置（留下的原始动作是它的原始下标，补上的动作是它补在第几个原始动作之前）。离场在原始的第 N 个动作之前，换算成
     最终第一个位置不早于 N 的动作之前：补在 N 之前的动作排在离场之后，补在更早位置的排在离场之前。指向的部署被删掉时
-    不再释放。"""
-    kept = {id(a) for a in actions}
+    不再释放。added 是补上的部署的离场（_added_departures）：离场位置就是它补上的位置时，排在同一项补上的动作之后。"""
+    at = {id(a): k for k, a in enumerate(actions)}
     frees: dict[int, list[int]] = {}
-    for m, n in departures:
-        if id(originals[m]) not in kept:
-            continue
+
+    def free(deploy: Any, n: int) -> None:
         k = next((k for k, slot in enumerate(slots) if slot >= n), len(actions))
-        frees.setdefault(k, []).append(id(originals[m]))
+        frees.setdefault(k, []).append(id(deploy))
+
+    for m, n in departures:
+        if id(originals[m]) in at:
+            free(originals[m], n)
+    for deploy, last, start, n in added:
+        if n > start:
+            free(deploy, n)
+        else:
+            frees.setdefault(at[id(last)] + 1, []).append(id(deploy))
     return frees
 
 
 @dataclass
 class _Held:
     """占着格子的单位：部署动作的位置（报告用）、名字、部署动作的 id、是不是按干员部署的（不是干员的是召唤物或
-    关卡装置，别的单位落到它的格子上时推定它已经离场）、部署的先后。"""
+    关卡装置，别的单位落到它的格子上时推定它已经离场）、部署的先后、是不是在核对型待确认项里补上的。"""
 
     where: str
     name: str | None
     action: int
     operator: bool
     order: int
+    added: bool
 
 
 def _holder(occupied: dict[tuple[int, int], _Held], action: dict[str, Any], by_name: bool) -> tuple[int, int] | None:
@@ -225,9 +273,14 @@ def _holder(occupied: dict[tuple[int, int], _Held], action: dict[str, Any], by_n
 
 def _occupied_issue(where: str, cell: tuple[int, int], held: _Held) -> str:
     x, y = cell
+    hint = (
+        "；它是补上的，后来被击倒或到时消失的话，在补上它的待确认项里用 departures 写明它在哪里离场"
+        if held.added
+        else ""
+    )
     return (
         f"{where}：格子 [{x}, {y}] 已经被 {held.where} 部署的 {held.name} 占用，之后没有撤退它的动作，"
-        "离场列表里也没有它离场"
+        f"离场列表里也没有它离场{hint}"
     )
 
 
@@ -349,7 +402,7 @@ def _pending_issues(copilot: dict[str, Any], pending: list[dict[str, Any]], gene
 
 def _review_issues(copilot: dict[str, Any], item: dict[str, Any], label: str) -> list[str]:
     """核对型待确认项：指向一个位置（/actions/N 是第 N+1 个动作（从 0 数的第 N 个）之前，N 可以等于动作数），选了已补上
-    时 actions 里要有补上的动作，选了没有漏掉时 actions 要是空的。"""
+    时 actions 里要有补上的动作，选了没有漏掉时 actions 和 departures 要是空的。"""
     m = _ACTION_POINTER.fullmatch(item["pointer"])
     if m is None or int(m.group(1)) > len(copilot["actions"]):
         where = "/actions/N 是第 N+1 个动作（从 0 数的第 N 个）之前"
@@ -371,6 +424,8 @@ def _review_issues(copilot: dict[str, Any], item: dict[str, Any], label: str) ->
                 '要补上这些动作就选 "inserted"，不补就清空 actions'
             )
         ]
+    if chosen == NONE_MISSING and item.get("departures"):
+        return [f'{label}：选了 "none_missing"，但还写着补上的部署的离场（departures）；没有补上动作就清空它']
     return []
 
 
@@ -542,6 +597,7 @@ class _Semantics:
         self.protocol = protocol
         self.issues: list[str] = []
         self.chosen_units: set[int] = set()  # 类别型待确认项选了召唤物或关卡装置的部署动作（id）
+        self.added: set[int] = set()  # 核对型待确认项里补上的动作（id）
         self._operators: dict[str, list[Operator]] = {}
         self._skill_counts: dict[str, int] = {}
         self._summons: dict[str, set[str]] = {}
@@ -618,7 +674,7 @@ class _Semantics:
         oper_ids: list[int],
         frees: Mapping[int, Collection[int]] = MappingProxyType({}),
     ) -> list[str]:
-        """frees 是离场列表：第 n 个动作之前离场的部署动作（id）。"""
+        """frees 是离场列表和补上的部署的离场：第 n 个动作之前离场的部署动作（id）。"""
         for i, oper in zip(oper_ids, copilot.get("opers", [])):
             self.check_oper(f"/opers/{i}", oper)
         for g, group in _groups(copilot):
@@ -703,7 +759,7 @@ class _Semantics:
             if cell in occupied and occupied[cell].operator:
                 self.issues.append(_occupied_issue(where, cell, occupied[cell]))
             else:
-                occupied[cell] = _Held(where, name, id(action), operator, n)
+                occupied[cell] = _Held(where, name, id(action), operator, n, id(action) in self.added)
         return self.issues
 
     def check_role(self, where: str, kind: str, action: dict[str, Any]) -> None:
@@ -817,6 +873,8 @@ def finalize_draft(text: str, open_res: Callable[..., Resources] = open_resource
     issues += problems
     bullets, problems = _bullet_times(copilot, data, protocol)
     issues += problems
+    added, problems = _added_departures(copilot, pending, protocol)
+    issues += problems
     if issues:
         raise DraftRejected(issues)
     _follow_categories(copilot, pending, links)
@@ -837,7 +895,8 @@ def finalize_draft(text: str, open_res: Callable[..., Resources] = open_resource
         del action_where[index]
     slots = [i for i in range(len(originals)) if i not in doomed]  # 各动作在原始动作里的位置，见 _frees
     _insert_missing(actions, action_where, slots, pending, doomed)
-    frees = _frees(originals, actions, slots, departures)
+    semantics.added = {id(a) for a in actions} - {id(a) for a in originals}
+    frees = _frees(originals, actions, slots, departures, added)
 
     # 干员表：只删除工具生成、已经没有部署动作把它当干员部署的条目；留下的条目去掉 generated 标记。
     entries = _entries(copilot)

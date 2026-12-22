@@ -2105,6 +2105,32 @@ def test_bullet_times_before_one_action_are_not_split_by_a_mark():
     assert unchecked(result)[0] == "整局" and counts(result, "bullet_time") == {}
 
 
+def test_a_release_and_a_stop_are_not_one_action_behind_two_bullet_times():
+    # 略过的装置放技能、德克萨斯提前结束技能，前面都写着子弹时间：两个动作不会对应，只略过装置，德克萨斯的照常核对。
+    other = [4, 4]
+    actions = [
+        *(deploy(DEVICE, NEAR), deploy(DEVICE, other), deploy(Y, FAR)),
+        *(act("BulletTime", location=NEAR), act("Skill", name=DEVICE, location=NEAR)),
+        *(act("BulletTime", name=Y), act("Skill", name=Y)),
+    ]
+    draft = raw_draft(actions, {Y: 1}, {0: "device", 1: "device"}).field("/actions/4/location", NEAR, other)
+    draft.data["skill_stops"] = ["/actions/6"]
+    result = blind(draft, raw_reference(actions, {Y: 1}), "/actions/4/location", stops={6})
+    assert unchecked(result) == ([DEVICE], 2, 2)
+    assert counts(result, "bullet_time") == counts(result, "skill_action") == {"correct": 1}
+
+
+@pytest.mark.parametrize("at", [1, 2], ids=["before-the-device", "after-the-device"])
+def test_missed_deploy_is_pending_at_every_position_its_review_item_lists(at):
+    ends = [deploy(X, NEAR), deploy(DEVICE, [4, 4]), deploy(Y, FAR)]
+    draft = raw_draft(ends, {X: 0, Y: 0}, {1: "device"}).review(1)
+    truth = raw_reference([*ends[:at], deploy("冻河", [1, 1]), *ends[at:]], {X: 0, Y: 0, "冻河": 0})
+    assert blind(draft, truth)["order_breakdown"]["missing"]["pending_hit"] == (at == 1)
+    draft.data["pending"][-1]["positions"] = ["/actions/1", "/actions/2"]
+    missing = blind(draft, truth)["order_breakdown"]["missing"]
+    assert (missing["pending_hit"], missing["silent_error"]) == (1, 0)
+
+
 def usage_mark_on_a_tile_with_an_unclear_deploy():
     # 装置部署在哪一格看不清，按格子写的技能用法不知道是德克萨斯的还是它的。
     actions = [deploy(Y, NEAR), deploy(DEVICE, NEAR), act("SkillUsage", location=NEAR, skill_usage=1)]

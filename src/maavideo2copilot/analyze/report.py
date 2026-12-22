@@ -170,6 +170,12 @@ def _field(key: str, kind: Any) -> str:
     return _FIELDS.get(key, key)
 
 
+def _gaps(actions: list[Any], item: PendingJSON) -> str:
+    """核对型待确认项的位置；漏认的部署可能在几个位置时都写出来。"""
+    spots = [i for p in item.get("positions", [item["pointer"]]) if (i := _index(_tokens(p), "actions")) is not None]
+    return "，或者".join(_gap(len(actions), i) for i in spots)
+
+
 def _target(copilot: dict[str, Any], kinds: list[Any], item: PendingJSON) -> str:
     """待确认项指向哪里，用户能看懂的说法。"""
     tokens = _tokens(item["pointer"])
@@ -183,7 +189,7 @@ def _target(copilot: dict[str, Any], kinds: list[Any], item: PendingJSON) -> str
     if item["kind"] == REVIEW and i is not None:
         missed = item.get("missed_deploys")
         what = f"可能漏认了 {missed} 次部署" if missed else "可能剪掉了一段，有没有少了动作"
-        return f"{_gap(len(copilot.get('actions', [])), i)}：{what}"
+        return f"{_gaps(copilot.get('actions', []), item)}：{what}"
     if i is not None and len(tokens) in (2, 3):
         label = _action_label(copilot.get("actions", []), kinds, i)
         if field:
@@ -404,8 +410,8 @@ def _by_action(items: list[Any]) -> dict[int, list[Any]]:
     return groups
 
 
-def _cut_row(item: PendingJSON) -> str:
-    """时间线里核对型待确认项指向的位置。"""
+def _cut_row(item: PendingJSON, actions: list[Any]) -> str:
+    """时间线里核对型待确认项指向的位置；可能在几个位置时显示在最早的一个，写明其他的。"""
     pid = _e(item["id"])
     span = _span(item["evidence"])
     missed = item.get("missed_deploys")
@@ -414,9 +420,10 @@ def _cut_row(item: PendingJSON) -> str:
         if missed
         else ("可能剪辑", "可能剪掉了一段", "有没有少了动作")
     )
+    spots = f"，位置可能是{_e(_gaps(actions, item))}" if "positions" in item else ""
     return (
         f'<li class="cut" id="cut-{pid}"><div class="n">{label}</div><div class="body">'
-        f'<p class="flags">{span}这里{what}。待确认：<a href="#{pid}">{pid} {ask}</a></p></div></li>'
+        f'<p class="flags">{span}这里{what}{spots}。待确认：<a href="#{pid}">{pid} {ask}</a></p></div></li>'
     )
 
 
@@ -551,7 +558,7 @@ def _timeline(draft: DraftJSON) -> str:
     }
     rows = []
     for i, action in enumerate(actions):
-        rows += [_cut_row(item) for item in cuts.get(i, [])]
+        rows += [_cut_row(item, actions) for item in cuts.get(i, [])]
         rows += happenings(i)
         # 动作的时刻（部署是费用骤降的那一帧，没有骤降的部署是拖卡界面结束后的第一帧）写在左栏：游戏时钟和视频时间。
         # 各条证据的视频时间写在每张证据图下面。
@@ -571,7 +578,7 @@ def _timeline(draft: DraftJSON) -> str:
             f'<div class="body"><h3>{_e(title)}</h3>{fields}{bullet}{timing}'
             f"{flags}{_hint_links(hints.get(i, []))}{_leave_links(left_from.get(i, []))}{figures}</div></li>"
         )
-    rows += [_cut_row(item) for i, group in sorted(cuts.items()) if i >= len(actions) for item in group]
+    rows += [_cut_row(item, actions) for i, group in sorted(cuts.items()) if i >= len(actions) for item in group]
     rows += [row for i in sorted({*events, *leaves, *moves}) if i >= len(actions) for row in happenings(i)]
     return f'<ol class="timeline">{"".join(rows)}</ol>'
 

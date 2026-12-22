@@ -714,6 +714,78 @@ def test_missed_redeploy_reuses_the_entry_of_the_operator(tmp_path, shas):
     assert [o["name"] for o in copilot["opers"]] == ["塔露拉", "冻河"]
 
 
+def _tile_reused_draft(shas, answer: dict) -> dict:
+    """塔露拉（18 秒）和冻河（45 秒，格子 [2, 0]）之间漏认了一次部署：补上斯卡蒂和能天使，能天使也在 [2, 0]。"""
+    deploys = [deploy(18.0, "塔露拉", location=(1, 0)), deploy(45.0, "冻河", location=(2, 0))]
+    obs = replace(observe(deploys), missed_deploys=(missed_deploy(30.0),))
+    draft = compile_draft(obs, {"maa": shas[0], "gamedata": shas[1]}, "v6.7.0")
+    (item,) = draft["pending"]
+    item["chosen"] = "inserted"
+    item["actions"] = [
+        {"type": "Deploy", "name": "斯卡蒂", "location": [1, 1], "direction": "Left"},
+        {"type": "Deploy", "name": "能天使", "location": [2, 0], "direction": "Left"},
+    ]
+    item.update(answer)
+    draft["copilot"]["opers"] += [{"name": n, "skill": 1, "skill_usage": 0} for n in ("斯卡蒂", "能天使")]
+    return draft
+
+
+def test_inserted_operator_that_left_frees_its_tile(tmp_path, shas):
+    # 离场位置就是补上的位置（冻河之前）：排在这一项补上的动作之后，冻河可以部署到同一格；离场不写进作业
+    draft = _tile_reused_draft(shas, {"departures": [{"unit": 1, "pointer": "/actions/1"}]})
+    proc, out = finalize(tmp_path, draft)
+    assert proc.returncode == 0, proc.stdout
+    actions = json.loads(out.read_text("utf-8"))["actions"]
+    assert [a.get("name") for a in actions] == ["塔露拉", "斯卡蒂", "能天使", "冻河", None]
+
+
+@pytest.mark.parametrize(
+    ("answer", "expected"),
+    [
+        ({}, "已经被 /actions/1 之前补上的第 2 个动作（待确认项 p1） 部署的 能天使 占用"),
+        ({}, "用 departures 写明它在哪里离场"),
+        ({"departures": [{"unit": 1, "pointer": "/actions/2"}]}, "格子 [2, 0] 已经被"),
+        ({"departures": [{"unit": 0, "pointer": "/actions/1"}]}, "格子 [2, 0] 已经被"),
+        ({"departures": [{"unit": 2, "pointer": "/actions/1"}]}, "一个部署动作的下标（从 0 数），现在是 2"),
+        ({"departures": [{"unit": 1, "pointer": "/actions/0"}]}, "不能早于这一项的位置，现在是 '/actions/0'"),
+        ({"departures": [{"unit": 1, "pointer": "/actions/9"}]}, "现在是 '/actions/9'"),
+        ({"departures": {}}, "departures 必须是数组"),
+        (
+            {"chosen": "none_missing", "actions": [], "departures": [{"unit": 1, "pointer": "/actions/1"}]},
+            "还写着补上的部署的离场",
+        ),
+    ],
+    ids=[
+        *("still-there", "still-there-hint", "leaves-after-the-reuse", "another-unit-leaves"),
+        *("no-such-unit", "before-the-item", "past-the-end", "not-a-list", "nothing-inserted"),
+    ],
+)
+def test_inserted_operator_keeps_its_tile_until_it_leaves(tmp_path, shas, answer, expected):
+    proc, out = finalize(tmp_path, _tile_reused_draft(shas, answer))
+    assert proc.returncode == 5 and expected in proc.stdout, proc.stdout
+    assert not out.exists()
+
+
+def test_inserted_departure_between_two_later_actions(tmp_path, shas):
+    # 补在冻河（/actions/1）之前的能天使，到冻河部署以后、德克萨斯再用这一格之前才离场；同一位置补的动作排在离场之后
+    deploys = [
+        deploy(18.0, "塔露拉", location=(1, 0)),
+        deploy(45.0, "冻河", location=(2, 1)),
+        deploy(50.0, "德克萨斯", location=(0, 1)),
+    ]
+    obs = replace(observe(deploys), missed_deploys=(missed_deploy(30.0),))
+    draft = compile_draft(obs, {"maa": shas[0], "gamedata": shas[1]}, "v6.7.0")
+    (item,) = draft["pending"]
+    angel = {"type": "Deploy", "name": "能天使", "location": [2, 0], "direction": "Left"}
+    item.update(chosen="inserted", actions=[angel], departures=[{"unit": 0, "pointer": "/actions/2"}])
+    _add_review("p9", "/actions/2", "inserted", [{**angel, "name": "阿米娅"}])(draft)
+    draft["copilot"]["opers"] += [{"name": n, "skill": 1, "skill_usage": 0} for n in ("能天使", "阿米娅")]
+    proc, out = finalize(tmp_path, draft)
+    assert proc.returncode == 0, proc.stdout
+    names = [a.get("name") for a in json.loads(out.read_text("utf-8"))["actions"]]
+    assert names == ["塔露拉", "能天使", "冻河", "阿米娅", "德克萨斯", None]
+
+
 def test_several_review_items_at_one_position_keep_their_order(tmp_path, draft):
     _add_review("p6", "/actions/5", "inserted", [{"type": "SpeedUp"}])(draft)
     _add_review(

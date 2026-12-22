@@ -32,6 +32,13 @@ class CandidateJSON(TypedDict):
     confidence: float | None  # null 表示工具没有给出把握程度
 
 
+class AddedDepartureJSON(TypedDict):
+    """核对型待确认项里补上的部署的离场（被击倒、到时消失等，不是撤退），由人填写；定稿的格子占用检查用它。"""
+
+    unit: int  # 部署动作在这一项 actions 里的下标（从 0 数）
+    pointer: str  # 离场的位置，同 DepartureJSON
+
+
 class PendingJSON(TypedDict):
     id: str
     pointer: str  # 作业内的 JSON Pointer，按草稿里的原始位置
@@ -41,7 +48,10 @@ class PendingJSON(TypedDict):
     evidence: list[EvidenceJSON]
     chosen: Any  # 初始为 null，由人填写
     actions: NotRequired[list[Any]]  # 只有核对型有：补上的动作，写法同作业里的动作，初始为空
+    departures: NotRequired[list[AddedDepartureJSON]]  # 只有核对型可以写：补上的部署里后来离场的
     missed_deploys: NotRequired[int]  # 只有漏认了部署的核对型有：这里缺几次部署
+    # 只有漏认了部署、位置说不准的核对型有：可能的全部位置（/actions/N），按先后排，第一个就是工具写的 pointer
+    positions: NotRequired[list[str]]
 
 
 class BattleJSON(TypedDict):
