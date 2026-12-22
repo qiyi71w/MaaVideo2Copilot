@@ -5,11 +5,13 @@ import io
 import json
 import time
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
 from fake_upstream import _phases, gamedata_files, maa_files, protocol_doc
 
+from maavideo2copilot import cli
 from maavideo2copilot.analyze.identity import Identifier, symmetric_operators
 from maavideo2copilot.analyze.ocr import Text
 from maavideo2copilot.analyze.screen import PanelText
@@ -21,12 +23,15 @@ from maavideo2copilot.evaluate import (
     compare,
     evaluate,
     prepare,
+    run_analyze,
     self_triggered_skills,
     summary_lines,
 )
 from maavideo2copilot.evaluate import manifest as manifest_module
+from maavideo2copilot.evaluate import run as run_module
 from maavideo2copilot.evaluate.compare import InvalidReference, check_reference, reference_deploys
 from maavideo2copilot.evaluate.run import OutputConflict
+from maavideo2copilot.observation import SkillTrigger
 from maavideo2copilot.resources import GAMEDATA, MAA, open_resources
 from maavideo2copilot.resources import upstream as up
 
@@ -373,6 +378,40 @@ def test_failed_analyze_breaks_zero_silent_errors(tmp_path):
     assert wrong["zero_silent_errors"] is False
 
 
+def test_draft_made_with_other_resource_versions_is_a_failed_sample(tmp_path):
+    # 评估中途资源清单更新过：第二个样本的草稿用的是新版本，不能拿旧版本的比较数据给它打分。
+    other = Draft(B).data | {"resources": {**RESOURCES, "gamedata": "3" * 40}}
+    cases = [Case(sample(n), tmp_path / f"{n}.mp4", reference(A)) for n in ("same", "other")]
+    result = evaluate(cases, PROTOCOL, tmp_path, fake_analyze({"same": Draft(A).data, "other": other}), RESOURCES)
+    assert [f["id"] for f in result["failed"]] == ["other"]
+    assert result["totals"]["operator"] == {"correct": 1, "pending_hit": 0, "pending_miss": 0, "silent_error": 0}
+    assert result["silent_errors"] == 0 and result["zero_silent_errors"] is False
+    [line] = [line for line in summary_lines(result) if line.startswith("失败样本 other")]
+    assert "3" * 40 in line and "资源版本" in line
+
+
+def test_analyze_child_uses_the_versions_the_evaluation_fixed(tmp_path, monkeypatch):
+    # 资源清单在评估开始以后换成了别的提交：子进程仍用评估固定的两个提交。
+    pinned = {"maa": {"sha": "8" * 40}, "gamedata": {"sha": "9" * 40}}
+    (tmp_path / "manifest.json").write_text(json.dumps({"format": 1, "updated_at": "", "upstreams": pinned}), "utf-8")
+    monkeypatch.setenv("MV2C_CACHE_DIR", str(tmp_path))
+    used = []
+
+    def analyze(video, staging, source, res, *args):
+        used.append(res.versions)
+        raise cli.AnalysisError("只看资源版本")
+
+    monkeypatch.setattr(cli, "analyze", analyze)
+    monkeypatch.setattr(cli, "Video", lambda path: SimpleNamespace(close=lambda: None))
+    monkeypatch.setattr(
+        run_module.subprocess, "run", lambda argv, **kw: SimpleNamespace(returncode=cli.main(argv[3:]), stdout="")
+    )
+    video = tmp_path / "s1.mp4"
+    video.touch()
+    assert run_analyze(sample("s1"), video, tmp_path / "out", resources=RESOURCES) == (1, "")
+    assert used == [RESOURCES]
+
+
 @pytest.mark.parametrize("link", ["samples", "samples/s1"])
 def test_linked_sample_directory_is_refused_before_any_analyze(tmp_path, link):
     outside = tmp_path / "outside"
@@ -400,6 +439,7 @@ def write_manifest(
     corrections: list[dict[str, Any]],
     labelled: dict[str, Any] | None = None,
     stops: list[dict[str, Any]] | None = None,
+    releases: list[dict[str, Any]] | None = None,
 ) -> Path:
     # 默认的人写作业把塔露拉的朝向写成了 Left，视频里是 Up。
     labelled = labelled or reference(("塔露拉", [5, 3], "Left"))
@@ -418,6 +458,7 @@ def write_manifest(
                 "notes": "合成样本",
                 "corrections": corrections,
                 **({"skill_stops": stops} if stops is not None else {}),
+                **({"skill_releases": releases} if releases is not None else {}),
             }
         ]
     }
@@ -782,10 +823,24 @@ def results(result: dict[str, Any], kind: str) -> list[str]:
     return [p["result"] for p in result["action_positions"] if p["type"] == kind]
 
 
+def seen(draft: Draft, *releases: str, deploy: int = 0) -> Draft:
+    """给草稿第 deploy 个动作部署的单位加手动技能事件：released 确定放了，unsure 拿不准（按放了算），unused 就绪了没放。"""
+    for n, kind in enumerate(releases):
+        event = {
+            "kind": "skill",
+            "unit": f"/actions/{deploy}",
+            "trigger": "manual",
+            "released": None if kind == "unused" else 10.0 * (n + 1),
+            "unsure": kind == "unsure",
+        }
+        draft.data.setdefault("unit_events", []).append(event)
+    return draft
+
+
 @pytest.mark.parametrize(
     ("written", "skills"),
-    [(1, 3), (1, 2), ((2, 1), 1), ((2, 3), 3)],
-    ids=["好了就用-三次", "好了就用-两次", "好了就用仅一次-一次", "使用三次-三次"],
+    [((2, 1), 1), ((2, 3), 3)],
+    ids=["好了就用仅一次-一次", "使用三次-三次"],
 )
 def test_skill_actions_normalize_to_the_same_skill_usage(written, skills):
     # 人写每次就绪就放的技能动作，工具写技能用法：释放效果相同，技能动作归入技能用法，不单独计分。
@@ -829,8 +884,8 @@ def test_release_effect_counts_every_skill_action_not_just_unmatched_ones(tool, 
     (tool_usage, tool_skills), (ref_usage, ref_skills) = tool, reference
     draft = raw_draft([deploy(X, [5, 3]), *[act("Skill", name=X)] * tool_skills], {X: tool_usage})
     truth = raw_reference([deploy(X, [5, 3]), *[act("Skill", name=X)] * ref_skills], {X: ref_usage})
-    result = compare(draft.data, truth, PROTOCOL)
-    assert counts(result, "skill_usage") == {"correct": 1}
+    result = compare(seen(draft, *["released"] * 5).data, truth, PROTOCOL)
+    assert result["undetermined"] == 1 and counts(result, "skill_usage") == {}
     # 对应上的四条按目标计分，多出的一条归入技能用法
     assert counts(result, "skill_action") == {"correct": 4}
     assert sorted(results(result, "Skill")) == ["correct"] * 4 + ["normalized"]
@@ -861,9 +916,9 @@ def test_mixed_sequence_compares_by_release_effect():
         ],
         {X: 0, Y: 0},
     )
-    result = compare(draft.data, truth, PROTOCOL)
+    result = compare(seen(draft, *["released"] * 3).data, truth, PROTOCOL)
     assert counts(result, "skill_action") == {"correct": 1}
-    assert counts(result, "skill_usage") == {"correct": 2}
+    assert counts(result, "skill_usage") == {"correct": 1} and result["undetermined"] == 1
     assert results(result, "Skill") == ["correct", "normalized", "normalized"]
     # 择时之后只剩一次即时释放时应写“好了就用仅一次”：工具写成好了就用以外的次数就对不上。
     once = raw_draft(draft.data["copilot"]["actions"][:3] + [act("SkillUsage", name=X, skill_usage=2)], {X: 0, Y: 0})
@@ -884,6 +939,121 @@ def test_mixed_sequence_compares_by_release_effect():
     result = compare(draft.data, other, PROTOCOL)
     assert counts(result, "skill_usage") == {"silent_error": 1, "correct": 1}
     assert counts(result, "skill_action") == {"correct": 1, "silent_error": 2}
+
+
+RELEASED, UNSURE, UNUSED = "released", "unsure", "unused"
+
+
+@pytest.mark.parametrize("tool_every", [True, False], ids=["草稿好了就用", "人写好了就用"])
+@pytest.mark.parametrize("count", [1, 2])
+@pytest.mark.parametrize(
+    ("noted", "extra", "verified"),
+    [
+        ((0, False), [UNSURE, UNUSED], True),  # 两项都标了：不看草稿的技能事件
+        (None, [], False),  # 没标：按草稿的技能事件数
+        ((None, None), [], False),  # 看不清：同没标
+        ((None, False), [UNUSED], False),  # 放着不用标了没有，次数按草稿数
+        ((0, None), [], False),  # 次数标了，放着不用按草稿看
+        ((0, True), [], None),  # 放着不用标了有
+        ((None, True), [], None),
+        ((1, False), [], None),  # 标的次数比 N 多 1
+        (None, [RELEASED], None),  # 没标，草稿里多放了一次
+        (None, [UNSURE], None),  # 没标，有拿不准的
+        (None, [UNUSED], None),  # 没标，草稿里有就绪了没放的
+    ],
+)
+def test_every_against_a_limited_count_is_undetermined_only_when_the_battle_matches(
+    tool_every, count, noted, extra, verified
+):
+    # noted 是（标注的次数减 N，有没有放着不用）；草稿里总有 N 次确定的释放，另加 extra。
+    skills = [act("Skill", name=X)] * count
+    every, limited = ([deploy(X, [5, 3])], {X: 1}), ([deploy(X, [5, 3]), *skills], {X: 0})
+    tool, truth = (every, limited) if tool_every else (limited, every)
+    draft = seen(raw_draft(*tool), *[RELEASED] * count, *extra)
+    label = {} if noted is None else {X: (None if noted[0] is None else count + noted[0], noted[1])}
+    result = compare(draft.data, raw_reference(*truth), PROTOCOL, releases=label)
+    [row] = result["skill_usage"]
+    if verified is None:
+        assert result["undetermined"] == 0 and "verified" not in row
+        assert counts(result, "skill_usage") == {"silent_error": 1}
+        assert counts(result, "skill_action") == {"silent_error": count}
+    else:
+        assert result["undetermined"] == 1 and row["verified"] is verified
+        assert ("没核对过" in row["note"]) is not verified
+        # 既不算正确也不算静默错误；换成技能用法写的那些技能动作不另报漏掉或多出
+        assert counts(result, "skill_usage") == {} and counts(result, "skill_action") == {}
+        assert results(result, "Skill") == ["normalized"] * count
+
+
+def test_undetermined_usage_only_folds_the_releases_of_that_unit():
+    # 塔露拉的一次释放归入未定；她提前结束技能的动作、德克萨斯的技能动作照常计分。
+    draft = seen(raw_draft([deploy(X, [5, 3]), deploy(Y, [5, 5])], {X: 1, Y: 0}), RELEASED)
+    truth = raw_reference(
+        [
+            deploy(X, [5, 3]),
+            deploy(Y, [5, 5]),
+            act("Skill", name=X),
+            act("Skill", name=X),
+            act("Skill", name=Y),
+        ],
+        {X: 0, Y: 0},
+    )
+    result = compare(draft.data, truth, PROTOCOL, stops={3})
+    assert result["undetermined"] == 1
+    assert {p["reference_action"]: p["result"] for p in result["action_positions"]} == {
+        2: "normalized",
+        3: "silent_error",
+        4: "silent_error",
+    }
+
+
+def test_usage_that_deleting_an_unsure_skill_action_fixes_is_pending():
+    # 人写好了就用仅一次；草稿不自动，写了两个技能动作，第二个拿不准、带删除候选：选“删除”就和人写一致。
+    actions = [deploy(X, [5, 3]), act("Skill", name=X), act("Skill", name=X)]
+    truth = raw_reference([deploy(X, [5, 3])], {X: (2, 1)})
+    draft = seen(raw_draft(actions, {X: 0}), RELEASED, UNSURE).delete_candidate(2)
+    result = compare(draft.data, truth, PROTOCOL)
+    assert counts(result, "skill_usage") == {"pending_hit": 1}
+    assert counts(result, "skill_action") == {"pending_hit": 1}  # 要删的那一个；留下的归入技能用法
+    assert results(result, "Skill") == ["normalized", "pending_hit"]
+    # 没有删除候选，或者删掉也对不上时，仍是静默错误。
+    fixed = compare(seen(raw_draft(actions, {X: 0}), RELEASED, RELEASED).data, truth, PROTOCOL)
+    assert counts(fixed, "skill_usage") == {"silent_error": 1}
+    thrice = compare(draft.data, raw_reference([deploy(X, [5, 3])], {X: (2, 3)}), PROTOCOL)
+    assert counts(thrice, "skill_usage") == {"silent_error": 1}
+
+
+def test_release_labels_reach_the_result_and_the_summary_lists_undetermined(tmp_path):
+    labelled = raw_reference([deploy(X, [5, 3])], {X: 1})
+    note = {"operator": X, "releases": 1, "unused": False, "reason": "30 秒放了一次，之后没再就绪"}
+    cases = prepare(write_manifest(tmp_path, [], labelled, releases=[note]), tmp_path / "videos", PROTOCOL)
+    draft = raw_draft([deploy(X, [5, 3])], {X: (2, 1)}).data
+    result = evaluate(cases, PROTOCOL, tmp_path / "out", fake_analyze({"s1": draft}), RESOURCES)
+    assert result["samples"][0]["skill_releases"] == [note]
+    assert result["undetermined"] == 1
+    assert result["silent_errors"] == 0 and result["zero_silent_errors"] is True
+    lines = summary_lines(result)
+    assert any("未定" in line and "1 个" in line for line in lines)
+    assert any(line.startswith(f"  s1 {X}：") and "清单标注" in line for line in lines)
+
+
+@pytest.mark.parametrize(
+    ("change", "message"),
+    [
+        ({"operator": Y}, Y),  # 没有部署的干员
+        ({"releases": -1}, "releases"),
+        ({"releases": True}, "releases"),
+        ({"unused": "没有"}, "unused"),
+        ({"unused": ...}, "null"),  # 少写一项：看不清也要写 null
+        ({"reason": ""}, "reason"),
+    ],
+)
+def test_wrong_release_label_is_rejected_before_running(tmp_path, change, message):
+    note = {"operator": X, "releases": 1, "unused": False, "reason": "画面"} | change
+    note = {k: v for k, v in note.items() if v is not ...}
+    path = write_manifest(tmp_path, [], raw_reference([deploy(X, [5, 3])], {X: 1}), releases=[note])
+    with pytest.raises(ManifestError, match=message):
+        prepare(path, tmp_path / "videos", PROTOCOL)
 
 
 def test_skill_usage_listed_as_an_item_counts_as_pending():
@@ -1355,6 +1525,13 @@ def test_self_triggered_skills_are_read_from_the_skill_type(trigger_res):
     copilot = reference(("三种技能", [4, 4], "Up"), ("两种形态", [3, 3], "Up"), ("新干员", [2, 2], "Up"))
     # 自动和被动都算；同名形态里有一个是手动的那一位不算。
     assert self_triggered_skills(trigger_res, copilot) == {"三种技能": {2, 3}, "两种形态": {2}}
+
+
+def test_self_triggered_skills_only_need_the_public_trigger():
+    # 只有资源层的公开查询，没有内部的技能表。
+    skills = [SimpleNamespace(trigger=t) for t in (SkillTrigger.MANUAL, SkillTrigger.AUTO, SkillTrigger.PASSIVE)]
+    res = SimpleNamespace(operators=lambda name: [SimpleNamespace(char_id=name)], skills=lambda char_id: skills)
+    assert self_triggered_skills(res, reference(A)) == {"塔露拉": {2, 3}}
 
 
 MOVED = "凯尔希·思衡托"

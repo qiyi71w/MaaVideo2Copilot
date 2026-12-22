@@ -90,6 +90,7 @@ class UnitEventJSON(TypedDict):
     released: float | None  # 释放时刻
     trigger: str | None  # 技能的触发方式："manual" 手动、"auto" 自动；点选为 null
     gives_cost: bool | None  # 技能会不会直接给部署费用；不知道时为 null
+    unsure: bool | None  # 技能：看不出放没放、要核对的为 true，其余为 false；点选为 null
     message: str
     evidence: list[EvidenceJSON]
 

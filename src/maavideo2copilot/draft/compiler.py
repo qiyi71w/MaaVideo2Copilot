@@ -567,7 +567,7 @@ def compile_draft(
         sure = sum(e.released is not None and not e.unsure for e in manual)
         possible = range(sure, sure + (2 if unread else sum(e.unsure for e in manual)) + 1)
         written = usage_for(released)
-        # 各种可能写出来在执行上都一样（draft.usage.same_release，评估按同一套归一比较）时，没有要问的
+        # 各种可能写出来在执行上都一样（draft.usage.same_release）时，没有要问的
         alike = all(same_release(release_effect(*usage_for(n)), release_effect(*written)) for n in possible)
         # 几技能已定、这个技能是自动触发或被动的：MAA 不用去点它，技能用法写 0，看不看得到就绪标记都不影响
         triggers = {s.number: s.trigger for s in event.skills}
@@ -1472,6 +1472,7 @@ def _unit_events(
             "released": None,
             "trigger": None,
             "gives_cost": None,
+            "unsure": None,
             "message": STOP_RETREAT_EVENT if k in merged else "点开了这名场上单位，没有放技能",
             "evidence": _evidence(merged[k].evidence if k in merged else s.evidence),
         }
@@ -1490,6 +1491,7 @@ def _unit_events(
             "released": e.released,
             "trigger": e.trigger.value,
             "gives_cost": e.gives_cost,
+            "unsure": e.unsure,
             "message": _skill_message(e),
             "evidence": _evidence(e.evidence),
         }
