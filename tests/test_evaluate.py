@@ -2094,6 +2094,17 @@ def test_pending_release_is_counted_for_the_operator_it_is_matched_as():
     assert silent(result) == {"skill_action": 1}
 
 
+def test_a_unit_leaves_only_once_among_unverifiable_retreats():
+    # 三次看不清的撤退，场上只有两名干员。草稿撤了三次，中间一次的目标待确认（塔露拉或德克萨斯）：总有一次是多的。
+    deploys = [deploy(X, [5, 3]), deploy(Y, [5, 5])]
+    first, second = act("Retreat", name=X), act("Retreat", name=Y)
+    truth = raw_reference([*deploys, first, second, second], {X: 0, Y: 0})
+    draft = raw_draft([*deploys, first, first, second], {X: 0, Y: 0})
+    draft.field("/actions/3/name", X, Y)
+    result = blind(draft, truth, "/actions/2/location", "/actions/3/location", "/actions/4/name")
+    assert silent(result) == {"retreat": 1}
+
+
 DEVICE, NEAR, FAR = "某装置", [5, 3], [5, 5]
 
 

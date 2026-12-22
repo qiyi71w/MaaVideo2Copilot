@@ -1104,7 +1104,9 @@ def _walk(
                 attach = (following, len(acts[following]))
         if kind == RETREAT and blind:
             suspects = [e for e in field if blind == 2 or (e is entry if tiles else e[0].label in labels)]
-            if suspects or blind == 2:
+            # 写着的名字或格子上没有认得出的单位：场上有名字或格子不知道的单位时可能是它们，不然是这段历史里已经离场了
+            unknown = any(e[0].name is None or e[1] is None for e in field) or not left
+            if suspects or blind == 2 or not unknown:
                 unsure[len(acts[RETREAT])] = suspects
         acts[kind].append(
             _Act(
@@ -1160,16 +1162,23 @@ def _same_target(tool: _Act, ref: _Act) -> bool:
     return bool(tiles & tool.tiles)
 
 
+def _departed(tool: _Act, ref: _Act) -> set[tuple[Any, ...]]:
+    """草稿的撤退算作人写作业里参照无法核对的撤退（left 不是 None）时，撤下的可能是哪些单位：那时可能撤下的，或者写着的一样、
+    没有部署过的。"""
+    written = ref.tiles or ref.names
+    return {
+        key
+        for key in tool.present
+        if key in ref.left or None in ref.left and key[0] != "pair" and (ref.blind == 2 or key[1:] in written)
+    }
+
+
 def _hits(tool: _Act, ref: _Act) -> bool:
     """草稿动作的目标（写下的值或候选）里有人写作业的目标。人写作业的目标参照无法核对时：还写着名字的，要是这个名字的单位；
     还写着格子的，要是那时在这一格上的单位，有一边认不出这一格上是谁时格子相同就行；两项都没有时任何目标都算。撤退要是那时
     可能撤下的单位（left），或者写着的一样、没有部署过的单位。"""
     if ref.left is not None:
-        strangers = [key[1:] for key in tool.present if key[0] != "pair"]
-        written = ref.names | ref.tiles
-        return bool(
-            tool.present & ref.left or None in ref.left and any(ref.blind == 2 or who in written for who in strangers)
-        )
+        return bool(_departed(tool, ref))
     if ref.blind == 2:
         return True
     if ref.blind and not ref.tiles:
@@ -1670,7 +1679,9 @@ class _Allocator:
                         clear = self.ref[BULLET_TIME][bullet]
                         results = [_same_target(a, clear) and _paired_result(a, clear) for a in self.tool[BULLET_TIME]]
                         same = self._miss(clear.index), tuple(results)
-                    who = None if mark.blind == 2 else (mark.names, mark.keys)
+                    who: Any = None if mark.blind == 2 else (mark.names, mark.keys)
+                    if mark.left is not None:
+                        who = tuple(frozenset(_departed(self.tool[kind][i], mark)) for i in sorted(takers))
                     kinds[number, takers, owners, same, bisect(switches, mark.index), who].append(k)
         for k, mark in enumerate(self.ref[BULLET_TIME]):
             if mark.blind:
@@ -1740,8 +1751,8 @@ class _Allocator:
         return _with(cost, (), ("clear", number, i, j), bullets)
 
     def _take(self, number: int, i: int, subject: tuple[Any, ...]) -> list[Step]:
-        """草稿的动作算作一个标注。放技能时算 subject 的一次释放，所以草稿的动作和标注都要可能是它的：目标列为待确认项的动作
-        归到别的对象的格里时，也只能用那个对象的标注。"""
+        """草稿的动作算作一个标注。放技能时算 subject 的一次释放，撤退时算 subject 离场，所以草稿的动作和标注都要可能是它的：
+        目标列为待确认项的动作归到别的对象的格里时，也只能用那个对象的标注。"""
         steps, kind = [], GROUPS[number]
         act = self.tool[kind][i]
         if number == RELEASE and subject not in ({self._owner(key) for key in act.keys} or {act.subject}):
@@ -1751,6 +1762,8 @@ class _Allocator:
                 mark = self.ref[kind][self.stock[slot][0]]
                 unknown = bool(mark.tiles) and mark.top[0] == "tile"  # 认不出这一格上是谁，格子相同就行（_hits）
                 if number == RELEASE and not unknown and not self._may_own(subject, mark):
+                    continue
+                if mark.left is not None and subject not in map(self._owner, _departed(act, mark)):
                     continue
                 near = any(self.ref[kind][k].anchor == self.tool[kind][i].anchor for k in self.stock[slot])
                 bullet = self.before[1].get((kind, self.stock[slot][0]))
@@ -1790,8 +1803,8 @@ class _Allocator:
         return steps
 
     def _spend(self, into: Ways, ways: Ways, steps: list[Step], room: int | None = None, cover: int = 0) -> None:
-        """在 ways 的每一种之后再走一步，记进 into。room 是标注和归入技能用法的草稿技能动作合计的上限（None 不限），cover 是
-        归入技能用法的人写作业技能动作的上限。"""
+        """在 ways 的每一种之后再走一步，记进 into。room 是放技能（或者撤退）的标注和归入技能用法的草稿技能动作合计的上限（None
+        不限），cover 是归入技能用法的人写作业技能动作的上限。"""
         for used, (cost, chosen) in ways.items():
             for more, slots, decided in steps:
                 now = used
@@ -1801,7 +1814,8 @@ class _Allocator:
                         counts[slot] += 1
                     if any(n > len(marks) for n, marks in zip(counts, self.stock)) or counts[self.cover] > cover:
                         continue
-                    released = counts[self.free] + sum(n for n, kind in zip(counts, self.kinds) if kind[0] == RELEASE)
+                    marks = sum(n for n, kind in zip(counts, self.kinds) if kind[0] != BULLET_TIME)
+                    released = counts[self.free] + marks
                     if room is not None and released > room:
                         continue
                     now = tuple(counts)
@@ -1863,6 +1877,12 @@ class _Allocator:
         usage = self.usages.get(subject) if number == RELEASE else None
         noted = self.releases.get(subject[1]) if number == RELEASE and subject[0] == "op" else None
         limit = None if noted is None else noted[0]
+        if GROUPS[number] == RETREAT:
+            # 一个单位只离场一次：看得清的撤退撤下的，不会又被看不清的那次撤下；草稿的几个动作可能撤的是同一个时也只算一次
+            keys = [key for i in tool for key in self.tool[RETREAT][i].keys if self._owner(key) == subject]
+            units = {key for key in keys if key[0] == "pair"} - {self.ref[RETREAT][j].top for j in ref}
+            room = len(units) + sum(key[0] != "pair" for key in keys)
+            return self._trim(self._aligned(number, subject, tool, ref, (None, None), (room, 0)))
         if usage is None or usage.why:
             room = None if limit is None else max(0, limit - len(ref))
             if usage is None:
