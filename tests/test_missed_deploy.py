@@ -62,6 +62,16 @@ def test_brief_misread_is_not_a_decrease(misread):
         assert check_deploys(values, []).missed == 0
 
 
+def test_brief_misread_at_the_very_end_is_not_a_decrease_but_a_lasting_one_is():
+    # 对局长短不同，最后一帧离上一次取值的远近也不同
+    for frames in range(20, 26):
+        steady = [(round(10.0 + 0.2 * k, 3), 8) for k in range(frames)]
+        end = steady[-1][0]
+        tail = [(round(end + 0.2 * k, 3), 7) for k in range(1, 6)]
+        assert check_deploys(steady + tail[:2], []).missed == 0, frames
+        assert check_deploys(steady + tail, []).missed == 1, frames
+
+
 def test_unreadable_stretch_is_bridged_by_the_readings_around_it():
     values = reads((20.0, 8), (26.0, None), (40.0, 7))
     assert gaps(check_deploys(values, [])) == [(8, 7, 1)]
@@ -90,6 +100,14 @@ def test_one_deploy_explains_only_one_decrease_and_only_nearby():
     values = reads((20.0, 8), (40.0, 7))
     for t, missed in ((16.5, 1), (18.0, 0), (20.6, 0), (21.6, 1)):
         assert check_deploys(values, [deploy(t, "塔露拉")]).missed == missed, t
+
+
+@pytest.mark.parametrize("a", [2.4, 10.4, 33.2, 40.0, 64.4, 101.2])
+def test_deploy_exactly_on_the_edge_of_the_window_explains_the_decrease(a):
+    # 最后一次读到 8 在 a 秒，第一次读到 7 在 a + 0.4 秒；窗口是 a − 2.5 到 a + 1.2 秒，两端都算
+    values = [(round(a + 0.4 * k, 3), 8 if k <= 0 else 7) for k in range(-3, 4)]
+    for offset, missed in ((-2.501, 1), (-2.5, 0), (1.2, 0), (1.201, 1)):
+        assert check_deploys(values, [deploy(round(a + offset, 3), "塔露拉")]).missed == missed, offset
 
 
 UNSURE = (Candidate(UnitKind.DEVICE, 0.6), Candidate(UnitKind.OPERATOR, 0.4))

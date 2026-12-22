@@ -12,6 +12,7 @@ from maavideo2copilot.observation import DeployEvent, UnitKind
 # 相邻两次取值最多隔这么久（视频秒）。连续两次读到同一个数才算稳定，取得太密时一次误读会占满连续两次
 _STEP = 0.5
 _BEFORE, _AFTER = 2.5, 0.8  # 部署时刻最多比减少前最后一次读数早、比减少后第一次读数晚这么久（视频秒）
+_ROUNDING = 1e-6  # 视频时间取到毫秒，相加减的浮点误差远小于它：比较时放宽这么多，恰好在界线上的算在内
 
 
 @dataclass(frozen=True)
@@ -55,7 +56,8 @@ def check_deploys(reads: Iterable[tuple[float, int | None]], deployments: Sequen
     matched, gaps = 0, []
     for d in _decreases(_spaced(reads)):
         count = d.before - d.after
-        used = [t for t in free if d.start - _BEFORE <= t <= d.end + _AFTER][:count]
+        low, high = d.start - _BEFORE - _ROUNDING, d.end + _AFTER + _ROUNDING
+        used = [t for t in free if low <= t <= high][:count]
         for t in used:
             free.remove(t)
         matched += len(used)
@@ -72,15 +74,24 @@ def _device(event: DeployEvent) -> bool:
 
 
 def _spaced(reads: Iterable[tuple[float, int | None]]) -> Iterable[tuple[float, int | None]]:
-    """从扫描读数里取值：每次取离上一次取的不超过 _STEP 秒的最后一个；扫描帧之间隔得更久时取下一个。"""
+    """从扫描读数里取值：每次取离上一次取的不超过 _STEP 秒的最后一个；扫描帧之间隔得更久时取下一个。片尾剩下的一帧按
+    同样的疏密取：再隔一帧仍不超过 _STEP 秒的，离上一次取的太近，不取。"""
     taken: float | None = None
     waiting: tuple[float, int | None] | None = None
+    interval = 0.0  # 最近两张扫描帧的间隔
+
+    def due(following: float) -> bool:
+        """下一帧在 following 时，手上这一帧该不该取。"""
+        return taken is None or following > taken + _STEP + _ROUNDING
+
     for read in reads:
-        if waiting is not None and (taken is None or read[0] > taken + _STEP + 1e-6):
-            yield waiting
-            taken = waiting[0]
+        if waiting is not None:
+            interval = read[0] - waiting[0]
+            if due(read[0]):
+                yield waiting
+                taken = waiting[0]
         waiting = read
-    if waiting is not None:
+    if waiting is not None and due(waiting[0] + interval):
         yield waiting
 
 
