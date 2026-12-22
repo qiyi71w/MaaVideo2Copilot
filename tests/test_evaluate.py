@@ -2105,6 +2105,18 @@ def test_a_unit_leaves_only_once_among_unverifiable_retreats():
     assert silent(result) == {"retreat": 1}
 
 
+def test_marks_across_many_usage_actions_are_counted_without_reaching_the_limit():
+    # 装置的技能用法改了六次，每次后面有三次看不清的释放：都是有限次数，合计才有影响，不用逐段试。草稿多放的一次照常报出来。
+    usage, skill = act("SkillUsage", name="某装置", skill_usage=2, skill_times=1), act("Skill", name="某装置")
+    actions = [deploy("某装置", [5, 3]), *[usage, skill, skill, skill] * 6]
+    marks = [f"/actions/{i}/location" for i, action in enumerate(actions) if action["type"] == "Skill"]
+    truth = raw_reference(actions, {})
+    assert silent(blind(raw_draft(actions, {}, kinds={0: "device"}), truth, *marks)) == {}
+    result = blind(raw_draft([*actions, skill], {}, kinds={0: "device"}), truth, *marks)
+    assert silent(result) == {"skill_action": 1}
+    assert not any("可能多报" in p.get("note", "") for p in result["action_positions"])
+
+
 DEVICE, NEAR, FAR = "某装置", [5, 3], [5, 5]
 
 

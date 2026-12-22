@@ -898,16 +898,21 @@ class _Act:
 
 class _History:
     """人写作业里参照无法核对的撤退各撤了谁的一种说法。只在后面看得清的动作指的是谁要看它撤了谁时才分开说（_walk）：plan 是
-    依次选的第几种，没有写到的选第一种（那时要认的单位还在场）；capped 是说法太多、没有试完。"""
+    依次选的第几种，没有写到的选第一种；第一种是那时要认的单位还在场，guided 时先照草稿的样子，草稿那时已经撤下它就先选撤下。
+    capped 是说法太多、没有试完。"""
 
-    def __init__(self, plan: list[int], capped: bool = False) -> None:
-        self.plan, self.capped = plan, capped
+    def __init__(self, plan: Collection[int] = (), guided: bool = False, capped: bool = False) -> None:
+        self.plan, self.guided, self.capped = list(plan), guided, capped
+        self.departures: dict[Any, int] = {}  # 草稿在第几个动作撤下了哪些单位
         self.sizes: list[int] = []  # 走一遍时依次有几种可选
         self.valid = True  # 看得清的动作都说得通
+        self.work = 0  # 比较这一种说法走了多少步
 
-    def choose(self, size: int) -> int:
+    def choose(self, size: int, unit: tuple[Any, ...], index: int) -> int:
+        """第 index 个动作要认的单位 unit：0 是还在场，其他是哪一次撤退撤下的。"""
         self.sizes.append(size)
-        return self.plan[len(self.sizes) - 1] if len(self.sizes) <= len(self.plan) else 0
+        chosen = self.plan[len(self.sizes) - 1] if len(self.sizes) <= len(self.plan) else 0
+        return (chosen + 1) % size if self.departures.get(unit, index) < index else chosen
 
     def following(self) -> list[int] | None:
         """走完以后，下一种说法；没有时返回 None。"""
@@ -1004,7 +1009,7 @@ def _walk(
         for k, entries in unsure.items():
             unsure[k] = [e for e in entries if e is not entry]
 
-    def settle(role: Any, name: Any, location: Any) -> None:
+    def settle(index: int, role: Any, name: Any, location: Any) -> None:
         """看得清的动作的目标可能已经撤下时，按 history 定下来。写着的一样、前面都没有子弹时间的几次撤退里，算可能撤下的单位最少的
         一次就行：另外几次撤下的可以是它能撤的任何一个。"""
         while (unit := _resolve(field, units, operators, role, name, location)[1]) is not None:
@@ -1023,7 +1028,7 @@ def _walk(
             rest = [e for e in field if e is not entry]
             if not suspects or _resolve(rest, units, operators, role, name, location)[1] is None:
                 return
-            chosen = history.choose(1 + len(suspects))
+            chosen = history.choose(1 + len(suspects), unit.key, index)
             if not chosen:
                 return
             k = suspects[chosen - 1]
@@ -1064,7 +1069,7 @@ def _walk(
 
         clear = kind == SKILL_USAGE or not blind
         if clear or is_location(targets[0]):
-            settle(role, names[0], targets[0])
+            settle(i, role, names[0], targets[0])
         top, unit = resolve(names[0], targets[0])
         entry = next((e for e in field if e[0] is unit), None)
         if clear and entry is not None:
@@ -1438,6 +1443,12 @@ class _Usage:
     def pending(self) -> bool:
         return any(p.pending for _, p in self.tool_phases)
 
+    def adds(self, index: int) -> bool:
+        """人写作业在第 index 个动作的位置多放一次，释放效果会不会变（_segments）。有限次数的段和后面的段相加，好了就用、自动判断的
+        段里不再增加，所以从那里开始都是有限次数时才会变。"""
+        later = self.ref_phases[max(0, bisect([pos for pos, _ in self.ref_phases], index) - 1) :]
+        return not self.why and all(is_int(release_effect(*p.value)) for _, p in later)
+
     def verdict(self, skills: list[_Act], ids: list[int], full: list[int], matched: Collection[int]) -> _Verdict:
         """草稿的释放和人写作业比较。skills 是草稿的全部技能动作，ids 是其中算作这个对象的释放的（序号），full 是人写作业里这个
         对象的技能动作的下标，matched 是已经对应上的草稿技能动作的下标。释放效果不同时只比较两边的设定；设定也不同时，再看选
@@ -1598,6 +1609,7 @@ _COSTS = {CORRECT: NOTHING, UNDETERMINED: ASKED, PENDING_HIT: ASKED, PENDING_MIS
 GROUPS = (SKILL, SKILL, RETREAT)  # 动作分三组对应：放技能（RELEASE）、提前结束技能、撤退
 RELEASE = 0
 HISTORY_LIMIT = 64  # 最多试多少种撤退的说法，见 _best_history
+WORK_LIMIT = 1_000_000  # 合计走多少步（_Allocator.work）以后，就不再试别的归法和说法
 HOME_LIMIT = 256  # 最多试多少种归法，见 _Allocator._homes
 WAY_LIMIT = 256  # 每一步最多留多少种分法，见 _Allocator._trim
 
@@ -1664,7 +1676,6 @@ class _Allocator:
             {a.attach: k for k, a in enumerate(side[BULLET_TIME]) if a.attach is not None and not a.blind}
             for side in acts
         ]
-        switches = [a.index for a in self.ref[SKILL_USAGE]]
         kinds: dict[tuple[Any, ...], list[int]] = defaultdict(list)
         for number, (tool_ids, ref_ids) in enumerate(members):
             kind = GROUPS[number]
@@ -1682,7 +1693,8 @@ class _Allocator:
                     who: Any = None if mark.blind == 2 else (mark.names, mark.keys)
                     if mark.left is not None:
                         who = tuple(frozenset(_departed(self.tool[kind][i], mark)) for i in sorted(takers))
-                    kinds[number, takers, owners, same, bisect(switches, mark.index), who].append(k)
+                    adds = frozenset(s for s, usage in usages.items() if number == RELEASE and usage.adds(mark.index))
+                    kinds[number, takers, owners, same, adds, who].append(k)
         for k, mark in enumerate(self.ref[BULLET_TIME]):
             if mark.blind:
                 takers = frozenset(i for i, a in enumerate(self.tool[BULLET_TIME]) if _hits(a, mark))
@@ -1693,6 +1705,7 @@ class _Allocator:
         self.empty = (0,) * (len(kinds) + 2)
         self.marked = bool(kinds) or any(usage.why for usage in usages.values())
         self.capped = False
+        self.work = 0
 
     def _trim(self, ways: Ways) -> Ways:
         """去掉用的名额不比别的分法少、代价也不比它小的分法。还是太多时留代价最小的，另留用名额最少的一种，后面总有得用。"""
@@ -1805,6 +1818,7 @@ class _Allocator:
     def _spend(self, into: Ways, ways: Ways, steps: list[Step], room: int | None = None, cover: int = 0) -> None:
         """在 ways 的每一种之后再走一步，记进 into。room 是放技能（或者撤退）的标注和归入技能用法的草稿技能动作合计的上限（None
         不限），cover 是归入技能用法的人写作业技能动作的上限。"""
+        self.work += len(ways) * len(steps)
         for used, (cost, chosen) in ways.items():
             for more, slots, decided in steps:
                 now = used
@@ -1906,8 +1920,8 @@ class _Allocator:
         slots: list[int],
         limit: int | None,
     ) -> Ways:
-        """技能用法要比较的对象的释放：逐一试算几个标注给它（按标注落在它的哪一段技能用法里分开数），按它的释放效果判断技能用法，
-        再对应技能动作。"""
+        """技能用法要比较的对象的释放：逐一试算几个标注给它（只数会改变它的释放效果的，见 _Usage.adds），按它的释放效果判断技能
+        用法，再对应技能动作。"""
         skills = self.tool[SKILL]
         full = [self.ref[SKILL][j].index for j in ref]
         total = _effect(usage.ref_phases, full)[0]
@@ -1924,21 +1938,13 @@ class _Allocator:
         most = max(len(tool), most + len(ids) - len(ref))
         most = most if room is None else min(most, room)
         matched = {skills[i].index for i, _ in self.matched[SKILL]}
-        places = sorted({self.kinds[slot][4] for slot in slots})
-        inside = [[slot for slot in slots if self.kinds[slot][4] == place] for place in places]
-        indexes = [[self.ref[SKILL][k].index for slot in group for k in self.stock[slot]] for group in inside]
-        hide: list[Step] = [(NOTHING, (slot,), ()) for slot in slots if subject in self.kinds[slot][2]]
-
-        def split(used: tuple[int, ...]) -> tuple[int, ...]:
-            return tuple(sum(used[slot] for slot in group) for group in inside)
-
+        counting = [slot for slot in slots if subject in self.kinds[slot][4]]
+        indexes = [self.ref[SKILL][k].index for slot in counting for k in self.stock[slot]]
+        hide: list[Step] = [(NOTHING, (slot,), ()) for slot in counting if subject in self.kinds[slot][2]]
         aligned: dict[Any, Ways] = {}
         ways: Ways = {}
-        for counts in product(*(range(min(len(group), most) + 1) for group in indexes)):
-            if sum(counts) > most:
-                continue
-            marks = [index for group, n in zip(indexes, counts) for index in group[:n]]
-            verdict = usage.verdict(skills, ids, full + marks, matched)
+        for count in range(min(len(indexes), most) + 1):
+            verdict = usage.verdict(skills, ids, full + indexes[:count], matched)
             gone = [i for i in tool if skills[i].index in verdict.deleted]
             key = verdict.absorbed, tuple(gone)
             if key not in aligned:
@@ -1953,11 +1959,11 @@ class _Allocator:
             while level:
                 deeper: Ways = {}
                 for used, (cost, chosen) in level.items():
-                    taken = split(used)
-                    if taken == counts:
-                        decided = "verdict", subject, verdict, sum(counts)
+                    taken = sum(used[slot] for slot in counting)
+                    if taken == count:
+                        decided = "verdict", subject, verdict, sum(used[slot] for slot in slots)
                         _keep(ways, used, _sum(cost, _COSTS[verdict.result]), (*chosen, decided))
-                    elif verdict.absorbed and all(map(int.__le__, taken, counts)):
+                    elif verdict.absorbed and taken < count:
                         # 释放相同时，算给它的标注可以不对应草稿的技能动作：包含在草稿的技能用法里
                         self._spend(deeper, {used: (cost, chosen)}, hide, room)
                 level = deeper if len(deeper) <= WAY_LIMIT else self._trim(deeper)
@@ -2013,8 +2019,10 @@ class _Allocator:
         bullets = self._loose_bullets()
         found: dict[Any, Ways] = {}
         best = clear = None
-        ways = product(*homes.values())
-        for choice in islice(ways, HOME_LIMIT):
+        for tried, choice in enumerate(product(*homes.values())):
+            if tried == HOME_LIMIT or best is not None and self.work > WORK_LIMIT:
+                self.capped = True
+                break
             cells: dict[tuple[int, tuple[Any, ...]], tuple[list[int], list[int]]] = {
                 (RELEASE, subject): ([], []) for subject in self.usages
             }
@@ -2036,7 +2044,7 @@ class _Allocator:
             if best is None or cost < best[0]:
                 releases = {subject: ref for (number, subject), (_, ref) in cells.items() if number == RELEASE}
                 best = cost, chosen, releases
-        return self._plan(*best[1:], capped=self.capped or next(ways, None) is not None)
+        return self._plan(*best[1:])
 
     def _combined(self, options: list[Ways]) -> tuple[Cost, tuple[Decision, ...]]:
         """各格合起来代价最少的一种。后面的格都用不上的名额不用再记。"""
@@ -2044,6 +2052,7 @@ class _Allocator:
         total: Ways = {self.empty: (NOTHING, ())}
         for n, ways in enumerate(options):
             after: Ways = {}
+            self.work += len(total) * len(ways)
             for used, (cost, chosen) in total.items():
                 for more, (extra, decided) in ways.items():
                     counts = tuple(map(int.__add__, used, more))
@@ -2053,9 +2062,9 @@ class _Allocator:
             total = self._trim(after)
         return min(total.values(), key=lambda way: way[0])
 
-    def _plan(self, chosen: tuple[Decision, ...], releases: dict[tuple[Any, ...], list[int]], capped: bool) -> _Plan:
+    def _plan(self, chosen: tuple[Decision, ...], releases: dict[tuple[Any, ...], list[int]]) -> _Plan:
         marks: dict[str, list[tuple[int, int]]] = {SKILL: [], RETREAT: [], BULLET_TIME: []}
-        plan = _Plan({SKILL: [], RETREAT: []}, marks, {}, set(), {}, releases, capped)
+        plan = _Plan({SKILL: [], RETREAT: []}, marks, {}, set(), {}, releases, self.capped)
         takers: dict[tuple[str, int], list[int]] = defaultdict(list)
         for name, *rest in filter(None, chosen):
             if name == "clear":
@@ -2145,16 +2154,17 @@ def _best_history(
         result = compare_history(history, found)
         return cost(found[0]), history, found, result
 
-    best = attempt(_History([]))  # 要认的单位都还在场，总是说得通
-    plan, tried = best[1].following(), 1
+    best = attempt(_History())  # 要认的单位都还在场，总是说得通
+    plan: list[int] | None = [] if best[1].sizes else None
+    tried, work = 1, best[1].work
     while plan is not None and best[0] > cost(totals[0]):
-        if tried == HISTORY_LIMIT:
-            best = attempt(_History(best[1].plan, capped=True))
+        if tried == HISTORY_LIMIT or work > WORK_LIMIT:
+            best = attempt(_History(best[1].plan, best[1].guided, capped=True))
             break
-        found = attempt(_History(plan))
+        found = attempt(_History(plan, guided=True))
         if found[3] is not None and found[0] < best[0]:
             best = found
-        plan, tried = found[1].following(), tried + 1
+        plan, tried, work = found[1].following(), tried + 1, work + found[1].work
     for total, part in zip(totals, best[2]):
         total.update(part)
     return best[3]
@@ -2234,8 +2244,10 @@ def _compare_actions(
         ref_units.append(_Unit(*who, ("pair", j) if j in tool_pair.values() else alone, who))
     tool_operators = {o.get("name") for o in copilot["opers"]}
     tool_acts, tool_other = _walk(
-        tool_actions, protocol, units, tool_operators, tool_units, tool_options, _deletable(draft), _History([])
+        tool_actions, protocol, units, tool_operators, tool_units, tool_options, _deletable(draft), _History()
     )
+    if history.guided:
+        history.departures = {act.top: act.index for act in tool_acts[RETREAT]}
     ref_acts, ref_other = _walk(
         ref_actions, protocol, units, operator_entries(reference), ref_units, ref_options, (), history, unverifiable
     )
@@ -2293,7 +2305,7 @@ def _compare_actions(
         tool_pair,
         marked,
     )
-    plan = _Allocator(
+    allocator = _Allocator(
         (tool_acts, ref_acts),
         members,
         {kind: ordered[kind] + moved[kind] for kind in (SKILL, RETREAT)},
@@ -2304,8 +2316,9 @@ def _compare_actions(
         follows,
         removed | {tool[i].action for i in alignment.extra if tool[i].deletable},
         lambda index: checked(index, placed),
-    ).solve()
-    plan = replace(plan, capped=plan.capped or history.capped)
+    )
+    plan = allocator.solve()
+    plan, history.work = replace(plan, capped=plan.capped or history.capped), allocator.work
     for kind in (SKILL, RETREAT):
         chosen = set(plan.clear[kind])
         if not chosen <= set(ordered[kind] + moved[kind]):
