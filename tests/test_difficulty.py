@@ -1,4 +1,5 @@
-"""没拍到开战前画面时难度候选的先后：卡片费用和游戏数据（潜能减费、突袭词条）的比较。"""
+"""难度的两种读数：单关文件里普通、突袭的目标生命；没拍到开战前画面时候选的先后，也就是卡片费用和游戏数据（潜能减费、
+突袭词条）的比较。各种依据的先后在 test_stage_variants.py 里走完整的 analyze 路径测。"""
 
 from dataclasses import replace
 
@@ -8,7 +9,7 @@ from test_draft_compiler import cands, deploy
 from maavideo2copilot.analyze.difficulty import card_costs, rank_difficulties
 from maavideo2copilot.observation import CardRead, Difficulty, Evidence, UnitKind
 from maavideo2copilot.resources import CostOptions, Operator, StageLevel
-from maavideo2copilot.resources.data import char_cost_runes, potential_cost_cut
+from maavideo2copilot.resources.data import char_cost_runes, life_points, potential_cost_cut
 
 OPTIONS = CostOptions(10, 99, 1.0)
 TALULAH = Operator("char_4247_oxi", "塔露拉", "MELEE", "WARRIOR", ())
@@ -138,3 +139,25 @@ def test_only_known_operator_cards_are_compared():
     assert card_costs(FakeResources(), level(), [unread, summon, unknown]) == []
     uncertain = {"runes": [rune("char_cost_mul", "FOUR_STAR", professions="UNKNOWN")]}
     assert card_costs(FakeResources(), level(uncertain), [dragged(38.2, "塔露拉", 46)]) == []
+
+
+def life_rune(key, mask, value):
+    return {"key": key, "difficultyMask": mask, "blackboard": [{"key": "value", "value": value, "valueStr": None}]}
+
+
+@pytest.mark.parametrize(
+    ("runes", "normal", "raid"),
+    [
+        ([], 3, 3),
+        ([life_rune("global_lifepoint", "FOUR_STAR", 1.0)], 3, 1),
+        ([life_rune("gbuff_lifepoint", "FOUR_STAR", 1.0)], 3, 1),
+        ([life_rune("global_lifepoint", "NORMAL", 5.0)], 5, 3),
+        ([life_rune("global_lifepoint", "ALL", 2.0), life_rune("gbuff_lifepoint", "FOUR_STAR", 1.0)], 2, 1),
+        ([life_rune("global_lifepoint", "SIX_STAR", 1.0)], None, None),
+        ([life_rune("enemy_attribute_mul", "FOUR_STAR", 1.0)], 3, 3),
+    ],
+    ids=["no-runes", "raid", "raid-gbuff", "normal", "all-then-raid", "unknown-mask", "unrelated"],
+)
+def test_life_points_of_each_difficulty(runes, normal, raid):
+    data = {"options": {"maxLifePoint": 3}, "runes": runes}
+    assert (life_points(data, "x_01"), life_points(data, "x_01#f#")) == (normal, raid)

@@ -177,8 +177,8 @@ class CharCostRune:
 
 @dataclass(frozen=True)
 class StageLevel:
-    """单关文件里的关卡装置和部署费用参数。普通和突袭两条关卡记录共用一个单关文件，费用参数按难度各算一份（runes 可能
-    只对其中一种生效），用哪份要看对局实际打的难度，见 cost。"""
+    """单关文件里的关卡装置、部署费用参数和目标生命。普通和突袭两条关卡记录共用一个单关文件，费用参数和目标生命按难度
+    各算一份（runes 可能只对其中一种生效），用哪份要看对局实际打的难度，见 cost。"""
 
     token_cards: tuple[TokenCard, ...]
     token_insts: tuple[TokenInst, ...]
@@ -188,6 +188,9 @@ class StageLevel:
     # 点开这样的装置时费用可能因关卡机制变化
     cost_devices: frozenset[str]
     char_runes: tuple[CharCostRune, ...] = ()  # 改单位部署费用的 runes，见 char_costs
+    # 普通、突袭下的目标生命，见 life_points；说不准时为 None
+    normal_life: int | None = None
+    raid_life: int | None = None
 
     def cost(self, raid: bool | None) -> CostOptions:
         """对局打的难度下的部署费用参数：raid 为真是突袭、为假是普通；为 None 时说不准打的是哪种（兼容），两种难度下
@@ -441,6 +444,25 @@ def cost_options(data: dict[str, Any], stage_id: str) -> CostOptions:
         round(top) if top is not None else None,
         interval if interval is not None and interval > 0 else None,
     )
+
+
+_LIFE_RUNES = ("global_lifepoint", "gbuff_lifepoint")  # 单关文件 runes 里改目标生命的几种，把它改成 value
+
+
+def life_points(data: dict[str, Any], stage_id: str) -> int | None:
+    """单关文件里这一关（stage_id 区分普通和突袭）的目标生命：options 的 maxLifePoint，被对这一关生效的 runes 覆盖。
+    没写、数值不合理或说不准 runes 生效没有时为 None。"""
+    life = (data.get("options") or {}).get("maxLifePoint")
+    for rune in data.get("runes") or []:
+        if rune.get("key") not in _LIFE_RUNES:
+            continue
+        applies = _rune_applies(rune.get("difficultyMask"), stage_id)
+        if applies is None:
+            return None
+        if applies:
+            board = rune.get("blackboard") or []
+            life = next((b.get("value") for b in board if isinstance(b, dict) and b.get("key") == "value"), None)
+    return round(life) if _number(life) and life > 0 else None
 
 
 # 单关文件 runes 里改单位部署费用的几种：键 -> blackboard 里数值的键。scale 乘到费用上，value 加到费用上
@@ -708,7 +730,8 @@ class Resources:
         return [t for t in tokens if t is not None]
 
     def stage_level(self, stage: StageInfo) -> StageLevel:
-        """关卡的单关文件里的关卡装置（待部署区的装置卡 tokenCards、预先摆在地图上的装置 tokenInsts）和部署费用参数。"""
+        """关卡的单关文件里的关卡装置（待部署区的装置卡 tokenCards、预先摆在地图上的装置 tokenInsts）、部署费用参数和
+        目标生命。"""
         if not all(_LEVEL_SEGMENT.fullmatch(part) for part in stage.level_id.split("/")):
             raise ResourceError(f"关卡 {stage.stage_id} 的 levelId 不是合法的路径：{stage.level_id!r}")
         data = _load_json(self._gamedata(up.LEVEL_DIR + stage.level_id + ".json", validate.level))
@@ -730,7 +753,8 @@ class Resources:
         base = stage.stage_id.removesuffix(_RAID_SUFFIX)
         normal, raid = cost_options(data, base), cost_options(data, base + _RAID_SUFFIX)
         runes = char_cost_runes(data, base)
-        return StageLevel(tuple(cards), tuple(insts), normal, raid, cost_devices, runes)
+        lives = life_points(data, base), life_points(data, base + _RAID_SUFFIX)
+        return StageLevel(tuple(cards), tuple(insts), normal, raid, cost_devices, runes, *lives)
 
     def _texts(self, char_id: str) -> list[str]:
         """干员、召唤物或关卡装置的天赋（各候选）和技能（各等级）说明。"""

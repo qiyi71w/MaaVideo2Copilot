@@ -54,6 +54,7 @@ from maavideo2copilot.observation import (
     DeploymentObservation,
     DeviceSkill,
     Difficulty,
+    DifficultyBasis,
     DifficultyDecision,
     Direction,
     Doubt,
@@ -191,10 +192,12 @@ UNIT_MOVE_REASON = (
     "这名单位部署后会自己移动，MAA 按名字找它时用的是登记的格子：这里先把登记的格子改成它现在所在的格子。"
     "候选含它登记的格子（部署格或上一次改过的格子），按视频选作者点开它时它所在的格子"
 )
-DIFFICULTY_REASON = (
-    "没有拍到本关的开战前画面，看不出打的是普通还是突袭。MAA 按这一项生成普通或突袭任务，选错了会在另一种模式下打："
-    "部署费用和敌人都不一样，整局节奏会错位"
+_DIFFICULTY_STAKES = "MAA 按这一项生成普通或突袭任务，选错了会在另一种模式下打：部署费用和敌人都不一样，整局节奏会错位"
+DIFFICULTY_REASON = f"没有拍到本关的开战前画面，看不出打的是普通还是突袭。{_DIFFICULTY_STAKES}"
+DIFFICULTY_CONFLICT_REASON = (
+    f"开战前画面的按钮是“开始突袭”，对局里的目标生命却是普通，两者不一致，要对照两张证据图选定。{_DIFFICULTY_STAKES}"
 )
+DIFFICULTY_CONFLICT_HINT = "突袭排在前面，分析时暂按突袭"
 _ELITES = ("精零", "精一", "精二")
 
 
@@ -675,8 +678,13 @@ def compile_draft(
 
 
 def _difficulty_pending(b: _Builder, decision: DifficultyDecision) -> None:
-    """没拍到本关开战前画面时的难度待确认项：候选按观测排好的先后，原因写明为什么要问、选错的后果，以及卡片费用的
-    提示；证据是普通和突袭不都对得上的那几张卡的前后对比图。"""
+    """难度待确认项：候选按观测排好的先后，原因写明为什么要问、选错的后果。开战前画面和目标生命不一致时，证据是这两张
+    画面；没拍到本关开战前画面时，原因带上卡片费用的提示，证据是普通和突袭不都对得上的那几张卡的前后对比图。"""
+    candidates: list[CandidateJSON] = [{"value": int(d), "confidence": None} for d in decision.candidates]
+    if decision.basis == DifficultyBasis.LIFE_CONFLICT:
+        reason = [DIFFICULTY_CONFLICT_REASON, DIFFICULTY_CONFLICT_HINT]
+        b.add("/difficulty", FIELD, reason, candidates, decision.evidence)
+        return
     cards = decision.cards
     shown = [c for c in cards if not (c.fits_normal and c.fits_raid)]
     raid_only = sum(c.fits_raid and not c.fits_normal for c in cards)
@@ -692,7 +700,6 @@ def _difficulty_pending(b: _Builder, decision: DifficultyDecision) -> None:
     else:
         lead = "没有读到能和游戏数据比较的卡片费用，普通排在前面"
     hint = lead + ("：" + "；".join(_card_line(c) for c in shown) if shown else "")
-    candidates: list[CandidateJSON] = [{"value": int(d), "confidence": None} for d in decision.candidates]
     b.add("/difficulty", FIELD, [DIFFICULTY_REASON, hint], candidates, tuple(c.evidence for c in shown))
 
 

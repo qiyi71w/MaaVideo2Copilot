@@ -28,7 +28,7 @@ from maavideo2copilot.analyze.admission import (
 )
 from maavideo2copilot.analyze.deploy import CameraSegment, DeployFinder, Sample, StageGeometry
 from maavideo2copilot.analyze.detector import OperatorDetector
-from maavideo2copilot.analyze.difficulty import card_costs, rank_difficulties
+from maavideo2copilot.analyze.difficulty import card_costs, life_difficulty, life_times, rank_difficulties
 from maavideo2copilot.analyze.gameclock import (
     CostStep,
     check_clock,
@@ -47,6 +47,7 @@ from maavideo2copilot.analyze.screen import (
     BATTLE_SCREENS,
     COST_REGIONS,
     KILLS_REGION,
+    LIFE_REGION,
     PARADOX_TITLE,
     RAID_BUTTON,
     SPEED_BUTTON_REGION,
@@ -441,14 +442,45 @@ def _has_code(text: str | None, code: str) -> bool:
     return re.search(r"(?<![0-9-])" + re.escape(code) + r"(?![0-9-])", text or "") is not None
 
 
-def judge_difficulty(
-    samples: Sequence[Scanned], start: Scanned, stage: StageInfo, chosen: Difficulty | None = None
-) -> tuple[Difficulty | None, DifficultyBasis, Scanned | None]:
-    """作业的难度、依据和用作证据的开战前画面帧。stage 是本对局的关卡，chosen 是 --difficulty 指定的难度，优先于画面。
+def _has_raid(resources: Resources, stage_id: str) -> bool:
+    """本关有没有突袭版本：关卡总表里有没有 stage_id#f#。"""
+    return bool(resources.find_stages(stage_id.removesuffix(_RAID_SUFFIX) + _RAID_SUFFIX))
 
-    看对局开始前、显示的正是本关的最后一帧开战前画面（中间隔着战斗画面的属于前一个对局）：按钮是“开始突袭”时是突袭，
-    否则是普通。别的关卡的、读不出是哪一关的开战前画面都不算。没拍到本关的开战前画面时难度为 None，列为待确认项
-    （见 difficulty_pending）。视频里只看得到打的那一种难度，所以不会判成兼容。
+
+def read_life(
+    video: Video, reader: ScreenReader, out_dir: Path, level: StageLevel, start: float, end: float
+) -> tuple[Difficulty | None, tuple[Evidence, ...]]:
+    """按对局（视频时间 start–end）里顶栏的目标生命判断难度（见 difficulty.life_difficulty），证据是第一张读到这个值的
+    画面。判断不了时难度为 None、没有证据；两种难度的目标生命相同或说不准时不读画面。"""
+    normal, raid = level.normal_life, level.raid_life
+    if normal is None or raid is None or normal == raid:
+        return None, ()
+    frames = [(i, video.frame(i)) for i in sorted({round(t * video.fps) for t in life_times(start, end)})]
+    reads = [reader.life(frame) for _, frame in frames]
+    difficulty = life_difficulty(reads, normal, raid)
+    if difficulty is None:
+        return None, ()
+    life, played = (raid, "突袭") if difficulty == Difficulty.RAID else (normal, "普通")
+    index, frame = frames[reads.index(life)]
+    image = evidence.save(out_dir, "life-points.jpg", evidence.mark_region(frame, LIFE_REGION))
+    note = f"对局里的目标生命是 {life}，按{played}（本关普通是 {normal}，突袭是 {raid}）"
+    return difficulty, (Evidence(image, note, video.time(index)),)
+
+
+def judge_difficulty(
+    samples: Sequence[Scanned],
+    start: Scanned,
+    stage: StageInfo,
+    chosen: Difficulty | None = None,
+    life: Difficulty | None = None,
+) -> tuple[Difficulty | None, DifficultyBasis, Scanned | None]:
+    """作业的难度、依据和用作证据的开战前画面帧。stage 是本对局的关卡。依次采用 chosen（--difficulty 指定的难度）、life
+    （按目标生命判断的难度，见 read_life）和开战前画面。
+
+    开战前画面看对局开始前、显示的正是本关的最后一帧（中间隔着战斗画面的属于前一个对局）：按钮是“开始突袭”时是突袭，
+    否则是普通。别的关卡的、读不出是哪一关的开战前画面都不算。都没有时难度为 None，见 unseen_difficulty。
+    按钮是“开始突袭”、目标生命却是普通时，依据是 LIFE_CONFLICT，难度暂按突袭，由用户确认。视频里只看得到打的那一种
+    难度，所以不会判成兼容。
     """
     if chosen is not None:
         return chosen, DifficultyBasis.ARGUMENT, None
@@ -460,9 +492,16 @@ def judge_difficulty(
             last = None
         elif s.reading.screen == Screen.PRE_BATTLE and shows_stage(s.reading, stage):
             last = s
+    raid_button = last is not None and last.reading.start_button == RAID_BUTTON
+    if life is not None:
+        if raid_button and life == Difficulty.NORMAL:
+            return Difficulty.RAID, DifficultyBasis.LIFE_CONFLICT, last
+        if last is not None and not raid_button and life == Difficulty.RAID:
+            return life, DifficultyBasis.LIFE_OVER_PRE_BATTLE, last
+        return life, DifficultyBasis.LIFE_POINTS, last
     if last is None:
         return None, DifficultyBasis.NO_PRE_BATTLE, None
-    if last.reading.start_button == RAID_BUTTON:
+    if raid_button:
         return Difficulty.RAID, DifficultyBasis.RAID_BUTTON, last
     return Difficulty.NORMAL, DifficultyBasis.NORMAL_PRE_BATTLE, last
 
@@ -470,10 +509,10 @@ def judge_difficulty(
 def unseen_difficulty(
     resources: Resources, stage_id: str, level: StageLevel, deployments: Sequence[DeployEvent]
 ) -> DifficultyDecision:
-    """没拍到本关开战前画面时的难度。stage_id 是草稿写的关卡。本关没有突袭版本（关卡总表里没有 stage_id#f#）时按数据
+    """没有参数、目标生命判断不了、也没拍到本关开战前画面时的难度。stage_id 是草稿写的关卡。本关没有突袭版本时按数据
     约束写普通，不列待确认项：定稿不接受没有突袭版本的关卡选突袭。有突袭版本时列为待确认项，候选是普通和突袭，按待
     部署区卡片费用和数据的比较排先后（见 analyze.difficulty），草稿先填排在前面的。"""
-    if not resources.find_stages(stage_id.removesuffix(_RAID_SUFFIX) + _RAID_SUFFIX):
+    if not _has_raid(resources, stage_id):
         return DifficultyDecision(Difficulty.NORMAL, DifficultyBasis.NO_RAID_VERSION)
     cards = card_costs(resources, level, deployments)
     order = rank_difficulties(cards)
@@ -489,7 +528,7 @@ def analyze(
     difficulty: Difficulty | None = None,
 ) -> dict:
     """分析一个通关视频，把草稿、报告和证据图写进 out_dir，返回草稿。battle 是 --battle 指定的对局编号（从 1 开始），
-    difficulty 是 --difficulty 指定的难度（不指定时按开战前画面判断）。
+    difficulty 是 --difficulty 指定的难度（不指定时先按对局里的目标生命、再按开战前画面判断）。
 
     视频或选中的对局不受支持时抛出 UnsupportedVideo；有多个对局又没有指定、或指定的编号不存在时抛出 BattleChoiceNeeded。
     """
@@ -535,13 +574,6 @@ def analyze(
             note = f"结算画面左上角的关卡标志{'是红色：磨难' if tough else '不是红色：不是磨难'}关卡"
             image = _save_frame(video, out_dir, "stage-settlement.jpg", shown, TOUGH_EMBLEM_REGION)
             stage_evidence += (Evidence(image, note, shown.time),)
-    stage_info = guess.infos[guess.stage[0].value]
-    level, basis, pre_battle = judge_difficulty(samples, start, stage_info, difficulty)
-    difficulty_evidence: tuple[Evidence, ...] = ()
-    if pre_battle is not None:
-        image = _save_frame(video, out_dir, "pre-battle.jpg", pre_battle, START_BUTTON_REGION)
-        note = f"开战前画面：按钮是“{pre_battle.reading.start_button}”"
-        difficulty_evidence = (Evidence(image, note, pre_battle.time),)
 
     speeds = speed_timeline(battle_samples)
     if speeds is None:
@@ -579,6 +611,17 @@ def analyze(
     top = guess.stage[0].value
     # 草稿写的关卡和格子换算用的关卡不是同一关时，一定列为待确认项
     stage_doubts = (f"草稿写的 {top} 不是格子换算用的关卡",) if guess.infos[top] != stage.info else ()
+    # 目标生命的数值取自格子换算用的关卡的单关文件，草稿写的不是这一关时不能比较
+    life, life_evidence = None, ()
+    if difficulty is None and guess.infos[top] == stage.info and _has_raid(resources, top):
+        life, life_evidence = read_life(video, reader, out_dir, stage.level, start.time, end.time)
+    level, basis, pre_battle = judge_difficulty(samples, start, guess.infos[top], difficulty, life)
+    difficulty_evidence: tuple[Evidence, ...] = ()
+    if pre_battle is not None:
+        image = _save_frame(video, out_dir, "pre-battle.jpg", pre_battle, START_BUTTON_REGION)
+        note = f"开战前画面：按钮是“{pre_battle.reading.start_button}”"
+        difficulty_evidence = (Evidence(image, note, pre_battle.time),)
+    difficulty_evidence += life_evidence
     stage_map = resources.stage_map(stage.info)
     moves = camera.find_moves(
         [camera.ViewFrame(s.index, s.time, s.thumb) for s in battle_samples if s.thumb is not None]
@@ -642,7 +685,9 @@ def analyze(
         else:
             _progress("难度：没拍到本关的开战前画面，本关没有突袭版本，写普通")
     else:
-        decision = DifficultyDecision(level, basis, difficulty_evidence)
+        candidates = (Difficulty.RAID, Difficulty.NORMAL) if basis == DifficultyBasis.LIFE_CONFLICT else ()
+        decision = DifficultyDecision(level, basis, difficulty_evidence, candidates)
+        _progress(f"难度：{basis.value}")
     unsettled = moves.unsettled
     if unsettled is not None and any(e.video_time > unsettled.time for e in deployments):
         raise UnsupportedVideo(
@@ -653,8 +698,8 @@ def analyze(
         deployments, selects, skill_events, retreats, departures, unread, stage.level.cost_devices, end.time, base
     )
     costs = [(s.time, s.cost) for s in scanned if s.cost is not None]
-    # 费用参数按对局打的难度取（突袭和普通可能差一条 rune）；没拍到开战前画面时按排在前面的候选，--difficulty 兼容
-    # 时说不准打的是哪种
+    # 费用参数按对局打的难度取（突袭和普通可能差一条 rune）；列为待确认项时按排在前面的候选，--difficulty 兼容时
+    # 说不准打的是哪种
     options = stage.level.cost({Difficulty.RAID: True, Difficulty.NORMAL: False}.get(decision.value))
     steps = cost_steps(costs, base, options, spans)
     check = check_clock(steps, base, options, start.time, end.time)
