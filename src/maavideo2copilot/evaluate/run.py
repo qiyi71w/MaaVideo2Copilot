@@ -232,7 +232,7 @@ def summary_lines(result: dict[str, Any]) -> list[str]:
         for s in samples:
             left = s.get("unchecked")
             if left and (listed := _unchecked(left, bool(left["battle"]), len(left["units"]))):
-                names = "、".join(str(u["unit"]) for u in left["units"])
+                names = "、".join(_unit(u) for u in left["units"])
                 lines.append(f"  {s['id']}：{listed}" + (f"（{names}）" if names else ""))
     not_compared = [s["id"] for s in samples if "compared" in s and not s["compared"]]
     if not_compared:
@@ -267,16 +267,23 @@ def summary_lines(result: dict[str, Any]) -> list[str]:
         reason = f["output"].strip().splitlines()
         code = f"退出码 {f['exit_code']}" if f["exit_code"] else ""
         lines.append(f"失败样本 {f['id']}：" + "，".join(filter(None, (code, *reason[:1]))))
+    blind = sum(result["reference_unverifiable"].values())
+    left_out = "；".join(filter(None, (f"参照无法核对的字段 {blind} 个" if blind else "", unchecked)))
     if result["zero_silent_errors"]:
-        lines.append("零静默错误：成立" + (f"，只指核对过的部分；没有核对的还有：{unchecked}" if unchecked else ""))
+        lines.append("零静默错误：成立" + (f"，只指核对过的部分；没有核对的还有：{left_out}" if left_out else ""))
     else:
         line = f"零静默错误：不成立（静默错误 {result['silent_errors']} 个，失败的样本 {len(failed)} 个）"
-        lines.append(line + (f"；另有没有核对的：{unchecked}" if unchecked else ""))
+        lines.append(line + (f"；另有没有核对的：{left_out}" if left_out else ""))
     return lines
 
 
 def _unverifiable(counts: dict[str, int]) -> str:
     return "，".join(f"{FIELD_LABELS[field]} {n} 个" for field, n in counts.items() if n)
+
+
+def _unit(row: dict[str, Any]) -> str:
+    """没有核对的单位的称呼；只有同名单位里的一次部署没有核对时写明是哪个部署动作。"""
+    return str(row["unit"]) if row["deploy"] is None else f"{row['unit']}（动作 {row['deploy']} 的部署）"
 
 
 def _unchecked(left: dict[str, Any], battles: int, units: int) -> str:
