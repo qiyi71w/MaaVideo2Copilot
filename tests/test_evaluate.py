@@ -2056,6 +2056,55 @@ def test_usage_mark_on_a_tile_leaves_only_that_unit_out(tile):
     assert unchecked(result)[1:] == (0, 2)
 
 
+def test_marked_usage_action_with_a_name_is_told_by_its_name():
+    # 标的是技能用法，名字看得清：只略过装置，塔露拉漏掉的技能照常报错。
+    deploys = [deploy(DEVICE, NEAR), deploy(X, FAR)]
+    truth = raw_reference([*deploys, act("SkillUsage", name=DEVICE, skill_usage=1), act("Skill", name=X)], {X: 0})
+    result = blind(raw_draft(deploys, {X: 0}, {0: "device"}), truth, "/actions/2/skill_usage")
+    assert unchecked(result) == ([DEVICE], 0, 1)
+    assert silent(result) == {"skill_action": 1}
+
+
+def test_bullet_time_before_a_left_out_usage_action_is_left_out():
+    deploys = [deploy(X, NEAR), deploy(Y, FAR)]
+    actions = [*deploys, act("BulletTime", name=Y), act("SkillUsage", location=NEAR, skill_usage=1)]
+    draft, truth = (make(actions, {X: 0, Y: 0}) for make in (raw_draft, raw_reference))
+    result = blind(draft, truth, "/actions/3/skill_usage")
+    assert unchecked(result) == ([X], 2, 2)
+    assert silent(result) == {}
+
+
+def test_mark_on_a_missing_tile_does_not_make_a_missing_deploy_pending():
+    # 装置的技能两边都有，待确认项在它后面，补不上前面漏掉的部署。标掉格子以后仍要当作可能是同一个动作。
+    deploys = [deploy(X, NEAR), deploy(Y, FAR)]
+    skill = act("Skill", name=DEVICE, location=[4, 4])
+    truth = raw_reference([*deploys, skill, act("Retreat", name=X)], {X: 0, Y: 0})
+    draft = raw_draft([deploys[0], act("Skill", location=[4, 4])], {X: 0}).review(2)
+    marks = "/actions/2/location", "/actions/3/name"
+    for pointers in ((), marks):
+        result = blind(draft, truth, *pointers)
+        assert unchecked(result)[0] == ("整局" if pointers else [])
+        assert counts(result, "order") == {"silent_error": 1}
+
+
+def test_marked_device_that_may_stand_on_the_map_leaves_the_whole_battle_out():
+    # 装置是预先摆好的，草稿只写格子，认不出是不是标了的那个：和画面一致的草稿不能因为标注报错。
+    actions = [deploy(X, NEAR), act("Skill", name=DEVICE, location=[4, 4])]
+    draft = raw_draft([actions[0], act("Skill", location=[4, 4])], {X: 0})
+    result = blind(draft, raw_reference(actions, {X: 0}), "/actions/1/location")
+    assert unchecked(result) == ("整局", 1, 1) and silent(result) == {}
+
+
+def test_bullet_times_before_one_action_are_not_split_by_a_mark():
+    # 草稿把塔露拉部署错了格子，点开的那一格上没有人。两个子弹时间写在同一个动作前面，只略过塔露拉时，草稿的会变成多出、待确认。
+    acts = [act("BulletTime", location=NEAR), act("Skill", name=Y)]
+    truth = raw_reference([deploy(X, NEAR), deploy(Y, FAR), *acts], {X: 0, Y: 0})
+    draft = raw_draft([deploy(X, [1, 1]), deploy(Y, FAR), *acts], {X: 0, Y: 0}).delete_candidate(2)
+    assert counts(blind(draft, truth), "bullet_time") == {"silent_error": 1}
+    result = blind(draft, truth, "/opers/0/skill_usage")
+    assert unchecked(result)[0] == "整局" and counts(result, "bullet_time") == {}
+
+
 def usage_mark_on_a_tile_with_an_unclear_deploy():
     # 装置部署在哪一格看不清，按格子写的技能用法不知道是德克萨斯的还是它的。
     actions = [deploy(Y, NEAR), deploy(DEVICE, NEAR), act("SkillUsage", location=NEAR, skill_usage=1)]

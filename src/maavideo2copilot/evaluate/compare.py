@@ -1058,7 +1058,7 @@ def _walk(
             is_operator = _names_operator(role, name, units, operators)
             found = False
             for s in reversed(standing) if is_location(location) else standing:
-                if i in marked and location is None:
+                if i in marked and location is None and kind != SKILL_USAGE:  # 技能用法动作标的是技能用法，名字看得清
                     # 看不清是哪一个同名单位
                     hit, found = name is not None and name in {n for n, _ in s.unit.labels}, False
                 else:
@@ -1633,13 +1633,13 @@ def _set_apart(
     能的条件：标注都定得出单位（_scope），每个动作和部署是不是这些单位都说得准（_mixed），略过它们不影响别的动作怎样对应
     （_entangled），漏掉的动作也没有靠核对型待确认项计待确认的（略过以后间隙会变宽）。有一条不成立、或者拿不准，就整局不核对。"""
     counted = tuple(len(actions["actions"]) for actions in (battle.draft["copilot"], battle.reference))
-    scope = _scope(battle, acts[1], known, unverifiable, marked)
+    scope = _scope(battle, acts, known, unverifiable, marked)
     if not scope.battle and (scope.names or scope.single):
         why = _mixed(battle, acts, scope) or _entangled(battle, acts, scope)
         scope = replace(scope, battle=why)
     if not scope.battle:
         out = tuple(_left_out(n, side, scope) for n, side in zip(counted, acts))
-        scored = _score_actions(battle, acts, out, scope)
+        scored = _score_actions(battle, acts, out, scope, marked)
         by_review = next((p for p in scored[0] if p["tool_action"] is None and p["result"] == PENDING_HIT), None)
         if by_review is None or not (scope.names or scope.single):
             return scope, out, scored
@@ -1647,32 +1647,39 @@ def _set_apart(
         why = f"漏掉的动作 {index} 所在的间隙里有核对型待确认项，略过一部分动作以后说不准能不能靠它补上"
         scope = replace(scope, battle=why)
     out = tuple(_left_out(n, side, scope) for n, side in zip(counted, acts))
-    return scope, out, _score_actions(battle, acts, out, scope)
+    return scope, out, _score_actions(battle, acts, out, scope, marked)
 
 
 def _scope(
     battle: "_Battle",
-    acts: Acts,
+    acts: tuple[Acts, Acts],
     known: list[tuple[Any, bool]],
     unverifiable: Collection[str],
     marked: Collection[int],
 ) -> _Scope:
     """由人写作业的标注（marked 是标了的动作）定出没有核对的单位：动作标注是写着的名字的全部单位，不分类别；条目的技能用法是这名
     干员；技能用法动作是它的目标，只有这一次部署。有标注定不出单位时是整局。"""
+    tool_acts, ref_acts = acts
     copilot = battle.reference
     names = {
         (name, True): "技能用法参照无法核对" for name in sorted(_marked_operators(copilot, unverifiable, "skill_usage"))
     }
-    for act in (act for kind in (SKILL, RETREAT, BULLET_TIME) for act in acts[kind] if act.index in marked):
+    on_map = next(
+        (a.index for listed in tool_acts.values() for a in listed if any(key[0] == "tile" for key in a.maybe)), None
+    )
+    for act in (act for kind in (SKILL, RETREAT, BULLET_TIME) for act in ref_acts[kind] if act.index in marked):
         name = copilot["actions"][act.index].get("name")
         if name is None:
             return _Scope(f"动作 {act.index} 参照无法核对，不知道是哪个单位的")
+        # 召唤物和关卡装置可能是预先摆在地图上的，草稿按格子指它时没有名字，认不出是不是它
+        if on_map is not None and not all(is_operator for _, is_operator in act.names):
+            return _Scope(f"动作 {act.index} 可能是预先摆好的 {name}，草稿的动作 {on_map} 指的说不准是不是它")
         for is_operator in (True, False):
             names.setdefault((name, is_operator), "技能动作、撤退或子弹时间参照无法核对")
     scope = _Scope(names=names, known=known)
     single: dict[tuple[Any, ...], str] = {}
     pairs = dict(battle.alignment.pairs or ())
-    for act in (act for act in acts[SKILL_USAGE] if act.index in marked):
+    for act in (act for act in ref_acts[SKILL_USAGE] if act.index in marked):
         if act.maybe and all(map(scope.reason, act.maybe)):
             continue
         if len(act.maybe) != 1:
@@ -1723,7 +1730,7 @@ def _entangled(battle: "_Battle", acts: tuple[Acts, Acts], scope: _Scope) -> str
     """略过没有核对的单位以后，别的技能动作、撤退会不会换一种对应（_match_targets 是一起对应的）；不会时是空字符串。
 
     目标有几种可能的草稿动作会占住别的动作的位置。目标唯一的，同一个单位的动作有不止一种对应法时（两边数量不同，或者有几个、前面
-    又写着子弹时间），选哪一种也和略过的动作排在哪里有关。"""
+    又写着子弹时间），选哪一种也和略过的动作排在哪里有关。写在同一个动作前面的两个子弹时间只略过一个时，另一个会变成漏掉或多出。"""
     led = [{act.attach for act in side[BULLET_TIME]} for side in acts]
     groups = [
         [[act for act in side[SKILL] if (act.index in stops) == stop] for side, stops in zip(acts, battle.stops)]
@@ -1748,6 +1755,16 @@ def _entangled(battle: "_Battle", acts: tuple[Acts, Acts], scope: _Scope) -> str
         ]
         if free and (gone[0] or gone[1]):
             return f"草稿的动作 {free[0]} 和人写作业有几种对应法，会受略过的动作影响"
+    # 子弹时间按后面的动作对应：后面的动作可能对应，自己却只有一边是没有核对的单位的，会变成漏掉、多出
+    following = [{act.index: (kind, act) for kind in (SKILL, RETREAT) for act in side[kind]} for side in acts]
+    deploys = {(battle.tool[i].action, battle.ref[j].action) for i, j in battle.alignment.pairs or ()}
+    for t, r in product(acts[0][BULLET_TIME], acts[1][BULLET_TIME]):
+        if t.attach is None or r.attach is None or bool(scope.reason(t.top)) == bool(scope.reason(r.top)):
+            continue
+        (kind, after), (ref_kind, ref_after) = (side.get(b.attach, ("", None)) for side, b in zip(following, (t, r)))
+        paired = after and ref_after and kind == ref_kind and (after.pending or ref_after.top in after.keys)
+        if paired or (t.attach, r.attach) in deploys:
+            return f"草稿的动作 {t.index} 和人写作业的动作 {r.index} 写在同一个动作前面，只有一个是没有核对的单位的"
     return ""
 
 
@@ -1761,7 +1778,7 @@ def _left_out(count: int, acts: Acts, scope: _Scope) -> dict[int, str]:
         kind, act = kinds.get(i, (SET_UNIT_LOCATION, None))
         if kind != SET_UNIT_LOCATION and scope.reason(act.top):
             out[i] = UNCHECKED_UNIT_NOTE
-        elif kind == BULLET_TIME and act.attach in out:
+        elif kind == BULLET_TIME and i + 1 in out:
             out[i] = UNCHECKED_NEXT_NOTE
     return out
 
@@ -1958,7 +1975,11 @@ def _compare_actions(
 
 
 def _score_actions(
-    battle: _Battle, full: tuple[Acts, Acts], out: tuple[Collection[int], Collection[int]], scope: _Scope
+    battle: _Battle,
+    full: tuple[Acts, Acts],
+    out: tuple[Collection[int], Collection[int]],
+    scope: _Scope,
+    marked: Collection[int],
 ) -> Scored:
     """比较两边（full：草稿，人写作业）除了 out（下标）以外的动作，返回（逐个动作的结果，技能用法逐个对象的结果，先后不同的数量）。
 
@@ -2014,13 +2035,13 @@ def _score_actions(
     for kind in (SKILL, RETREAT, SET_UNIT_LOCATION):
         matched += [(tool_acts[kind][i].index, ref_acts[kind][j].index) for i, j in ordered[kind]]
     matched += [(tool_acts[BULLET_TIME][i].index, ref_acts[BULLET_TIME][j].index) for i, j in bullet_pairs]
-    # 整局没有核对时，没有比较的动作里可能对应的（下标对）
+    # 整局没有核对时，没有比较的动作里可能对应的（下标对）；标了的动作（marked）少了名字或格子，可能对应任何一个同类动作
     hidden = [
         (t.index, r.index)
         for kind in (SKILL, RETREAT, SET_UNIT_LOCATION, BULLET_TIME)
         for t in (full[0][kind] if scope.battle and alignment.missing else ())
         for r in full[1][kind]
-        if kind == BULLET_TIME or t.pending or not r.maybe or t.maybe & r.maybe
+        if kind == BULLET_TIME or t.pending or r.index in marked or t.maybe & r.maybe
     ]
 
     def checked(index: int) -> bool:
