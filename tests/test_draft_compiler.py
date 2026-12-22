@@ -568,6 +568,32 @@ def test_skill_number_is_not_asked_when_it_cannot_change_execution():
     assert items_at(compile_(observe([passive])), "/opers/0/skill")
 
 
+@pytest.mark.parametrize(
+    ("trigger", "confidence", "ready", "asked"),
+    [
+        (SkillTrigger.AUTO, 0.4, True, True),
+        (SkillTrigger.PASSIVE, 0.4, True, True),
+        (SkillTrigger.AUTO, 0.4, False, False),
+        (SkillTrigger.PASSIVE, 0.4, False, False),
+        (SkillTrigger.MANUAL, 0.4, True, False),
+        (SkillTrigger.AUTO, 0.7, True, False),  # 技能名读得准，以面板为准
+    ],
+    ids=["auto", "passive", "auto-no-marker", "passive-no-marker", "manual", "auto-read-clearly"],
+)
+def test_the_only_matching_skill_is_asked_when_a_ready_marker_contradicts_it(trigger, confidence, ready, asked):
+    # 就绪标记只有手动技能有；读得不准的技能名却只对得上自动触发或被动的技能。标记出现在第二次部署时也算
+    skills = (*MANUAL_SKILLS[:2], SkillInfo(3, trigger))
+    first = replace(deploy(18.0, "塔露拉"), skill=cands((3, confidence)), skills=skills)
+    second = replace(first, video_time=60.0, location=cands(((2, 1), 0.99)))
+    marker = [released(1, 70.0, unsure=True)] if ready else []
+    draft = compile_(with_skills(observe([first, second]), *marker))
+    assert draft["copilot"]["opers"][0]["skill"] == 3
+    assert bool(items_at(draft, "/opers/0/skill")) == asked
+    # 几技能没定时技能用法照看不清的那次释放提问；定下是自动触发或被动的就不问
+    usage_asked = ready and (asked or trigger == SkillTrigger.MANUAL)
+    assert bool(items_at(draft, "/opers/0/skill_usage")) == usage_asked
+
+
 def test_select_and_skill_events_sit_on_the_timeline_with_every_field():
     select = UnitSelect(25.0, 26.0, 0, cands(("塔露拉", 0.9)), cands((2, 0.9)), None, evidence(25.0))
     obs = replace(

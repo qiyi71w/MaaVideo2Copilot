@@ -576,15 +576,19 @@ def compile_draft(
         written = usage_for(released)
         # 各种可能写出来在执行上都一样（draft.usage.same_release，评估按同一套归一比较）时，没有要问的
         alike = all(same_release(release_effect(*usage_for(n)), release_effect(*written)) for n in possible)
-        # 几技能已定、这个技能是自动触发或被动的：MAA 不用去点它，技能用法写 0，看不看得到就绪标记都不影响
         triggers = {s.number: s.trigger for s in event.skills}
-        # 名字定了、这名干员各次部署读到的技能名合起来也只对得上一个技能：就是它，不看读字的把握
-        only = _name_settled(event, thresholds) and len({c.value for d in mine for c in obs.deployments[d].skill}) == 1
-        settled = bool(event.skill) and (only or not uncertainty(event.skill, thresholds.skill))
-        not_pressed = settled and triggers.get(_ranked(event.skill)[0].value) in (
-            SkillTrigger.AUTO,
-            SkillTrigger.PASSIVE,
+        top = _ranked(event.skill)[0].value if event.skill else None
+        self_triggered = triggers.get(top) in (SkillTrigger.AUTO, SkillTrigger.PASSIVE)
+        # 名字定了、这名干员各次部署读到的技能名合起来也只对得上一个技能：就是它，不看读字的把握。头顶出现过就绪标记
+        # （只有手动技能有）而这个技能是自动触发或被动的，两边矛盾，不直接采用
+        only = (
+            _name_settled(event, thresholds)
+            and len({c.value for d in mine for c in obs.deployments[d].skill}) == 1
+            and not (self_triggered and any(e.ready_start is not None for e in manual))
         )
+        settled = bool(event.skill) and (only or not uncertainty(event.skill, thresholds.skill))
+        # 几技能已定、这个技能是自动触发或被动的：MAA 不用去点它，技能用法写 0，看不看得到就绪标记都不影响
+        not_pressed = settled and self_triggered
         # 有择时释放的干员干员表里一定写不自动（释放写在技能动作里），拿不准的释放在动作时间线的技能事件里说明
         doubts = (
             []
@@ -613,7 +617,7 @@ def compile_draft(
         quiet = not released and not doubts and _skill_free(event, unsure_at, position, thresholds)
         if settled or quiet:
             # quiet：整局没放过技能，各技能都是手动触发、没有被动：带哪个技能都不影响执行，取最可能的，不问
-            skill = _json_value(_ranked(event.skill)[0].value) if event.skill else min(s.number for s in event.skills)
+            skill = _json_value(top) if event.skill else min(s.number for s in event.skills)
         else:
             skill = b.field(f"/opers/{i}/skill", event.skill, event.evidence, thresholds.skill)
         if skill == 0:
