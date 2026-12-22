@@ -2084,6 +2084,53 @@ def test_pending_draft_action_stays_with_the_clear_action_it_matches():
     assert silent(result) == {"bullet_time": 1}
 
 
+DEVICE, NEAR, FAR = "某装置", [5, 3], [5, 5]
+
+
+@pytest.mark.parametrize(
+    ("clear", "tool", "right"),
+    [
+        # 看不清的撤退之后，看得清的动作依次是撤退、放技能：撤的是前一个，放技能的是后一个
+        (["Retreat", "Skill"], [("Retreat", NEAR), ("Skill", FAR)], True),
+        (["Retreat", "Skill"], [("Retreat", FAR), ("Skill", NEAR)], False),
+        (["Retreat", "Skill"], [("Retreat", FAR), ("Retreat", NEAR), ("Skill", FAR)], False),  # 撤下以后又放技能
+        # 只有放技能：那次撤退可能没有发生，也可能撤的是另一个
+        (["Skill"], [("Skill", NEAR)], True),
+        (["Skill"], [("Skill", FAR)], True),
+        (["Skill"], [("Retreat", NEAR), ("Skill", FAR)], True),
+        (["Skill"], [("Retreat", FAR), ("Skill", NEAR)], True),
+        (["Skill", "Skill"], [("Skill", NEAR), ("Skill", FAR)], False),  # 中间没有别的撤退，两次是同一个
+    ],
+)
+@pytest.mark.parametrize("marks", [["location"], ["name", "location"]], ids=["写着名字", "全看不清"])
+def test_clear_actions_after_an_unverifiable_retreat_share_one_history(clear, tool, right, marks):
+    deploys = [deploy(DEVICE, NEAR), deploy(DEVICE, FAR)]
+    truth = raw_reference([*deploys, act("Retreat", name=DEVICE), *(act(kind, name=DEVICE) for kind in clear)], {})
+    actions = [*deploys, *(act(kind, location=tile) for kind, tile in tool)]
+    draft = raw_draft(actions, {}, kinds={0: "device", 1: "device"})
+    assert (silent(blind(draft, truth, *(f"/actions/2/{mark}" for mark in marks))) == {}) == right
+
+
+def test_unverifiable_retreat_is_not_the_unit_that_acts_later():
+    # 看不清撤了谁，之后塔露拉还在放技能：草稿在那里撤下塔露拉是错的，撤下德克萨斯说得通。
+    deploys, skill = [deploy(X, [5, 3]), deploy(Y, [5, 5])], act("Skill", name=X)
+    truth = raw_reference([*deploys, act("Retreat", name=Y), skill], {X: 0, Y: 0})
+    for name, wrong in ((X, {"retreat": 1}), (Y, {})):
+        draft = raw_draft([*deploys, act("Retreat", name=name), skill], {X: 0, Y: 0})
+        assert {k: v for k, v in silent(blind(draft, truth, "/actions/2/name")).items() if k == "retreat"} == wrong
+
+
+def test_reaching_the_history_limit_may_report_more_but_says_so(monkeypatch):
+    deploys = [deploy(DEVICE, NEAR), deploy(DEVICE, FAR)]
+    truth = raw_reference([*deploys, act("Retreat", name=DEVICE), act("Skill", name=DEVICE)], {})
+    draft = raw_draft([*deploys, act("Skill", location=FAR)], {}, kinds={0: "device", 1: "device"})
+    monkeypatch.setattr(sys.modules[InvalidReference.__module__], "HISTORY_LIMIT", 1)
+    result = blind(draft, truth, "/actions/2/location")
+    assert silent(result) == {"skill_action": 2}
+    notes = [p.get("note", "") for p in result["action_positions"] if p["result"] == "silent_error"]
+    assert all("可能多报" in note for note in notes)
+
+
 @pytest.mark.parametrize("limited", [False, True])
 def test_reaching_the_search_limit_may_report_more_but_says_so(monkeypatch, limited):
     # 塔露拉标明只放了 1 次。草稿第一个技能动作的目标待确认（塔露拉或德克萨斯），要算作德克萨斯看不清的那次，才没有静默错误。

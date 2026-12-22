@@ -10,6 +10,7 @@
 from bisect import bisect
 from collections import Counter, defaultdict
 from collections.abc import Callable, Collection, Mapping
+from copy import deepcopy
 from dataclasses import dataclass, replace
 from itertools import islice, product
 from typing import Any
@@ -798,20 +799,24 @@ def compare(
         "direction_symmetric": direction_symmetric,
         "reference_unverifiable": blind,
         "positions": positions,
-        **_compare_actions(
-            draft,
-            reference,
-            protocol,
-            units,
-            skill_less,
-            self_triggered or {},
-            tool,
-            ref,
-            alignment,
+        **_best_history(
+            lambda history, totals: _compare_actions(
+                draft,
+                reference,
+                protocol,
+                units,
+                skill_less,
+                self_triggered or {},
+                tool,
+                ref,
+                alignment,
+                totals,
+                stops,
+                releases or {},
+                unverifiable,
+                history,
+            ),
             (counts, breakdown, blind),
-            stops,
-            releases or {},
-            unverifiable,
         ),
     }
 
@@ -864,8 +869,7 @@ class _Act:
 
     index: int  # 在动作列表里的原始下标
     top: tuple[Any, ...] | None  # 按写下的值（草稿里是最高候选）认出的目标
-    # 加上待确认项各候选认出的目标；人写作业前面有参照无法核对的撤退、说不准是哪一个同名单位时，是各种可能
-    keys: frozenset[tuple[Any, ...]]
+    keys: frozenset[tuple[Any, ...]]  # 加上待确认项各候选认出的目标
     hits: frozenset[tuple[Any, ...]]  # 只按待确认项的候选认出的目标
     pending: bool  # 目标列为待确认项
     # 写下的值和各候选认出的单位的名字和类别（名字, 是否干员）；按格子认出的预先摆在地图上的单位没有名字
@@ -885,6 +889,32 @@ class _Act:
     fix: tuple[tuple[Any, ...], bool] | None = None
     # 人写作业的动作参照无法核对：技能、撤退、子弹时间见 _blind_target；技能用法动作标了技能用法时是 1
     blind: int = 0
+    # keys 里当时可能在场的：在场上的单位，以及从来没有部署过、可能预先摆在地图上的
+    present: frozenset[tuple[Any, ...]] = frozenset()
+    # 参照无法核对的撤退可能撤了哪些单位（_walk），None 表示还可能是没有部署过的单位；整个是 None 时，写着的名字或格子上没有
+    # 认得出的单位，只看写着的（_hits）
+    left: frozenset[tuple[Any, ...] | None] | None = None
+
+
+class _History:
+    """人写作业里参照无法核对的撤退各撤了谁的一种说法。只在后面看得清的动作指的是谁要看它撤了谁时才分开说（_walk）：plan 是
+    依次选的第几种，没有写到的选第一种（那时要认的单位还在场）；capped 是说法太多、没有试完。"""
+
+    def __init__(self, plan: list[int], capped: bool = False) -> None:
+        self.plan, self.capped = plan, capped
+        self.sizes: list[int] = []  # 走一遍时依次有几种可选
+        self.valid = True  # 看得清的动作都说得通
+
+    def choose(self, size: int) -> int:
+        self.sizes.append(size)
+        return self.plan[len(self.sizes) - 1] if len(self.sizes) <= len(self.plan) else 0
+
+    def following(self) -> list[int] | None:
+        """走完以后，下一种说法；没有时返回 None。"""
+        plan = [*self.plan, *[0] * (len(self.sizes) - len(self.plan))]
+        while plan and plan[-1] + 1 == self.sizes[len(plan) - 1]:
+            plan.pop()
+        return [*plan[:-1], plan[-1] + 1] if plan else None
 
 
 def _phase(options: Options, pointer: str, item: dict[str, Any]) -> _Phase:
@@ -951,27 +981,67 @@ def _walk(
     deploys: list[_Unit | None],
     options: Options,
     deletable: Collection[str],
+    history: _History,
     unverifiable: Collection[str] = (),
 ) -> tuple[dict[str, list[_Act]], Counter[str]]:
     """按先后走一遍动作列表，记下场上有哪些单位、各在哪一格，认出技能、撤退、子弹时间、技能用法和设置单位坐标动作的目标
     （见 _resolve；设置单位坐标动作的 location 是改到的格子，目标只按名字认）；撤退的单位离开场上，设置单位坐标动作改单位
     所在的格子。其他类型的动作只计数量。deploys 是各次部署放上场的单位，None 表示部署对应选定删除的部署，不上场。
-    参照无法核对（unverifiable）的撤退不知道撤了谁，不让单位离场，只记下可能撤了哪些；之后按名字、按格子认出的单位可能已经
-    撤下时，后面的同名单位、同一格上更早的单位也算可能的目标。又部署了场上的干员时，才知道他已经撤下。"""
+    参照无法核对（unverifiable）的撤退不知道撤了谁，先记下可能撤了哪些。后面看得清的动作认出其中一个时，它就还没有撤下；没有它
+    也认得出别的单位（同名的，或者同一格上更早的）时，也可能是前面某一次撤退撤下了它，按 history 选一种。选了以后，后面看得清的
+    动作只能指已经撤下的单位时，这种说法不成立。又部署了场上的干员时，才知道他已经离场。"""
     acts: dict[str, list[_Act]] = {kind: [] for kind in TARGETED}
     others: Counter[str] = Counter()
     field: list[list[Any]] = []  # 场上的单位：[单位, 格子]
+    used: set[Any] = set()  # 部署过的单位的名字和类别，以及有过单位的格子
     placed = 0
     anchor = None  # 前面最近一次上场的部署的单位标识
-    gone: set[tuple[Any, ...]] = set()  # 可能被参照无法核对的撤退撤下的单位的标识
+    unsure: dict[int, list[list[Any]]] = {}  # 参照无法核对的撤退（在撤退里的序号）-> 可能撤下的单位（field 里的项）
+    left: list[list[Any]] = []  # 按 history 已经撤下的单位
+
+    def forget(entry: list[Any]) -> None:
+        """这个单位不是还没有定下来的撤退撤的。"""
+        for k, entries in unsure.items():
+            unsure[k] = [e for e in entries if e is not entry]
+
+    def settle(role: Any, name: Any, location: Any) -> None:
+        """看得清的动作的目标可能已经撤下时，按 history 定下来。写着的一样、前面都没有子弹时间的几次撤退里，算可能撤下的单位最少的
+        一次就行：另外几次撤下的可以是它能撤的任何一个。"""
+        while (unit := _resolve(field, units, operators, role, name, location)[1]) is not None:
+            entry = next(e for e in field if e[0] is unit)
+            suspects: list[int] = []
+            alike: dict[Any, list[set[int]]] = defaultdict(list)
+            for k, entries in sorted(unsure.items(), key=lambda item: len(item[1])):
+                possible = set(map(id, entries))
+                if id(entry) in possible:
+                    act = acts[RETREAT][k]
+                    timed = any(b.attach == (RETREAT, k) for b in acts[BULLET_TIME])
+                    others_alike = alike[k if timed else (act.blind, act.names, act.tiles)]
+                    if not any(fewer <= possible for fewer in others_alike):
+                        others_alike.append(possible)
+                        suspects.append(k)
+            rest = [e for e in field if e is not entry]
+            if not suspects or _resolve(rest, units, operators, role, name, location)[1] is None:
+                return
+            chosen = history.choose(1 + len(suspects))
+            if not chosen:
+                return
+            k = suspects[chosen - 1]
+            del unsure[k]
+            forget(entry)
+            field[:] = rest
+            left.append(entry)
+            acts[RETREAT][k] = replace(acts[RETREAT][k], left=frozenset({unit.key}))
+
     for i, action in enumerate(actions):
         kind = action_type(action, protocol)
         if kind == DEPLOY:
             unit = deploys[placed]
             if unit is not None:
-                if gone and unit.is_operator:
+                if unit.is_operator and any(act.left is not None for act in acts[RETREAT]):
                     field[:] = [e for e in field if not (e[0].is_operator and e[0].name == unit.name)]
                 field.append([unit, action.get("location")])
+                used |= {(unit.name, unit.is_operator), tuple(action.get("location") or ())}
                 anchor = unit.key
             placed += 1
             continue
@@ -984,23 +1054,30 @@ def _walk(
         names, name_candidates = options(f"{where}/name", action.get("name"))
         locations, location_candidates = options(f"{where}/location", action.get("location"))
         targets = [None] if moving else locations
+        if kind == SKILL_USAGE:
+            blind = int(f"{where}/skill_usage" in unverifiable)
+        else:
+            blind = _blind_target(action, where, unverifiable)
 
         def resolve(name: Any, location: Any) -> tuple[tuple[Any, ...] | None, _Unit | None]:
             return _resolve(field, units, operators, role, name, location)  # noqa: B023
 
+        clear = kind == SKILL_USAGE or not blind
+        if clear or is_location(targets[0]):
+            settle(role, names[0], targets[0])
         top, unit = resolve(names[0], targets[0])
-        keys = {resolve(n, loc)[0] for n in names for loc in targets}
+        entry = next((e for e in field if e[0] is unit), None)
+        if clear and entry is not None:
+            forget(entry)
+        elif clear and any(top[1:] in ((e[0].name, e[0].is_operator), tuple(e[1] or ())) for e in left):
+            history.valid = False
+        resolved = [resolve(n, loc) for n in names for loc in targets]
+        keys = {key for key, _ in resolved}
+        present = {key for key, found in resolved if key and (found is not None or key[1:] not in used)}
         # 部署格列为待确认项的单位：按用户改对部署格以后认出的目标也算可能的目标（见 _fixed）
         fixes = {} if moving else {tuple(loc): f for loc in locations if (f := _fixed(field, loc)) is not None}
         keys |= {key for key, _ in fixes.values()}
-        if gone and unit is not None:
-            by_tile = is_location(targets[0])
-            for other, tile in reversed(field) if by_tile else field:
-                same = other.name == unit.name and other.is_operator == unit.is_operator
-                if tile == targets[0] if by_tile else same:
-                    keys.add(other.key)
-                    if other.key not in gone:
-                        break
+        present |= {key for key, _ in fixes.values()}
         fix = fixes.get(tuple(locations[0])) if not moving and is_location(locations[0]) else None
         pending = name_candidates is not None or (location_candidates is not None and not moving)
         hits = set()
@@ -1009,7 +1086,7 @@ def _walk(
             hit_locations = targets[:1] if location_candidates is None or moving else location_candidates
             hits = {resolve(n, loc)[0] for n in hit_names for loc in hit_locations}
             hits |= {f[0] for loc in hit_locations if is_location(loc) and (f := fixes.get(tuple(loc))) and f[1]}
-        labels = {_label(*resolve(n, loc)) for n in names for loc in targets}
+        labels = {_label(*found) for found in resolved}
         tiles = {tuple(loc) for loc in locations if is_location(loc)}
         place = next((tuple(tile) for entry, tile in field if entry is unit and is_location(tile)), None)
         if unit is not None:
@@ -1025,10 +1102,10 @@ def _walk(
                 attach = (DEPLOY, placed)
             elif following in (SKILL, RETREAT):
                 attach = (following, len(acts[following]))
-        if kind == SKILL_USAGE:
-            blind = int(f"{where}/skill_usage" in unverifiable)
-        else:
-            blind = _blind_target(action, where, unverifiable)
+        if kind == RETREAT and blind:
+            suspects = [e for e in field if blind == 2 or (e is entry if tiles else e[0].label in labels)]
+            if suspects or blind == 2:
+                unsure[len(acts[RETREAT])] = suspects
         acts[kind].append(
             _Act(
                 index=i,
@@ -1052,22 +1129,17 @@ def _walk(
                 ),
                 fix=fix,
                 blind=blind,
+                present=frozenset(present),
+                left=frozenset({None}) if kind == RETREAT and len(acts[RETREAT]) in unsure else None,
             )
         )
-        if kind == RETREAT and blind:
-            gone |= {
-                other.key
-                for other, tile in field
-                if blind == 2 or (tuple(tile or ()) in tiles if tiles else other.label in labels)
-            }
-        elif kind == RETREAT and gone and len(keys) > 1:
-            gone |= keys
-        elif kind == RETREAT and unit is not None:
-            field[:] = [entry for entry in field if entry[0] is not unit]
-        if moving and unit is not None:
-            for entry in field:
-                if entry[0] is unit:
-                    entry[1] = locations[0]
+        if kind == RETREAT and not blind and entry is not None:
+            field[:] = [e for e in field if e is not entry]
+        if moving and entry is not None:
+            entry[1] = locations[0]
+            used.add(tuple(locations[0] or ()))
+    for k, entries in unsure.items():
+        acts[RETREAT][k] = replace(acts[RETREAT][k], left=frozenset({None, *(e[0].key for e in entries)}))
     return acts, others
 
 
@@ -1090,7 +1162,14 @@ def _same_target(tool: _Act, ref: _Act) -> bool:
 
 def _hits(tool: _Act, ref: _Act) -> bool:
     """草稿动作的目标（写下的值或候选）里有人写作业的目标。人写作业的目标参照无法核对时：还写着名字的，要是这个名字的单位；
-    还写着格子的，要是那时在这一格上的单位，有一边认不出这一格上是谁时格子相同就行；两项都没有时任何目标都算。"""
+    还写着格子的，要是那时在这一格上的单位，有一边认不出这一格上是谁时格子相同就行；两项都没有时任何目标都算。撤退要是那时
+    可能撤下的单位（left），或者写着的一样、没有部署过的单位。"""
+    if ref.left is not None:
+        strangers = [key[1:] for key in tool.present if key[0] != "pair"]
+        written = ref.names | ref.tiles
+        return bool(
+            tool.present & ref.left or None in ref.left and any(ref.blind == 2 or who in written for who in strangers)
+        )
     if ref.blind == 2:
         return True
     if ref.blind and not ref.tiles:
@@ -1136,10 +1215,10 @@ def _paired_result(tool: _Act, ref: _Act) -> str:
     取决于部署格列为待确认项的单位，用户把部署格改对以后目标对上时（见 _fixed），按改对用的格子在不在候选里计这两种
     待确认；否则是静默错误。"""
     if tool.pending:
-        return PENDING_HIT if ref.keys & tool.hits else PENDING_MISS
-    if tool.top == ref.top or tool.top in ref.keys:
+        return PENDING_HIT if ref.top in tool.hits else PENDING_MISS
+    if tool.top == ref.top:
         return CORRECT
-    if tool.fix is not None and tool.fix[0] in ref.keys:
+    if tool.fix is not None and tool.fix[0] == ref.top:
         return PENDING_HIT if tool.fix[1] else PENDING_MISS
     return SILENT_ERROR
 
@@ -1505,6 +1584,7 @@ NOTHING, SILENT, ASKED = (0, 0, 0, 0), (0, 1, 0, 0), (0, 0, 1, 0)
 _COSTS = {CORRECT: NOTHING, UNDETERMINED: ASKED, PENDING_HIT: ASKED, PENDING_MISS: (0, 0, 2, 0), SILENT_ERROR: SILENT}
 GROUPS = (SKILL, SKILL, RETREAT)  # 动作分三组对应：放技能（RELEASE）、提前结束技能、撤退
 RELEASE = 0
+HISTORY_LIMIT = 64  # 最多试多少种撤退的说法，见 _best_history
 HOME_LIMIT = 256  # 最多试多少种归法，见 _Allocator._homes
 WAY_LIMIT = 256  # 每一步最多留多少种分法，见 _Allocator._trim
 
@@ -1870,7 +1950,6 @@ class _Allocator:
         for number, sides in enumerate(self.members):
             kind = GROUPS[number]
             pairs = dict(self.matched[kind])
-            back = {j: i for i, j in pairs.items()}
             for side in (1, 0):
                 for k in sides[side]:
                     act = (self.tool, self.ref)[side][kind][k]
@@ -1881,9 +1960,6 @@ class _Allocator:
                         possible.insert(0, act.subject)
                     if side == 0 and k in pairs:
                         possible.insert(0, homes[number, 1, pairs[k]][0])
-                    elif side == 1 and len(act.keys) > 1 and k in back:
-                        shared = sorted(act.keys & self.tool[kind][back[k]].keys, key=repr)
-                        possible[:0] = map(self._owner, shared[:1])
                     homes[number, side, k] = list(dict.fromkeys(possible))
         return homes
 
@@ -2018,6 +2094,36 @@ def _same_deploy(tool: _ToolDeploy, ref: _RefDeploy) -> bool:
     )
 
 
+def _best_history(
+    compare_history: Callable[[_History, tuple[Any, ...]], dict[str, Any] | None], totals: tuple[Any, ...]
+) -> dict[str, Any]:
+    """人写作业里参照无法核对的撤退撤了谁有几种说法时（_History），按每一种各比较一遍，取静默错误最少的，其次待确认最少的，
+    一样时取前面的。看得清的动作因此都在同一种说法里比较。compare_history 是 _compare_actions，totals 见那里。"""
+
+    def cost(counts: dict[str, dict[str, int]]) -> tuple[int, int]:
+        rows = counts.values()
+        return sum(row[SILENT_ERROR] for row in rows), sum(row[PENDING_HIT] + row[PENDING_MISS] for row in rows)
+
+    def attempt(history: _History) -> tuple[tuple[int, int], _History, tuple[Any, ...], dict[str, Any] | None]:
+        found = deepcopy(totals)
+        result = compare_history(history, found)
+        return cost(found[0]), history, found, result
+
+    best = attempt(_History([]))  # 要认的单位都还在场，总是说得通
+    plan, tried = best[1].following(), 1
+    while plan is not None and best[0] > cost(totals[0]):
+        if tried == HISTORY_LIMIT:
+            best = attempt(_History(best[1].plan, capped=True))
+            break
+        found = attempt(_History(plan))
+        if found[3] is not None and found[0] < best[0]:
+            best = found
+        plan, tried = found[1].following(), tried + 1
+    for total, part in zip(totals, best[2]):
+        total.update(part)
+    return best[3]
+
+
 def _compare_actions(
     draft: dict[str, Any],
     reference: dict[str, Any],
@@ -2032,7 +2138,8 @@ def _compare_actions(
     stops: Collection[int],
     releases: Mapping[str, tuple[int | None, bool | None]],
     unverifiable: Collection[str],
-) -> dict[str, Any]:
+    history: _History,
+) -> dict[str, Any] | None:
     """部署以外的动作的比较，以及漏掉和多出的部署的计分；返回要并入比较结果的部分。totals 是（各字段的计数，部署顺序按成因
     拆开的计数，参照无法核对的字段数），结果加到里面。
 
@@ -2041,7 +2148,8 @@ def _compare_actions(
     静默错误；多出的子弹时间后面的动作也是选“删除”就去掉的（多出、带删除候选，或部署对应选定删除的部署）时，定稿
     跟着删除这个子弹时间，同样计“待确认且候选中有正确值”。即时还是择时、技能和撤退与部署之间的先后只记录，不计分。
     stops 是人写作业里提前结束技能的技能动作，releases 是清单标注的释放。技能、撤退、子弹时间和技能用法的对应，以及人写作业里
-    参照无法核对（unverifiable）的动作算作草稿的哪个动作，由 _Allocator 一起决定；草稿里没有时不算漏掉。"""
+    参照无法核对（unverifiable）的动作算作草稿的哪个动作，由 _Allocator 一起决定；草稿里没有时不算漏掉。人写作业的动作按 history
+    这一种说法认目标，说不通时返回 None。"""
     counts, breakdown, blind_counts = totals
     copilot = draft["copilot"]
     tool_actions, ref_actions = copilot["actions"], reference["actions"]
@@ -2090,18 +2198,13 @@ def _compare_actions(
         ref_units.append(_Unit(*who, ("pair", j) if j in tool_pair.values() else alone, who))
     tool_operators = {o.get("name") for o in copilot["opers"]}
     tool_acts, tool_other = _walk(
-        tool_actions, protocol, units, tool_operators, tool_units, tool_options, _deletable(draft)
+        tool_actions, protocol, units, tool_operators, tool_units, tool_options, _deletable(draft), _History([])
     )
     ref_acts, ref_other = _walk(
-        ref_actions, protocol, units, operator_entries(reference), ref_units, ref_options, (), unverifiable
+        ref_actions, protocol, units, operator_entries(reference), ref_units, ref_options, (), history, unverifiable
     )
-    # 看不清的撤退之后，按名字写的技能用法动作说不准是哪一个同名单位时，认草稿也写了技能用法动作的那一个
-    switched = Counter(act.subject for act in tool_acts[SKILL_USAGE])
-    for j, act in enumerate(ref_acts[SKILL_USAGE]):
-        possible = sorted(act.keys, key=repr) if len(act.keys) > 1 else []
-        subject = next((key for key in possible if switched[key] > 0), act.subject)
-        switched[subject] -= 1
-        ref_acts[SKILL_USAGE][j] = replace(act, subject=subject)
+    if not history.valid:
+        return None
     ordered: dict[str, list[tuple[int, int]]] = {}
     moved: dict[str, list[tuple[int, int]]] = {}
     tool_stops = {int(p.rsplit("/", 1)[1]) for p in draft.get("skill_stops", [])}
@@ -2166,6 +2269,7 @@ def _compare_actions(
         removed | {tool[i].action for i in alignment.extra if tool[i].deletable},
         lambda index: checked(index, placed),
     ).solve()
+    plan = replace(plan, capped=plan.capped or history.capped)
     for kind in (SKILL, RETREAT):
         chosen = set(plan.clear[kind])
         if not chosen <= set(ordered[kind] + moved[kind]):
