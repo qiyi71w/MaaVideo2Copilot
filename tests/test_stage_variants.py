@@ -320,6 +320,7 @@ def images(items):
         ("开始突袭", (3, None, None, None, None), 2, "拍到了“开始突袭”的画面", ["pre-battle.jpg"]),
         ("开始行动", (1, None, None, 7, None), 1, "拍到了普通的开战前画面", ["pre-battle.jpg"]),
         ("开始行动", (3, 3, 3, 1, 1), 1, "拍到了普通的开战前画面", ["pre-battle.jpg"]),
+        ("开始突袭", (3, 3, 3, 3, 1), 2, "拍到了“开始突袭”的画面", ["pre-battle.jpg"]),
     ],
     ids=[
         "raid-life",
@@ -329,6 +330,7 @@ def images(items):
         "single-normal-read",
         "single-raid-read",
         "both-values-read",
+        "other-value-read-once",
     ],
 )
 def test_life_decides_before_the_pre_battle_screen(played, button, lives, difficulty, note, shown):

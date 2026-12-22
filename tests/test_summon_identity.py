@@ -335,7 +335,7 @@ def test_hint_for_an_unresolved_category_when_the_operator_card_is_waiting():
 
 
 def test_screen_readings_outweigh_a_roster_without_the_operator():
-    # 编队名单可能漏读：画面读数说是干员时，不因为编队名单里没有就唯一判成召唤物；干员名因此列为待确认项
+    # 编队名单可能漏读：画面读数说是干员时，不因为编队名单里没有就唯一判成召唤物；只记下不在编队名单里，名字把握不够时才问
     operator = identify("Mon3tr", signals=DeploySignals(cost_drop=17, summon_panel=False), roster=("凯尔希",))
     assert kinds(operator) == [OPERATOR]
     assert Flag.NOT_IN_ROSTER in operator.flags(("凯尔希",))

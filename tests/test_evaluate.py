@@ -614,9 +614,18 @@ def test_null_correction_leaves_the_field_uncompared_but_name_and_order_still_co
     assert counts(entry, "location") == counts(entry, "direction") == {"correct": 1}
     assert counts(entry, "operator") == {"correct": 2} and counts(entry, "order") == {"correct": 1}
     assert entry["positions"][1]["location"] == {"tool": [9, 9], "reference": None, "result": "not_compared"}
-    marked = {"location": 1, "direction": 1}
-    assert entry["reference_unverifiable"] == result["reference_unverifiable"]
-    assert {f: n for f, n in result["reference_unverifiable"].items() if n} == marked
+    marked = {
+        "operator": 0,
+        "skill": 0,
+        "location": 1,
+        "direction": 1,
+        "skill_action": 0,
+        "retreat": 0,
+        "bullet_time": 0,
+        "skill_usage": 0,
+        "difficulty": 0,
+    }
+    assert entry["reference_unverifiable"] == result["reference_unverifiable"] == marked
     assert "参照无法核对、未比较的字段：格子 1 个，朝向 1 个" in summary_lines(result)
     assert "  s1：格子 1 个，朝向 1 个" in summary_lines(result)
 
@@ -986,6 +995,14 @@ def test_every_against_a_limited_count_is_undetermined_only_when_the_battle_matc
         # 既不算正确也不算静默错误；换成技能用法写的那些技能动作不另报漏掉或多出
         assert counts(result, "skill_usage") == {} and counts(result, "skill_action") == {}
         assert results(result, "Skill") == ["normalized"] * count
+
+
+@pytest.mark.parametrize(("event", "undetermined"), [(RELEASED, 1), (UNSURE, 0)])
+def test_unsure_release_is_not_evidence_even_when_the_count_matches(event, undetermined):
+    draft = seen(raw_draft([deploy(X, [5, 3])], {X: 1}), event)
+    result = compare(draft.data, raw_reference([deploy(X, [5, 3]), act("Skill", name=X)], {X: 0}), PROTOCOL)
+    assert result["undetermined"] == undetermined
+    assert counts(result, "skill_usage") == ({} if undetermined else {"silent_error": 1})
 
 
 def test_undetermined_usage_only_folds_the_releases_of_that_unit():
@@ -1885,8 +1902,12 @@ def test_unverifiable_skill_usage_still_checks_the_skill_actions(usage, tool_ski
 
 def test_unverifiable_usage_action_marks_that_unit():
     actions = [deploy(X, [5, 3]), act("SkillUsage", name=X, skill_usage=1)]
-    result = blind(raw_draft(actions[:1], {X: 0}), raw_reference(actions, {X: 0}), "/actions/1/skill_usage")
-    assert silent(result) == {} and unverifiable(result) == {"skill_usage": 1}
+    # 草稿写好了就用仅一次：不标时和人写作业不同，标了以后不比较，也不会拿 null 当成不自动来比。
+    draft, truth = raw_draft(actions[:1], {X: (2, 1)}), raw_reference(actions, {X: 0})
+    assert silent(blind(draft, truth)) == {"skill_usage": 1}
+    result = blind(draft, truth, "/actions/1/skill_usage")
+    assert [u["result"] for u in result["skill_usage"]] == ["not_compared"]
+    assert counts(result, "skill_usage") == {} and unverifiable(result) == {"skill_usage": 1}
 
 
 @pytest.mark.parametrize(
@@ -2249,6 +2270,12 @@ def test_later_correction_takes_the_mark_back(tmp_path):
     marks = [null("/actions/1/location"), {"pointer": "/actions", "value": reference(A)["actions"], "reason": "补动作"}]
     result = scored(tmp_path, Draft((A[0], [9, 9], "Up")), marks, reference(A))
     assert unverifiable(result) == {} and result["silent_errors"] == 1
+    # 换上的动作自己把格子写成 null：不是标注，照常拒绝。
+    replaced = reference(A)["actions"]
+    replaced[1]["location"] = None
+    marks[1] = {**marks[1], "value": replaced}
+    with pytest.raises(ManifestError, match="/actions/1"):
+        prepare(write_manifest(tmp_path, marks, reference(A)), tmp_path / "videos", PROTOCOL)
 
 
 def test_mark_on_a_group_member_that_took_the_field(tmp_path):
