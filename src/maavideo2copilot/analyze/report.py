@@ -181,7 +181,9 @@ def _target(copilot: dict[str, Any], kinds: list[Any], item: PendingJSON) -> str
     kind = kinds[i] if i is not None and i < len(kinds) else None
     field = _field(tokens[2], kind) if len(tokens) == 3 else None
     if item["kind"] == REVIEW and i is not None:
-        return f"{_gap(len(copilot.get('actions', [])), i)}：可能剪掉了一段，有没有少了动作"
+        missed = item.get("missed_deploys")
+        what = f"可能漏认了 {missed} 次部署" if missed else "可能剪掉了一段，有没有少了动作"
+        return f"{_gap(len(copilot.get('actions', [])), i)}：{what}"
     if i is not None and len(tokens) in (2, 3):
         label = _action_label(copilot.get("actions", []), kinds, i)
         if field:
@@ -406,9 +408,15 @@ def _cut_row(item: PendingJSON) -> str:
     """时间线里核对型待确认项指向的位置。"""
     pid = _e(item["id"])
     span = _span(item["evidence"])
+    missed = item.get("missed_deploys")
+    label, what, ask = (
+        ("可能漏认", f"可能漏认了 {_e(missed)} 次部署", "有没有漏掉部署")
+        if missed
+        else ("可能剪辑", "可能剪掉了一段", "有没有少了动作")
+    )
     return (
-        f'<li class="cut" id="cut-{pid}"><div class="n">可能剪辑</div><div class="body">'
-        f'<p class="flags">{span}这里可能剪掉了一段。待确认：<a href="#{pid}">{pid} 有没有少了动作</a></p></div></li>'
+        f'<li class="cut" id="cut-{pid}"><div class="n">{label}</div><div class="body">'
+        f'<p class="flags">{span}这里{what}。待确认：<a href="#{pid}">{pid} {ask}</a></p></div></li>'
     )
 
 
@@ -454,6 +462,8 @@ def _event_label(item: UnitEventJSON) -> str:
         return "点选单位"
     if item.get("trigger") == "auto":
         return "自动技能"
+    if item.get("unsure"):
+        return "可能释放"
     return "技能释放" if item.get("released") is not None else "技能就绪"
 
 
@@ -524,10 +534,13 @@ def _timeline(draft: DraftJSON) -> str:
             left_from.setdefault(unit, []).append(x)
 
     def happenings(i: int) -> list[str]:
-        """第 i 个动作之前的点选、技能事件和离场，按时间排列。"""
-        rows = [(item.get("video_time") or 0.0, _event_row(item, actions, kinds)) for item in events.get(i, [])]
-        rows += [(item.get("video_time") or 0.0, _leave_row(item, actions, kinds)) for item in leaves.get(i, [])]
-        return [row for _, row in sorted(rows, key=lambda r: r[0])]
+        """第 i 个动作之前的离场、镜头移动、点选和技能事件，按时间排列，时刻相同时按这个次序；镜头移动按开始的时刻。"""
+        rows = [(item.get("video_time"), _leave_row(item, actions, kinds)) for item in leaves.get(i, [])]
+        for hint in moves.get(i, []):
+            times = [e["video_time"] for e in hint.get("evidence", []) if _number(e.get("video_time"))]
+            rows.append((min(times, default=None), _camera_row(hint)))
+        rows += [(item.get("video_time"), _event_row(item, actions, kinds)) for item in events.get(i, [])]
+        return [row for _, row in sorted(rows, key=lambda r: r[0] or 0.0)]
 
     timings = draft.get("action_timing", [])
     stops = {i for p in draft.get("skill_stops", []) if (i := _index(_tokens(p), "actions")) is not None}
@@ -539,7 +552,6 @@ def _timeline(draft: DraftJSON) -> str:
     rows = []
     for i, action in enumerate(actions):
         rows += [_cut_row(item) for item in cuts.get(i, [])]
-        rows += [_camera_row(hint) for hint in moves.get(i, [])]
         rows += happenings(i)
         # 动作的时刻（部署是费用骤降的那一帧，没有骤降的部署是拖卡界面结束后的第一帧）写在左栏：游戏时钟和视频时间。
         # 各条证据的视频时间写在每张证据图下面。
@@ -560,8 +572,7 @@ def _timeline(draft: DraftJSON) -> str:
             f"{flags}{_hint_links(hints.get(i, []))}{_leave_links(left_from.get(i, []))}{figures}</div></li>"
         )
     rows += [_cut_row(item) for i, group in sorted(cuts.items()) if i >= len(actions) for item in group]
-    rows += [_camera_row(hint) for i, group in sorted(moves.items()) if i >= len(actions) for hint in group]
-    rows += [row for i in sorted(set(events) | set(leaves)) if i >= len(actions) for row in happenings(i)]
+    rows += [row for i in sorted({*events, *leaves, *moves}) if i >= len(actions) for row in happenings(i)]
     return f'<ol class="timeline">{"".join(rows)}</ol>'
 
 
@@ -614,7 +625,7 @@ def _optional(value: Any) -> str:
 
 
 def _difficulty(value: Any, basis: DifficultyBasisJSON, pid: str | None) -> str:
-    """难度、它的依据和开战前画面的证据图；列为待确认项时链接到那一项。"""
+    """难度、它的依据和证据图（开战前画面、读到目标生命的画面）；列为待确认项时链接到那一项。"""
     link = f' <a href="#{_e(pid)}">{_e(pid)}</a>' if pid else ""
     shown = f'{_value("difficulty", value)}{link}<p class="basis">依据：{_e(basis["note"])}</p>'
     return shown + (_evidence(basis["evidence"]) if basis["evidence"] else "")

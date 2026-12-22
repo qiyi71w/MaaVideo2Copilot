@@ -352,7 +352,8 @@ def _review_issues(copilot: dict[str, Any], item: dict[str, Any], label: str) ->
     时 actions 里要有补上的动作，选了没有漏掉时 actions 要是空的。"""
     m = _ACTION_POINTER.fullmatch(item["pointer"])
     if m is None or int(m.group(1)) > len(copilot["actions"]):
-        return [f"{label}：核对型待确认项必须指向作业里的一个位置，/actions/N 表示第 N 个动作之前"]
+        where = "/actions/N 是第 N+1 个动作（从 0 数的第 N 个）之前"
+        return [f"{label}：核对型待确认项必须指向作业里的一个位置，{where}"]
     chosen, added = item["chosen"], item.get("actions")
     if not isinstance(added, list):
         return [f"{label}：核对型待确认项必须有 actions 数组，用来写补上的动作"]

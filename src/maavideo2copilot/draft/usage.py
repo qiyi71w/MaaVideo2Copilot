@@ -1,5 +1,5 @@
-"""技能用法的释放效果：MAA 按一次技能用法设定（skill_usage、skill_times）会怎样释放技能。草稿编译（几种可能的写法
-效果相同时不问）和评估比较（按效果比较技能用法）共用这一套归一。"""
+"""技能用法的释放效果：MAA 按一次技能用法设定（skill_usage、skill_times）会怎样释放技能。草稿编译用 same_release 判断几种
+可能的写法要不要问；评估按释放效果比较技能用法，只有列为待确认项的候选才用 same_release。"""
 
 from typing import Any
 
@@ -23,8 +23,8 @@ def release_effect(usage: Any, times: Any) -> Any:
 
 
 def same_release(a: Any, b: Any) -> bool:
-    """两种释放效果在执行上相同：取值相同，或者一边是好了就用、另一边释放至少两次（每次都即时的两次以上释放就写成
-    好了就用）。"""
+    """列候选时不区分的两种释放效果：取值相同，或者一边是好了就用、另一边释放至少两次（每次都即时的两次以上释放就写成
+    好了就用）。不表示两种写法执行等效：打得慢一些时，好了就用可能多放一次。"""
     count = b if a == EVERY else a if b == EVERY else None
     return a == b or (is_int(count) and count >= 2)
 

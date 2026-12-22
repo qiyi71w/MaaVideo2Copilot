@@ -12,11 +12,18 @@ from typing import Any
 
 from maavideo2copilot.draft.finalize import locate
 from maavideo2copilot.draft.protocol import CopilotProtocol, action_type, is_int
-from maavideo2copilot.evaluate.compare import InvalidReference, check_reference, check_structure, operator_entries
+from maavideo2copilot.evaluate.compare import (
+    DIFFICULTY,
+    InvalidReference,
+    check_reference,
+    check_structure,
+    operator_entries,
+)
+from maavideo2copilot.observation import SkillTrigger
 from maavideo2copilot.resources import Resources, UnknownOperator
 
-# 游戏数据技能表 skillType 里 MAA 不会点技能按钮释放的两种：自动触发和被动。
-SELF_TRIGGERED = ("AUTO", "PASSIVE")
+# MAA 不会点技能按钮释放的两种技能：自动触发和被动。
+SELF_TRIGGERED = {SkillTrigger.AUTO, SkillTrigger.PASSIVE}
 
 COPILOT_SITE = "https://prts.maa.plus/copilot/get/{id}"
 _SAMPLE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
@@ -43,6 +50,16 @@ class StopNote:
 
 
 @dataclass(frozen=True)
+class ReleaseNote:
+    """一名干员在这个对局里放技能的标注：放了几次（提前结束技能不算），有没有技能好了却放着不用。看不清的一项是 None。"""
+
+    operator: str
+    releases: int | None
+    unused: bool | None
+    reason: str
+
+
+@dataclass(frozen=True)
 class Sample:
     id: str
     video: str  # 视频根目录下的相对路径，或者绝对路径
@@ -53,16 +70,33 @@ class Sample:
     notes: str
     corrections: tuple[Correction, ...]
     stops: tuple[StopNote, ...] = ()
+    releases: tuple[ReleaseNote, ...] = ()
 
     @property
     def unverifiable(self) -> frozenset[str]:
-        """标签更正写了 null 的位置：部署的格子或朝向在画面上无法唯一认定，评估不比较（见 compare.reference_deploys）。"""
-        return frozenset(c.pointer for c in self.corrections if c.value is None)
+        """标签更正写了 null 的位置：这个字段参照无法核对，评估不比较（见 compare.reference_deploys 和 compare.compare）。
+        更正按顺序生效：后面的更正又改了同一处，或者换掉了它所在的对象时，标注不再有效。"""
+        marks: set[str] = set()
+        for c in self.corrections:
+            marks = {m for m in marks if m != c.pointer and not m.startswith(f"{c.pointer}/")}
+            if c.value is None:
+                marks.add(c.pointer)
+        return frozenset(marks)
+
+    @property
+    def difficulty(self) -> int | None:
+        """标签更正标的难度（见 compare.compare）；没标，或者标为参照无法核对时是 None。人写作业原来写的难度没有核对过，不用。"""
+        return next((c.value for c in reversed(self.corrections) if c.pointer == DIFFICULTY), None)
 
     @property
     def skill_stops(self) -> frozenset[int]:
         """人写作业里表示提前结束技能的技能动作的下标（见 compare.compare 的 stops）。"""
         return frozenset(s.action for s in self.stops)
+
+    @property
+    def skill_releases(self) -> dict[str, tuple[int | None, bool | None]]:
+        """各干员放了几次技能、有没有好了却放着不用（见 compare.compare 的 releases）。"""
+        return {r.operator: (r.releases, r.unused) for r in self.releases}
 
 
 @dataclass(frozen=True)
@@ -105,7 +139,10 @@ def _corrections(item: dict[str, Any], where: str) -> tuple[Correction, ...]:
         pointer = _text(c, "pointer", at)
         if not pointer.startswith("/"):
             raise ManifestError(f"{at} 的 pointer 必须是以 / 开头的 JSON Pointer")
-        result.append(Correction(pointer, c["value"], _text(c, "reason", at)))
+        value = c["value"]
+        if pointer == DIFFICULTY and not (value is None or is_int(value) and value in (1, 2)):
+            raise ManifestError(f"{at} 标的难度必须是对局里打的那一种：1（普通）或 2（突袭），看不出来时写 null")
+        result.append(Correction(pointer, value, _text(c, "reason", at)))
     return tuple(result)
 
 
@@ -119,6 +156,27 @@ def _stops(item: dict[str, Any], where: str) -> tuple[StopNote, ...]:
         if not isinstance(s, dict) or not is_int(s.get("action")) or s["action"] < 0:
             raise ManifestError(f"{at} 必须是含 action（人写作业动作的下标，从 0 数）和 reason 的对象")
         result.append(StopNote(s["action"], _text(s, "reason", at)))
+    return tuple(result)
+
+
+def _releases(item: dict[str, Any], where: str) -> tuple[ReleaseNote, ...]:
+    raw = item.get("skill_releases", [])
+    if not isinstance(raw, list):
+        raise ManifestError(f"{where} 的 skill_releases 必须是列表")
+    result: list[ReleaseNote] = []
+    for n, r in enumerate(raw, 1):
+        at = f"{where} 的第 {n} 条放技能标注"
+        if not isinstance(r, dict) or not {"releases", "unused"} <= r.keys():
+            raise ManifestError(f"{at} 必须是含 operator、releases、unused 和 reason 的对象，看不清的写 null")
+        operator = _text(r, "operator", at)
+        releases, unused = r["releases"], r["unused"]
+        if not (releases is None or is_int(releases) and releases >= 0):
+            raise ManifestError(f"{at} 的 releases 必须是放技能的次数（从 0 开始的整数），看不清时写 null")
+        if not (unused is None or isinstance(unused, bool)):
+            raise ManifestError(f"{at} 的 unused 必须是 true 或 false，看不清时写 null")
+        if any(note.operator == operator for note in result):
+            raise ManifestError(f"{at} 的干员 {operator} 前面已经标注过")
+        result.append(ReleaseNote(operator, releases, unused, _text(r, "reason", at)))
     return tuple(result)
 
 
@@ -143,6 +201,7 @@ def _sample(item: Any, n: int) -> Sample:
         notes=_text(item, "notes", where),
         corrections=_corrections(item, where),
         stops=_stops(item, where),
+        releases=_releases(item, where),
     )
 
 
@@ -251,16 +310,20 @@ def prepare(
         except ManifestError as e:
             raise ManifestError(f"样本 {sample.id}：{e}") from None
         try:
-            check_structure(reference, protocol)  # 取召唤物名、技能表之前先确认结构
+            check_structure(reference, protocol, sample.unverifiable)  # 取召唤物名、技能表之前先确认结构
             names = frozenset(units(reference))
             no_skills = frozenset(skill_less(reference))
-            check_reference(reference, protocol, names, no_skills, sample.unverifiable)
+            deploys = check_reference(reference, protocol, names, no_skills, sample.unverifiable)
         except InvalidReference as e:
             raise ManifestError(f"样本 {sample.id} 的人写作业不能用来比较：{e}") from None
         actions = reference.get("actions", [])
         for s in sample.stops:
             if not (s.action < len(actions) and action_type(actions[s.action], protocol) == "Skill"):
                 raise ManifestError(f"样本 {sample.id} 的提前结束技能标注指向的 /actions/{s.action} 不是技能动作")
+        operators = {d.operator for d in deploys if d.is_operator}
+        for r in sample.releases:
+            if r.operator not in operators:
+                raise ManifestError(f"样本 {sample.id} 的放技能标注写的 {r.operator} 不是人写作业里部署的干员")
         symmetric_names = frozenset(symmetric({"opers": list(operator_entries(reference).values())}))
         triggered = self_triggered(reference)
         cases.append(Case(sample, video, reference, names, no_skills, symmetric_names, triggered))
@@ -268,22 +331,20 @@ def prepare(
 
 
 def self_triggered_skills(res: Resources, copilot: Any) -> dict[str, frozenset[int]]:
-    """人写作业干员表和干员组里各干员的自动触发和被动技能（几技能，从 1 数）：游戏数据技能表的 skillType 是 AUTO 或
-    PASSIVE。MAA 只点手动技能的按钮，这些技能不论技能用法写什么都一样。同名的几个形态都有第 n 个技能时，都是自动或
-    被动才算；游戏数据里没有的干员不算。"""
-    # 读技能表的 skillType：资源层的 Skill 还没有触发方式这一项，有了以后改用它。
-    table = res._skill_table
+    """人写作业干员表和干员组里各干员的自动触发和被动技能（几技能，从 1 数），按资源层的触发方式（Skill.trigger）判断。
+    MAA 只点手动技能的按钮，这些技能不论技能用法写什么都一样。同名的几个形态都有第 n 个技能时，都是自动或被动才算；
+    游戏数据里没有的干员不算。"""
     result = {}
     for name in operator_entries(copilot):
-        kinds: dict[int, set[Any]] = {}
+        kinds: dict[int, set[SkillTrigger]] = {}
         for form in res.operators(name):
             try:
                 skills = res.skills(form.char_id)
             except UnknownOperator:
                 continue
             for n, skill in enumerate(skills, 1):
-                kinds.setdefault(n, set()).add(table[skill.skill_id]["levels"][0].get("skillType"))
-        triggered = frozenset(n for n, seen in kinds.items() if seen <= set(SELF_TRIGGERED))
+                kinds.setdefault(n, set()).add(skill.trigger)
+        triggered = frozenset(n for n, seen in kinds.items() if seen <= SELF_TRIGGERED)
         if triggered:
             result[name] = triggered
     return result

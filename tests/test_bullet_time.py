@@ -4,7 +4,7 @@ import copy
 from dataclasses import replace
 
 import pytest
-from test_draft_compiler import cands, compile_, deploy, evidence, items_at, observe, possible_cut
+from test_draft_compiler import cands, compile_, deploy, evidence, items_at, missed_deploy, observe, possible_cut
 from test_summon_flow import choose, deploy_event, draft_of, finalize, rejected
 
 from maavideo2copilot.analyze.pipeline import FollowUp, pause_holds, unit_positions
@@ -429,16 +429,18 @@ def test_bullet_time_name_follows_the_name_chosen_for_the_deploy(res, follower):
     assert names == ["能天使", "能天使", "能天使" if follower == "retreat" else "障碍物"]
 
 
+@pytest.mark.parametrize("gap", [possible_cut, missed_deploy])
 @pytest.mark.parametrize("moved", [False, True], ids=["bullet", "set-location-then-bullet"])
-def test_review_for_a_possible_cut_never_splits_the_bullet_time_from_its_action(moved):
-    """画面突变的核对型待确认项（问这里有没有少了动作）不落在子弹时间这一块中间：补上的动作不能把子弹时间和它后面的
-    动作、或者它前面的设置单位坐标分开。"""
+def test_review_for_missing_actions_never_splits_the_bullet_time_from_its_action(moved, gap):
+    """画面突变和漏认部署的核对型待确认项（问这里有没有少了动作）不落在子弹时间这一块中间：补上的动作不能把子弹时间和
+    它后面的动作、或者它前面的设置单位坐标分开。"""
     obs = two_deploys(opened(30.0, 31.0), 31.1)
     if moved:
         obs = replace(obs, unit_moves=(UnitMove(0, 30.0, cands(((4, 4), 0.99)), evidence(30.0, "位置")),))
     size = 3 if moved else 2  # 这一块从动作 1 开始
     for start in (29.9, 30.0, 30.5, 31.0, 31.05, 31.5, 32.1):
-        draft = compile_(replace(obs, possible_cuts=(possible_cut(start),)))
+        field = "possible_cuts" if gap is possible_cut else "missed_deploys"
+        draft = compile_(replace(obs, **{field: (gap(start),)}))
         assert kinds(draft)[size - 1 : size + 1] == [("BulletTime", "塔露拉"), ("Deploy", "德克萨斯")]
         (review,) = [p for p in draft["pending"] if p["kind"] == "review"]
         assert int(review["pointer"].rsplit("/", 1)[1]) not in range(2, size + 1), start

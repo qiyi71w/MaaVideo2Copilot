@@ -54,7 +54,7 @@ uv run mv2c resources status
 
 然后在 Python 里用 `maavideo2copilot.resources.open_resources()` 逐项取一遍关卡地图、干员数据、技能、模型和协议文档。
 
-第二段加上的识别和编译也用合成的扫描帧、读数序列和事件测试：镜头移动（`test_camera.py`）、点开场上单位和技能就绪、释放（`test_skills.py`）、撤退与离场（`test_retreat.py`）、游戏时钟和费用来源（`test_game_clock.py`）、跳剪的弱依据（`test_jump_cut.py`）、难度候选的先后（`test_difficulty.py`）、即时与择时（`test_instant_timed.py`）、子弹时间（`test_bullet_time.py`）。这些测试证明规则在合成输入上的行为；阈值仍要按下面的办法在真实视频上核对。
+第二段加上的识别和编译也用合成的扫描帧、读数序列和事件测试：镜头移动（`test_camera.py`）、点开场上单位和技能就绪、释放（`test_skills.py`）、撤退与离场（`test_retreat.py`）、游戏时钟和费用来源（`test_game_clock.py`）、跳剪的弱依据（`test_jump_cut.py`）、两种难度的目标生命和难度候选的先后（`test_difficulty.py`）、难度各种依据的采用和矛盾（`test_stage_variants.py`）、漏认部署的检查（`test_missed_deploy.py`）、即时与择时（`test_instant_timed.py`）、子弹时间（`test_bullet_time.py`）。这些测试证明规则在合成输入上的行为；阈值仍要按下面的办法在真实视频上核对。
 
 ## 用真实视频检查识别
 
@@ -71,7 +71,7 @@ uv run mv2c analyze 通关视频.mp4 --out "$(mktemp -d)/out"
 - `src/maavideo2copilot/cli.py`：命令行入口 `mv2c`
 - `src/maavideo2copilot/observation.py`：部署观测，识别流水线交给草稿编译器的内部数据结构
 - `src/maavideo2copilot/resources/`：资源缓存。`upstream.py` 定义两个上游和下载方式，`cache.py` 管理固定版本和缓存目录，`data.py` 提供关卡、干员、技能和模型的查询，`validate.py` 检查下载的文件
-- `src/maavideo2copilot/analyze/`：`mv2c analyze` 的识别流水线。`video.py` 裁黑边、检查画幅并缩放到 1280×720，扫描时逐帧计算相邻两帧的整体差异，`screen.py` 判定画面状态并读取费用、击杀数、倍速、关卡标题、信息面板和编队界面的文字，`admission.py` 是视频准入：切分对局、标出暂停、检查开局和跳剪、按 `--battle` 选定对局，`ocr.py`、`detector.py` 封装文字识别和干员检测模型，`identity.py` 把读到的干员名、技能名和等级对到干员数据上，`projection.py` 把格子投影到画面上，`camera.py` 识别对局中途的镜头移动，`direction_ui.py` 找朝向选择 UI，`direction.py` 按菱形箭头和攻击范围高亮判断朝向（阈值都集中在 `DirectionThresholds`：亮白和橙色像素的颜色范围、选定方向和降噪的像素数、范围高亮的判定、把握的上限和候选下限），`deploy.py` 识别部署、格子和朝向，`skills.py` 识别点开场上单位、技能就绪和释放，并用这些后续证据修正部署的读数，`leave.py` 识别撤退和其他离场，`gameclock.py` 重建游戏时钟、找费用来源和后期变速，`jumpcut.py` 判断跳剪的弱依据，`difficulty.py` 在没拍到开战前画面时给难度候选排先后，`evidence.py` 画证据图，`pipeline.py` 把这些串起来生成部署观测和草稿，`report.py` 只读草稿，把它写成离线的 HTML 报告
+- `src/maavideo2copilot/analyze/`：`mv2c analyze` 的识别流水线。`video.py` 裁黑边、检查画幅并缩放到 1280×720，扫描时逐帧计算相邻两帧的整体差异，`screen.py` 判定画面状态并读取费用、击杀数、倍速、关卡标题、信息面板和编队界面的文字，`admission.py` 是视频准入：切分对局、标出暂停、检查开局和跳剪、按 `--battle` 选定对局，`ocr.py`、`detector.py` 封装文字识别和干员检测模型，`identity.py` 把读到的干员名、技能名和等级对到干员数据上，`projection.py` 把格子投影到画面上，`camera.py` 识别对局中途的镜头移动，`direction_ui.py` 找朝向选择 UI，`direction.py` 按菱形箭头和攻击范围高亮判断朝向（阈值都集中在 `DirectionThresholds`：亮白和橙色像素的颜色范围、选定方向和降噪的像素数、范围高亮的判定、把握的上限和候选下限），`deploy.py` 识别部署、格子和朝向，`skills.py` 识别点开场上单位、技能就绪和释放，并用这些后续证据修正部署的读数，`leave.py` 识别撤退和其他离场，`gameclock.py` 重建游戏时钟、找费用来源和后期变速，`jumpcut.py` 判断跳剪的弱依据，`difficulty.py` 按对局里读到的目标生命判断难度，定不下来时给候选排先后，`missed.py` 拿“剩余可放置角色”的减少核对部署，找出漏认的次数和位置，`evidence.py` 画证据图，`pipeline.py` 把这些串起来生成部署观测和草稿，`report.py` 只读草稿，把它写成离线的 HTML 报告
 - `src/maavideo2copilot/draft/`：草稿和定稿。`format.py` 定义草稿的 JSON 格式和待确认项的类型，`compiler.py` 把部署观测编译成草稿（含判定待确认项的阈值），`timing.py` 判断即时与择时、写时机条件，`usage.py` 归一技能用法的释放效果（草稿编译和评估共用），`finalize.py` 是 `mv2c finalize`：写回待确认项的选定值、插入补上的动作、整理干员表，检查后写出作业，`protocol.py` 从固定提交的协议文档读出取值范围并检查作业是否符合协议
 - `src/maavideo2copilot/evaluate/`：`mv2c evaluate`。`manifest.py` 读样本清单、取人写作业并应用标签更正，`compare.py` 按[比较规则](evaluation.md#比较规则)比较一份草稿和人写作业，`run.py` 逐个样本运行 analyze 并汇总
 - `eval/`：五份样本清单，用法见[评估](evaluation.md)：`samples.json` 是回归集，`summon-device.json` 是召唤物和关卡装置的验收样本，`timing-actions.json` 是择时、技能、撤退和子弹时间的验收样本，`calibration.json` 是只用来定阈值的校准集，`mobile.json` 用来确认手机上录制的视频被拒收

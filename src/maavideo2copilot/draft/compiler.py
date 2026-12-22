@@ -54,6 +54,7 @@ from maavideo2copilot.observation import (
     DeploymentObservation,
     DeviceSkill,
     Difficulty,
+    DifficultyBasis,
     DifficultyDecision,
     Direction,
     Doubt,
@@ -61,7 +62,7 @@ from maavideo2copilot.observation import (
     Flag,
     GameClock,
     LeaveReason,
-    PossibleCut,
+    MissedDeploy,
     ReleaseBasis,
     Retreat,
     SkillEvent,
@@ -90,7 +91,7 @@ class Threshold:
 @dataclass(frozen=True)
 class Thresholds:
     """判定待确认项的阈值：干员名、几技能、格子、朝向各一组，在校准集上定（见 docs/draft.md）；关卡、职业 role 和
-    单位类别用 other。
+    单位类别用 other。不在编队名单里的干员，名字用 off_roster。
 
     校准集上（工单 07，按最终代码扫描；差距阈值 0.2）：干员名受影响的 95 项最高候选都对、把握都在 0.937 以上，0.95
     会多问 6 项，保持 0.9；几技能 75 项都对，最低的两项是 0.709 和 0.833，放到 0.7；格子最高候选错的项把握最高
@@ -99,6 +100,7 @@ class Thresholds:
     次高的差距大多在 0.2 以上，差距帮不上忙，各字段都保持 0.2。"""
 
     name: Threshold = Threshold(min_confidence=0.9, min_margin=0.2)
+    off_roster: Threshold = Threshold(min_confidence=0.95, min_margin=0.2)
     skill: Threshold = Threshold(min_confidence=0.7, min_margin=0.2)
     location: Threshold = Threshold(min_confidence=0.9, min_margin=0.2)
     direction: Threshold = Threshold(min_confidence=0.85, min_margin=0.2)
@@ -176,6 +178,11 @@ CUT_REASON = (
     '对照前后画面和视频：没有漏掉动作时选 "none_missing"；漏掉了动作时，把它们按作业里动作的写法依次写进这一项的 '
     'actions，再选 "inserted"'
 )
+MISSED_DEPLOY_REASON = (
+    '对照前后画面和视频：没有漏时选 "none_missing"；漏了时，把缺的部署按作业里动作的写法依次写进这一项的 actions，再选 '
+    '"inserted"。补上的是干员时，干员表里已有这名干员的，沿用原条目并核对技能用法；没有的，在末尾加上并写好技能用法。'
+    "工具也没有认出这名干员这次上场以后的技能动作和撤退，要在它们的位置手工加核对型待确认项补上"
+)
 VIEW_UNKNOWN_REASON = (
     "这次部署在镜头移动以后，移动后的视角从画面上估不出来：候选是在按朝向选择界面推测的几种视角下换算出的格子，"
     "对照视频确认"
@@ -191,10 +198,12 @@ UNIT_MOVE_REASON = (
     "这名单位部署后会自己移动，MAA 按名字找它时用的是登记的格子：这里先把登记的格子改成它现在所在的格子。"
     "候选含它登记的格子（部署格或上一次改过的格子），按视频选作者点开它时它所在的格子"
 )
-DIFFICULTY_REASON = (
-    "没有拍到本关的开战前画面，看不出打的是普通还是突袭。MAA 按这一项生成普通或突袭任务，选错了会在另一种模式下打："
-    "部署费用和敌人都不一样，整局节奏会错位"
+_DIFFICULTY_STAKES = "MAA 按这一项生成普通或突袭任务，选错了会在另一种模式下打：部署费用和敌人都不一样，整局节奏会错位"
+DIFFICULTY_REASON = f"没有拍到本关的开战前画面，看不出打的是普通还是突袭。{_DIFFICULTY_STAKES}"
+DIFFICULTY_CONFLICT_REASON = (
+    f"开战前画面的按钮是“开始突袭”，对局里的目标生命却是普通，两者不一致，要对照两张证据图选定。{_DIFFICULTY_STAKES}"
 )
+DIFFICULTY_CONFLICT_HINT = "突袭排在前面，分析时暂按突袭"
 _ELITES = ("精零", "精一", "精二")
 
 
@@ -239,6 +248,12 @@ def uncertainty(candidates: tuple[Candidate[Any], ...], threshold: Threshold) ->
     if top - second < min_margin:
         reasons.append(f"最高与次高把握之差 {_shown(top - second)} 低于 {_shown(min_margin)}")
     return reasons
+
+
+def _name_settled(event: DeployEvent, thresholds: Thresholds) -> bool:
+    """名字不用列为待确认项。编队名单可能漏读，不在编队名单里的干员名字读得更准时也直接采用。"""
+    off_roster = Flag.NOT_IN_ROSTER in event.flags
+    return not uncertainty(event.name, thresholds.off_roster if off_roster else thresholds.name)
 
 
 def _details(source: Source) -> str:
@@ -309,14 +324,13 @@ class _Builder:
         candidates: list[CandidateJSON] = [{"value": KEEP, "confidence": None}, {"value": DELETE, "confidence": None}]
         self.add(pointer, ACTION, [reason], candidates, evidence)
 
-    def review(self, pointer: str, cut: PossibleCut) -> None:
-        """核对型待确认项：pointer 指向一个位置（/actions/N 是第 N+1 个动作（从 0 数的第 N 个）之前），这里可能剪掉了一段、
-        少了动作。"""
+    def review(self, pointer: str, reasons: list[str], evidence: tuple[Evidence, ...]) -> None:
+        """核对型待确认项：pointer 指向一个位置（/actions/N 是第 N+1 个动作（从 0 数的第 N 个）之前），这里可能少了动作。"""
         candidates: list[CandidateJSON] = [
             {"value": NONE_MISSING, "confidence": None},
             {"value": INSERTED, "confidence": None},
         ]
-        self.add(pointer, REVIEW, [cut.reason, CUT_REASON], candidates, cut.evidence)
+        self.add(pointer, REVIEW, reasons, candidates, evidence)
         self.pending[-1]["actions"] = []
 
     def category(self, pointer: str, name: Any, event: DeployEvent) -> None:
@@ -449,13 +463,14 @@ def compile_draft(
                 )
             continue
         d = index_of[id(event)]
+        named = _name_settled(event, thresholds)
         if Flag.NOT_IN_ROSTER in event.flags:
             name = b.field(
                 f"{where}/name",
                 event.name,
                 event.evidence,
-                thresholds.name,
-                extra_reasons=(NOT_IN_ROSTER_REASON,),
+                thresholds.off_roster,
+                extra_reasons=() if named else (NOT_IN_ROSTER_REASON,),
                 extra_values=tuple(n for n in obs.roster if n not in deployed),
             )
         else:
@@ -488,7 +503,6 @@ def compile_draft(
                 if flag in event.flags
             ),
         )
-        named = Flag.NOT_IN_ROSTER not in event.flags and not uncertainty(event.name, thresholds.name)
         if event.direction_free and named and not unsure:
             # 朝向不影响执行的干员（Identifier.direction_free）：写最可能的朝向，不列待确认项。名字或类别还要确认时，换成别的单位
             # 朝向可能就有影响，仍按下面的规则判断。
@@ -549,9 +563,14 @@ def compile_draft(
             n -= 1
         return n
 
-    for cut in obs.possible_cuts:
-        # 指向突变后的第一个动作之前：突变前（含突变前那一刻）的动作都排在它前面
-        b.review(f"/actions/{outside_bullet(sum(1 for item in timeline if item[0] <= cut.start))}", cut)
+    for gap in sorted((*obs.possible_cuts, *obs.missed_deploys), key=lambda g: g.start):
+        # 指向变化后的第一个动作之前：变化前（含变化前那一刻）的动作都排在它前面
+        where = f"/actions/{outside_bullet(sum(1 for item in timeline if item[0] <= gap.start))}"
+        if isinstance(gap, MissedDeploy):
+            b.review(where, [_missed_reason(gap), MISSED_DEPLOY_REASON], gap.evidence)
+            b.pending[-1]["missed_deploys"] = gap.count
+        else:
+            b.review(where, [gap.reason, CUT_REASON], gap.evidence)
 
     opers = []
     for i, (name, event) in enumerate(first_deploy.items()):
@@ -567,15 +586,21 @@ def compile_draft(
         sure = sum(e.released is not None and not e.unsure for e in manual)
         possible = range(sure, sure + (2 if unread else sum(e.unsure for e in manual)) + 1)
         written = usage_for(released)
-        # 各种可能写出来在执行上都一样（draft.usage.same_release，评估按同一套归一比较）时，没有要问的
+        # 各种可能写出来在列候选时都不区分（draft.usage.same_release）时，没有要问的
         alike = all(same_release(release_effect(*usage_for(n)), release_effect(*written)) for n in possible)
-        # 几技能已定、这个技能是自动触发或被动的：MAA 不用去点它，技能用法写 0，看不看得到就绪标记都不影响
         triggers = {s.number: s.trigger for s in event.skills}
-        settled = event.skill and not uncertainty(event.skill, thresholds.skill)
-        not_pressed = settled and triggers.get(_ranked(event.skill)[0].value) in (
-            SkillTrigger.AUTO,
-            SkillTrigger.PASSIVE,
+        top = _ranked(event.skill)[0].value if event.skill else None
+        self_triggered = triggers.get(top) in (SkillTrigger.AUTO, SkillTrigger.PASSIVE)
+        # 名字定了、这名干员各次部署读到的技能名合起来也只对得上一个技能：就是它，不看读字的把握。头顶出现过就绪标记
+        # （只有手动技能有）而这个技能是自动触发或被动的，两边矛盾，不直接采用
+        only = (
+            _name_settled(event, thresholds)
+            and len({c.value for d in mine for c in obs.deployments[d].skill}) == 1
+            and not (self_triggered and any(e.ready_start is not None for e in manual))
         )
+        settled = bool(event.skill) and (only or not uncertainty(event.skill, thresholds.skill))
+        # 几技能已定、这个技能是自动触发或被动的：MAA 不用去点它，技能用法写 0，看不看得到就绪标记都不影响
+        not_pressed = settled and self_triggered
         # 有择时释放的干员干员表里一定写不自动（释放写在技能动作里），拿不准的释放在动作时间线的技能事件里说明
         doubts = (
             []
@@ -602,9 +627,9 @@ def compile_draft(
             ]
         )
         quiet = not released and not doubts and _skill_free(event, unsure_at, position, thresholds)
-        if quiet and uncertainty(event.skill, thresholds.skill):
-            # 整局没放过技能，各技能都是手动触发、没有被动：带哪个技能都不影响执行，取最可能的，不问
-            skill = _json_value(_ranked(event.skill)[0].value) if event.skill else min(s.number for s in event.skills)
+        if settled or quiet:
+            # quiet：整局没放过技能，各技能都是手动触发、没有被动：带哪个技能都不影响执行，取最可能的，不问
+            skill = _json_value(top) if event.skill else min(s.number for s in event.skills)
         else:
             skill = b.field(f"/opers/{i}/skill", event.skill, event.evidence, thresholds.skill)
         if skill == 0:
@@ -675,8 +700,13 @@ def compile_draft(
 
 
 def _difficulty_pending(b: _Builder, decision: DifficultyDecision) -> None:
-    """没拍到本关开战前画面时的难度待确认项：候选按观测排好的先后，原因写明为什么要问、选错的后果，以及卡片费用的
-    提示；证据是普通和突袭不都对得上的那几张卡的前后对比图。"""
+    """难度待确认项：候选按观测排好的先后，原因写明为什么要问、选错的后果。开战前画面和目标生命不一致时，证据是这两张
+    画面；没拍到本关开战前画面时，原因带上卡片费用的提示，证据是普通和突袭不都对得上的那几张卡的前后对比图。"""
+    candidates: list[CandidateJSON] = [{"value": int(d), "confidence": None} for d in decision.candidates]
+    if decision.basis == DifficultyBasis.LIFE_CONFLICT:
+        reason = [DIFFICULTY_CONFLICT_REASON, DIFFICULTY_CONFLICT_HINT]
+        b.add("/difficulty", FIELD, reason, candidates, decision.evidence)
+        return
     cards = decision.cards
     shown = [c for c in cards if not (c.fits_normal and c.fits_raid)]
     raid_only = sum(c.fits_raid and not c.fits_normal for c in cards)
@@ -692,7 +722,6 @@ def _difficulty_pending(b: _Builder, decision: DifficultyDecision) -> None:
     else:
         lead = "没有读到能和游戏数据比较的卡片费用，普通排在前面"
     hint = lead + ("：" + "；".join(_card_line(c) for c in shown) if shown else "")
-    candidates: list[CandidateJSON] = [{"value": int(d), "confidence": None} for d in decision.candidates]
     b.add("/difficulty", FIELD, [DIFFICULTY_REASON, hint], candidates, tuple(c.evidence for c in shown))
 
 
@@ -1199,6 +1228,16 @@ def _camera_hint(position: int, move: CameraMove, deploys_after: bool) -> HintJS
     }
 
 
+def _missed_reason(gap: MissedDeploy) -> str:
+    """漏认部署的核对原因：读数怎么变、认出了几次、缺几次。"""
+    entered = gap.before - gap.after
+    known = f"只认出了 {entered - gap.count} 次" if gap.count < entered else "却没有认出来"
+    return (
+        f"这里缺 {gap.count} 次部署：“剩余可放置角色”从 {gap.before} 减到 {gap.after}，说明有 {entered} 个单位上场，"
+        f"工具{known}"
+    )
+
+
 def _unconfirmed_reason(event: DeployEvent) -> str:
     """部署未确认的待确认原因：按实际的否定线索写（DeployEvent.doubts）。"""
     doubts = [DOUBT_REASONS[d] for d in Doubt if d in event.doubts] or [DOUBT_REASONS[Doubt.NO_SIGNAL]]
@@ -1366,8 +1405,7 @@ def _skill_free(event: DeployEvent, unsure_at: set[int], position: dict[int, int
     return (
         bool(event.skills)
         and all(s.trigger == SkillTrigger.MANUAL and not s.passive_effect for s in event.skills)
-        and not uncertainty(event.name, thresholds.name)
-        and Flag.NOT_IN_ROSTER not in event.flags
+        and _name_settled(event, thresholds)
         and position.get(id(event)) not in unsure_at
     )
 
@@ -1472,6 +1510,7 @@ def _unit_events(
             "released": None,
             "trigger": None,
             "gives_cost": None,
+            "unsure": None,
             "message": STOP_RETREAT_EVENT if k in merged else "点开了这名场上单位，没有放技能",
             "evidence": _evidence(merged[k].evidence if k in merged else s.evidence),
         }
@@ -1490,6 +1529,7 @@ def _unit_events(
             "released": e.released,
             "trigger": e.trigger.value,
             "gives_cost": e.gives_cost,
+            "unsure": e.unsure,
             "message": _skill_message(e),
             "evidence": _evidence(e.evidence),
         }

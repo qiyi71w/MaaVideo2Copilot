@@ -1,4 +1,5 @@
 import json
+import pickle
 from dataclasses import replace
 
 import pytest
@@ -20,6 +21,7 @@ from maavideo2copilot.observation import (
     Evidence,
     Flag,
     GameClock,
+    MissedDeploy,
     PossibleCut,
     SkillEvent,
     SkillInfo,
@@ -228,7 +230,7 @@ def test_not_in_roster_item_offers_recognized_names_then_undeployed_roster():
     obs = observe(
         [
             deploy(18.0, "塔露拉"),
-            deploy(30.0, "", operator=cands(("德克萨斯", 0.03), ("能天使", 0.95)), flags=[Flag.NOT_IN_ROSTER]),
+            deploy(30.0, "", operator=cands(("德克萨斯", 0.03), ("能天使", 0.949)), flags=[Flag.NOT_IN_ROSTER]),
             deploy(45.0, "冻河"),
         ],
         roster=("塔露拉", "德克萨斯", "冻河", "斯卡蒂"),
@@ -239,11 +241,73 @@ def test_not_in_roster_item_offers_recognized_names_then_undeployed_roster():
     assert item["kind"] == "field"
     assert "不在编队名单内" in item["reason"]
     assert [(c["value"], c["confidence"]) for c in item["candidates"]] == [
-        ("能天使", 0.95),
+        ("能天使", 0.949),
         ("德克萨斯", 0.03),
         ("冻河", None),
         ("斯卡蒂", None),
     ]
+
+
+@pytest.mark.parametrize(
+    ("name", "asked"),
+    [
+        (cands(("能天使", 0.95)), False),
+        (cands(("能天使", 0.949)), True),
+        (cands(("能天使", 0.95), ("德克萨斯", 0.8)), True),  # 和次高的差距不够，本来就要问
+    ],
+    ids=["at-0.95", "just-below", "close-second"],
+)
+def test_operator_outside_the_roster_is_asked_only_when_the_name_is_not_read_clearly(name, asked):
+    event = deploy(18.0, "", operator=name, flags=[Flag.NOT_IN_ROSTER])
+    draft = compile_(observe([event], roster=("塔露拉", "冻河")))
+    assert draft["copilot"]["actions"][0]["name"] == draft["copilot"]["opers"][0]["name"] == "能天使"
+    items = items_at(draft, "/actions/0/name")
+    assert bool(items) == asked
+    if asked:
+        assert "不在编队名单内" in items[0]["reason"]
+        assert [c["value"] for c in items[0]["candidates"]][-2:] == ["塔露拉", "冻河"]
+
+
+@pytest.mark.parametrize(
+    ("name", "skill", "flags", "written", "asked"),
+    [
+        (0.99, cands((3, 0.4)), (), 3, False),
+        (0.99, cands((3, 0.4), (1, 0.1)), (), 3, True),
+        (0.99, (), (), None, True),
+        (0.89, cands((3, 0.4)), (), 3, True),
+        (0.95, cands((3, 0.4)), (Flag.NOT_IN_ROSTER,), 3, False),
+        (0.94, cands((3, 0.4)), (Flag.NOT_IN_ROSTER,), 3, True),
+    ],
+    ids=["one-skill", "two-skills", "unread", "name-asked", "off-roster-adopted", "off-roster-asked"],
+)
+def test_the_only_matching_skill_is_adopted_once_the_name_is_settled(name, skill, flags, written, asked):
+    event = replace(deploy(18.0, "", operator=cands(("能天使", name)), flags=flags), skill=skill)
+    draft = compile_(observe([event], roster=("塔露拉",)))
+    assert draft["copilot"]["opers"][0]["skill"] == written
+    assert bool(items_at(draft, "/opers/0/skill")) == asked
+
+
+@pytest.mark.parametrize(
+    ("first", "second", "written", "asked"),
+    [
+        (cands((3, 0.4)), cands((3, 0.5)), 3, False),
+        (cands((3, 0.4)), (), 3, False),
+        (cands((3, 0.4)), cands((1, 0.5)), 3, True),
+        ((), cands((3, 0.5)), None, True),
+    ],
+    ids=["same-skill", "second-unread", "different-skills", "first-unread"],
+)
+def test_redeployed_operator_keeps_the_skill_question_when_the_readings_disagree(first, second, written, asked):
+    obs = observe(
+        [
+            replace(deploy(18.0, "能天使"), skill=first),
+            replace(deploy(60.0, "能天使", location=(2, 1)), skill=second),
+        ]
+    )
+    draft = compile_(obs)
+    [entry] = draft["copilot"]["opers"]
+    assert entry["skill"] == written
+    assert bool(items_at(draft, "/opers/0/skill")) == asked
 
 
 # 边界测试用一组写明的阈值（各字段都是 0.9、0.2），和校准出来的默认值无关。
@@ -315,12 +379,14 @@ def test_rotation_symmetric_operator_gets_the_most_likely_direction_without_an_i
 
 
 def test_free_direction_is_still_asked_while_the_unit_itself_is_unsettled():
+    off_roster = cands(("塞雷娅", 0.94))
     split = cands((Direction.UP, 0.6), (Direction.RIGHT, 0.45))
     either = cands((UnitKind.OPERATOR, 0.5), (UnitKind.SUMMON, 0.5))
     obs = observe(
         [
             free(deploy(18.0, "", operator=cands(("塞雷娅", 0.6)), direction=split)),  # 名字拿不准
-            free(deploy(30.0, "塞雷娅", direction=split, flags=[Flag.NOT_IN_ROSTER])),  # 不在编队名单内
+            # 不在编队名单内，名字也不够准
+            free(deploy(30.0, "", operator=off_roster, direction=split, flags=[Flag.NOT_IN_ROSTER])),
             free(deploy(45.0, "塞雷娅", direction=split), kind=either),  # 类别分不开
         ],
         roster=("米格鲁",),
@@ -402,6 +468,22 @@ def test_unseen_difficulty_is_pending_with_raid_first_when_cards_say_so():
     assert "予愿安洁莉娜" not in item["reason"]  # 两种难度下都对得上的卡不提
     assert [e["image"] for e in item["evidence"]] == ["塔露拉-cards.jpg"]
     assert draft["difficulty_basis"] == {"note": "没有拍到本关的开战前画面，难度列为待确认项", "evidence": []}
+
+
+def test_raid_button_against_normal_life_is_pending_with_both_screens():
+    screens = (*PRE_BATTLE, *evidence(13.5, "对局里的目标生命是 3"))
+    order = (Difficulty.RAID, Difficulty.NORMAL)
+    decision = DifficultyDecision(Difficulty.RAID, DifficultyBasis.LIFE_CONFLICT, screens, order)
+    draft = compile_(observe([deploy(18.0, "塔露拉")], difficulty=decision))
+    [item] = items_at(draft, "/difficulty")
+    assert draft["copilot"]["difficulty"] == 2
+    assert [(c["value"], c["confidence"]) for c in item["candidates"]] == [(2, None), (1, None)]
+    assert "目标生命却是普通，两者不一致" in item["reason"] and "突袭排在前面" in item["reason"]
+    assert "没有拍到" not in item["reason"] and "卡片费用" not in item["reason"]
+    images = [e.image for e in screens]
+    assert [e["image"] for e in item["evidence"]] == images
+    assert [e["image"] for e in draft["difficulty_basis"]["evidence"]] == images
+    assert "两者不一致" in draft["difficulty_basis"]["note"] and "暂按突袭" in draft["difficulty_basis"]["note"]
 
 
 @pytest.mark.parametrize(
@@ -504,23 +586,55 @@ def test_skill_number_is_not_asked_when_it_cannot_change_execution():
     assert items_at(compile_(observe([passive])), "/opers/0/skill")
 
 
+@pytest.mark.parametrize(
+    ("trigger", "confidence", "ready", "asked"),
+    [
+        (SkillTrigger.AUTO, 0.4, True, True),
+        (SkillTrigger.PASSIVE, 0.4, True, True),
+        (SkillTrigger.AUTO, 0.4, False, False),
+        (SkillTrigger.PASSIVE, 0.4, False, False),
+        (SkillTrigger.MANUAL, 0.4, True, False),
+        (SkillTrigger.AUTO, 0.7, True, False),  # 技能名读得准，以面板为准
+    ],
+    ids=["auto", "passive", "auto-no-marker", "passive-no-marker", "manual", "auto-read-clearly"],
+)
+def test_the_only_matching_skill_is_asked_when_a_ready_marker_contradicts_it(trigger, confidence, ready, asked):
+    # 就绪标记只有手动技能有；读得不准的技能名却只对得上自动触发或被动的技能。标记出现在第二次部署时也算
+    skills = (*MANUAL_SKILLS[:2], SkillInfo(3, trigger))
+    first = replace(deploy(18.0, "塔露拉"), skill=cands((3, confidence)), skills=skills)
+    second = replace(first, video_time=60.0, location=cands(((2, 1), 0.99)))
+    marker = [released(1, 70.0, unsure=True)] if ready else []
+    draft = compile_(with_skills(observe([first, second]), *marker))
+    assert draft["copilot"]["opers"][0]["skill"] == 3
+    assert bool(items_at(draft, "/opers/0/skill")) == asked
+    # 几技能没定时技能用法照看不清的那次释放提问；定下是自动触发或被动的就不问
+    usage_asked = ready and (asked or trigger == SkillTrigger.MANUAL)
+    assert bool(items_at(draft, "/opers/0/skill_usage")) == usage_asked
+
+
 def test_select_and_skill_events_sit_on_the_timeline_with_every_field():
     select = UnitSelect(25.0, 26.0, 0, cands(("塔露拉", 0.9)), cands((2, 0.9)), None, evidence(25.0))
     obs = replace(
         observe([deploy(18.0, "塔露拉"), deploy(40.0, "冻河", location=(2, 2))]),
         selects=(select,),
-        skill_events=(released(0, 30.0, gives_cost=True), released(1, 40.0, trigger=SkillTrigger.AUTO)),
+        skill_events=(
+            released(0, 30.0, gives_cost=True),
+            released(1, 40.0, trigger=SkillTrigger.AUTO),
+            released(0, 50.0, unsure=True),
+        ),
     )
     events = compile_(obs)["unit_events"]
     assert [(e["id"], e["kind"], e["pointer"], e["unit"], e["video_time"]) for e in events] == [
         ("e1", "select", "/actions/1", "/actions/0", 25.0),
         ("e2", "skill", "/actions/1", "/actions/0", 30.0),
         ("e3", "skill", "/actions/2", "/actions/1", 40.0),
+        ("e4", "skill", "/actions/2", "/actions/0", 47.0),
     ]
-    assert [(e["ready"], e["released"], e["trigger"], e["gives_cost"]) for e in events] == [
-        (None, None, None, None),
-        ([27.0, 30.0], 30.0, "manual", True),
-        (None, None, "auto", False),
+    assert [(e["ready"], e["released"], e["trigger"], e["gives_cost"], e["unsure"]) for e in events] == [
+        (None, None, None, None, None),
+        ([27.0, 30.0], 30.0, "manual", True, False),
+        (None, None, "auto", False, False),
+        ([47.0, 50.0], None, "manual", False, True),
     ]
     assert all(e["message"] and e["evidence"] for e in events[:2])
 
@@ -546,6 +660,43 @@ def possible_cut(start: float) -> PossibleCut:
     before = Evidence(f"cut-{start:05.1f}-before.jpg", "突变前最后一张画面，框出击杀数", start)
     after = Evidence(f"cut-{start:05.1f}-after.jpg", "突变后第一张画面，框出击杀数", end)
     return PossibleCut(start, end, f"{start}–{end} 之间画面突变，击杀数从 3 变成 9", (before, after))
+
+
+def missed_deploy(start: float, before: int = 7, after: int = 6, count: int = 1) -> MissedDeploy:
+    end = round(start + 0.4, 3)
+    pictures = (
+        Evidence(f"missed-{start:05.1f}-before.jpg", f"减少前最后一次读到 {before}", start),
+        Evidence(f"missed-{start:05.1f}-after.jpg", f"减少后第一次读到 {after}", end),
+    )
+    return MissedDeploy(start, end, before, after, count, pictures)
+
+
+def test_missed_deploys_are_review_items_with_their_own_reason():
+    # 动作：0 塔露拉（18.0）、1 德克萨斯（30.0）、2 冻河（45.0）、3 SkillDaemon。50 秒还有一处可能的剪辑
+    deploys = [deploy(18.0, "塔露拉"), deploy(30.0, "德克萨斯"), deploy(45.0, "冻河")]
+    gaps = (missed_deploy(25.0), missed_deploy(60.0, 5, 2, 2))
+    draft = compile_(replace(observe(deploys, cuts=(possible_cut(50.0),)), missed_deploys=gaps))
+    first, cut, last = [p for p in draft["pending"] if p["kind"] == "review"]
+    assert [(p["pointer"], p.get("missed_deploys")) for p in (first, cut, last)] == [
+        ("/actions/1", 1),
+        ("/actions/3", None),
+        ("/actions/3", 2),
+    ]
+    assert [c["value"] for c in first["candidates"]] == ["none_missing", "inserted"]
+    assert (first["chosen"], first["actions"]) == (None, [])
+    assert [e["image"] for e in first["evidence"]] == ["missed-025.0-before.jpg", "missed-025.0-after.jpg"]
+    # 原因写明缺几次、读数怎么变，提醒补上的干员的技能和撤退也要补；不说成剪掉了视频
+    assert "缺 1 次部署" in first["reason"] and "从 7 减到 6" in first["reason"]
+    assert "技能" in first["reason"] and "撤退" in first["reason"]
+    assert "剪掉" not in first["reason"] and "剪掉" in cut["reason"]
+    # 一次减 3 个、认出了 1 个：合成一项，写明还缺 2 次
+    assert "缺 2 次部署" in last["reason"] and "从 5 减到 2" in last["reason"] and "只认出了 1 次" in last["reason"]
+
+
+def test_observation_saved_before_missed_deploys_existed_still_compiles():
+    obs = observe([deploy(18.0, "塔露拉")])
+    del obs.__dict__["missed_deploys"]  # 旧版本保存的观测里没有这个字段
+    assert compile_(pickle.loads(pickle.dumps(obs))) == compile_(observe([deploy(18.0, "塔露拉")]))
 
 
 def test_possible_cut_is_a_review_item_at_the_position_between_actions():

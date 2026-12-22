@@ -72,6 +72,35 @@ def test_kills_read_on_the_first_try_are_not_read_again():
     assert (reading.screen, reading.kills, ocr.kills_reads) == (Screen.BATTLE, 3, 1)
 
 
+# ---- 目标生命 ----
+
+
+def life_frame(digit, colour=(90, 90, 230), icon=True):
+    """顶栏：白色的塔图标，右侧 colour（BGR）颜色的数字；下面有一条红色横幅（“演习中”），不该当成数字。"""
+    frame = np.full((720, 1280, 3), 50, np.uint8)
+    if icon:
+        frame[8:42, 680:706] = 255
+    cv2.putText(frame, digit, (742, 34), cv2.FONT_HERSHEY_SIMPLEX, 0.8, colour, 2)
+    frame[44:58, 480:800] = (10, 10, 130)
+    return frame
+
+
+@pytest.mark.parametrize(
+    ("frame", "text", "life"),
+    [
+        (life_frame("3"), "3", 3),
+        (life_frame("l"), "", 1),  # 一竖：文字识别常读不出单独一个“1”，按窄长的形状认
+        (life_frame("3"), "", None),
+        (life_frame("3", colour=(230, 230, 230)), "3", None),  # 不是红色
+        (life_frame("3", icon=False), "3", None),
+    ],
+    ids=["digit", "lone-one", "unread", "not-red", "no-icon"],
+)
+def test_life_is_the_red_number_right_of_the_tower_icon(frame, text, life):
+    reader = ScreenReader(lambda image, digits=False: Text(text, 0.9), elite_icons=None, role_icons=NO_ICONS)
+    assert reader.life(frame) == life
+
+
 # ---- 费用 ----
 
 

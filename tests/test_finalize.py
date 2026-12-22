@@ -5,15 +5,16 @@ import json
 import os
 import subprocess
 import sys
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
 from fake_upstream import NORMAL_STAGE_FILE, RAID_STAGE_FILE, maa_files
-from test_draft_compiler import deploy, observe
+from test_draft_compiler import cands, deploy, evidence, missed_deploy, observe
 
 from maavideo2copilot.cli import main
 from maavideo2copilot.draft import compile_draft
-from maavideo2copilot.observation import Difficulty, DifficultyBasis, DifficultyDecision
+from maavideo2copilot.observation import Difficulty, DifficultyBasis, DifficultyDecision, Direction, Retreat
 from maavideo2copilot.resources import MAA
 from maavideo2copilot.resources import upstream as up
 
@@ -292,13 +293,26 @@ REJECTIONS = {
     ),
     "review-past-the-end": (
         _add_review("p6", "/actions/7", "none_missing", []),
-        "核对型待确认项必须指向作业里的一个位置",
+        "/actions/N 是第 N+1 个动作（从 0 数的第 N 个）之前",
     ),
     "review-inserted-action-is-checked": (
         _add_review(
             "p6", "/actions/3", "inserted", [{"type": "Deploy", "name": "冻河", "location": [1, 1], "direction": "Up"}]
         ),
         "/actions/3 之前补上的第 1 个动作（待确认项 p6）：格子 [1, 1] 是近战位，冻河 是远程干员",
+    ),
+    "skill-without-target": (_insert_action({"type": "Skill"}), "/actions/5：Skill 动作缺少必填字段 name 或 location"),
+    "skill-usage-without-target": (
+        _insert_action({"type": "SkillUsage", "skill_usage": 1}),
+        "/actions/5：SkillUsage 动作缺少必填字段 name 或 location",
+    ),
+    "review-inserted-skill-without-target": (
+        _add_review("p6", "/actions/3", "inserted", [{"type": "技能"}]),
+        "/actions/3 之前补上的第 1 个动作（待确认项 p6）：Skill 动作缺少必填字段 name 或 location",
+    ),
+    "review-inserted-skill-usage-without-target": (
+        _add_review("p6", "/actions/3", "inserted", [{"type": "SkillUsage", "skill_usage": 1}]),
+        "/actions/3 之前补上的第 1 个动作（待确认项 p6）：SkillUsage 动作缺少必填字段 name 或 location",
     ),
     "set-location-off-map": (
         _insert_action({"type": "SetUnitLocation", "name": "冻河", "location": [3, 0]}),
@@ -340,6 +354,8 @@ REJECTIONS = {
         [{"type": "SetUnitLocation", "name": "冻河", "location": [2, 1]}],
         [{"type": "Skill", "name": "冻河", "role": "support"}],
         [{"type": "SkillUsage", "name": "冻河", "role": "Support", "skill_usage": 2, "skill_times": 1}],
+        [{"type": "Skill", "location": [2, 0]}],
+        [{"type": "SkillUsage", "location": [2, 0], "skill_usage": 1}],
         [{"type": "BulletTime", "name": "冻河", "role": "support"}, {"type": "Skill", "name": "冻河"}],
         [{"type": "BulletTime", "name": "塔露拉"}, {"type": "Retreat", "name": "塔露拉", "location": [1, 0]}],
     ],
@@ -347,6 +363,8 @@ REJECTIONS = {
         "设置单位坐标在地图内",
         "技能的职业相符",
         "技能用法的职业相符",
+        "技能只写格子",
+        "技能用法只写格子",
         "子弹时间的职业相符",
         "子弹时间和撤退同一个单位",
     ],
@@ -640,6 +658,60 @@ def test_inserted_actions_land_where_the_review_item_points_and_other_items_keep
         {"type": "SkillDaemon"},
     ]
     assert [o["name"] for o in copilot["opers"]] == ["塔露拉", "德克萨斯", "冻河", "斯卡蒂"]
+
+
+@pytest.mark.parametrize("answer", ["inserted", "none_missing"])
+def test_missed_deploy_item_finalizes_and_later_items_keep_their_actions(tmp_path, shas, answer):
+    # 塔露拉和冻河之间漏认了一次部署；冻河的朝向也待确认，补上动作以后仍要改到冻河上
+    unsure = cands((Direction.RIGHT, 0.5), (Direction.UP, 0.5))
+    deploys = [
+        deploy(18.0, "塔露拉", location=(1, 0)),
+        deploy(45.0, "冻河", location=(2, 0), direction=unsure),
+    ]
+    obs = replace(observe(deploys), missed_deploys=(missed_deploy(30.0),))
+    draft = compile_draft(obs, {"maa": shas[0], "gamedata": shas[1]}, "v6.7.0")
+    texas = {"type": "Deploy", "name": "德克萨斯", "location": [0, 1], "direction": "Left"}
+    for item in draft["pending"]:
+        if item["kind"] == "review":
+            item["chosen"] = answer
+            item["actions"] = [texas] if answer == "inserted" else []
+        else:
+            assert item["pointer"] == "/actions/1/direction"
+            item["chosen"] = "Up"
+    if answer == "inserted":
+        draft["copilot"]["opers"].append({"name": "德克萨斯", "skill": 2, "skill_usage": 1})
+    proc, out = finalize(tmp_path, draft)
+    assert proc.returncode == 0, proc.stdout
+    actions = json.loads(out.read_text("utf-8"))["actions"]
+    assert [(a.get("name"), a.get("direction")) for a in actions] == [
+        ("塔露拉", "Right"),
+        *([("德克萨斯", "Left")] if answer == "inserted" else []),
+        ("冻河", "Up"),
+        (None, None),
+    ]
+
+
+def test_missed_redeploy_reuses_the_entry_of_the_operator(tmp_path, shas):
+    # 塔露拉第一次部署认出来了，30 秒撤下，40 秒的再部署漏认：补上动作，干员表沿用原来的条目
+    deploys = [deploy(18.0, "塔露拉", location=(1, 0)), deploy(45.0, "冻河", location=(2, 0))]
+    retreat = Retreat(30.0, None, 0, cands(((1, 0), 0.99)), None, None, evidence(30.0, "撤退"))
+    obs = replace(observe(deploys), retreats=(retreat,), missed_deploys=(missed_deploy(40.0),))
+    draft = compile_draft(obs, {"maa": shas[0], "gamedata": shas[1]}, "v6.7.0")
+    (item,) = draft["pending"]
+    assert "已有这名干员的，沿用原条目" in item["reason"]
+    item["chosen"] = "inserted"
+    item["actions"] = [{"type": "Deploy", "name": "塔露拉", "location": [0, 1], "direction": "Left"}]
+    proc, out = finalize(tmp_path, draft)
+    assert proc.returncode == 0, proc.stdout
+    copilot = json.loads(out.read_text("utf-8"))
+    assert [(a["type"], a.get("name")) for a in copilot["actions"]] == [
+        ("Deploy", "塔露拉"),
+        ("Retreat", "塔露拉"),
+        ("Deploy", "塔露拉"),
+        ("Deploy", "冻河"),
+        ("SkillDaemon", None),
+    ]
+    assert [o["name"] for o in copilot["opers"]] == ["塔露拉", "冻河"]
 
 
 def test_several_review_items_at_one_position_keep_their_order(tmp_path, draft):

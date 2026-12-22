@@ -22,15 +22,17 @@ VARIANTS = ("easy_12-13", "main_12-13", "tough_12-13")
 OTHER = ("main_12-14", "12-16", "伤痕")  # 另一个代号的关卡
 
 
-def build(fake, stages, missing=(), other_map=(), template=None, runes=()):
+def build(fake, stages, missing=(), other_map=(), template=None, runes=(), life=None):
     """stages：(关卡 id, 代号, 关卡名)。missing 里的关卡在游戏数据里没有单关文件；other_map 里的关卡地图和别的不同。
     template 是关卡标志模板，默认是随机花纹（合成画面上找不到它）。突袭关（id 以 #f# 结尾）和普通关共用单关文件；
-    runes 写进单关文件。"""
+    runes 写进单关文件，life 写成单关文件的 maxLifePoint。"""
     maa = maa_files("v1")
     index = json.loads(maa[up.STAGE_INDEX])
     gamedata = gamedata_files("v1")
     level = json.loads(gamedata[LEVEL_FILE])
     level["runes"] = list(runes)
+    if life is not None:
+        level["options"]["maxLifePoint"] = life
     for stage_id, code, name in stages:
         level_id = f"obt/main/level_{stage_id.removesuffix('#f#')}"
         filename = f"{stage_id}-{level_id.replace('/', '-')}.json"
@@ -84,13 +86,14 @@ class VariantReader(AnalyzedReader):
         return f"OPERATION{self.settled_code}" if self.index(img) >= self.settle else None
 
 
-def analyze(res, tmp_path, monkeypatch, emblem_at=None, reader=None, video=None):
-    """emblem_at：结算画面上的关卡标志（见 screen.ToughEmblem）每一帧的读数；None 时用真的模板比对。"""
+def analyze(res, tmp_path, monkeypatch, emblem_at=None, reader=None, video=None, difficulty=None):
+    """emblem_at：结算画面上的关卡标志（见 screen.ToughEmblem）每一帧的读数；None 时用真的模板比对。difficulty 同
+    --difficulty。"""
     fake_models(res, monkeypatch, reader or VariantReader())
     if emblem_at is not None:
         monkeypatch.setattr(pipeline, "ToughEmblem", lambda path: lambda frame: emblem_at(AnalyzedReader.index(frame)))
     tmp_path.mkdir(exist_ok=True)
-    return pipeline.analyze(video or AnalyzedVideo(), tmp_path, Source("variants.mp4"), res)
+    return pipeline.analyze(video or AnalyzedVideo(), tmp_path, Source("variants.mp4"), res, difficulty=difficulty)
 
 
 def stage_item(draft):
@@ -242,3 +245,132 @@ def test_game_clock_uses_the_cost_options_of_the_first_difficulty_candidate(fake
     draft = single(fake, tmp_path, monkeypatch, [SINGLE, RAID], runes=[recovery])
     assert draft["copilot"]["difficulty"] == 2
     assert seen and all(options == CostOptions(10, 99, 0.5) for options in seen)
+
+
+# ---- 难度依据的先后：参数、目标生命、开战前画面、没有依据 ----
+
+RAID_LIFE = {
+    "key": "global_lifepoint",
+    "difficultyMask": "FOUR_STAR",
+    "blackboard": [{"key": "value", "value": 1.0, "valueStr": None}],
+}
+RAID_RECOVERY = {
+    "key": "global_cost_recovery_mul",
+    "difficultyMask": "FOUR_STAR",
+    "blackboard": [{"key": "scale", "value": 2.0}],
+}
+LIFE_FRAMES = (35, 55, 60, 90, 100)  # 对局 2–12 秒：开始后 1.5、4、8 秒和 35%、70% 处
+
+
+class LifeReader(VariantReader):
+    """开场标题之前有几帧本关的开战前画面，按钮是 button（None 时没拍到）；lives 依次是 LIFE_FRAMES 各帧的目标生命。"""
+
+    def __init__(self, button, lives):
+        super().__init__(lambda i: SINGLE[1:], settled_code=SINGLE[1])
+        self.button, self.lives = button, dict(zip(LIFE_FRAMES, lives, strict=True))
+
+    def read(self, img, want_title=False):
+        if self.button and self.index(img) < 6:
+            return Reading(
+                Screen.PRE_BATTLE, start_button=self.button, pre_battle_code=SINGLE[1], pre_battle_name=SINGLE[2]
+            )
+        return super().read(img, want_title)
+
+    def life(self, img):
+        return self.lives[self.index(img)]
+
+
+@pytest.fixture
+def played(fake, tmp_path, monkeypatch):
+    """分析一关（普通目标生命 3、突袭 1，突袭回费快一倍），返回草稿、难度待确认项和核对游戏时钟用的回费间隔。"""
+
+    def run(button, lives, *, runes=(RAID_LIFE, RAID_RECOVERY), chosen=None):
+        res = build(fake, [SINGLE, RAID], runes=runes, life=3)
+        intervals = set()
+        real = pipeline.cost_steps
+
+        def spy(costs, base, options, spans):
+            intervals.add(options.interval)
+            return real(costs, base, options, spans)
+
+        monkeypatch.setattr(pipeline, "cost_steps", spy)
+        draft = analyze(res, tmp_path / "out", monkeypatch, reader=LifeReader(button, lives), difficulty=chosen)
+        return draft, [p for p in draft["pending"] if p["pointer"] == "/difficulty"], intervals
+
+    return run
+
+
+def images(items):
+    return [e["image"] for e in items]
+
+
+@pytest.mark.parametrize(
+    ("button", "lives", "difficulty", "note", "shown"),
+    [
+        (None, (1, 1, 1, 1, 1), 2, "按目标生命判断", ["life-points.jpg"]),
+        (None, (3, 3, None, 2, 2), 1, "按目标生命判断", ["life-points.jpg"]),
+        ("开始突袭", (16, 1, 1, 1, 1), 2, "按目标生命判断", ["pre-battle.jpg", "life-points.jpg"]),
+        (
+            "开始行动",
+            (1, 1, 1, 1, 1),
+            2,
+            "按目标生命判断：拍到的开战前画面是普通，对局里的目标生命是突袭，两者不一致，采用目标生命",
+            ["pre-battle.jpg", "life-points.jpg"],
+        ),
+        ("开始突袭", (3, None, None, None, None), 2, "拍到了“开始突袭”的画面", ["pre-battle.jpg"]),
+        ("开始行动", (1, None, None, 7, None), 1, "拍到了普通的开战前画面", ["pre-battle.jpg"]),
+        ("开始行动", (3, 3, 3, 1, 1), 1, "拍到了普通的开战前画面", ["pre-battle.jpg"]),
+        ("开始突袭", (3, 3, 3, 3, 1), 2, "拍到了“开始突袭”的画面", ["pre-battle.jpg"]),
+    ],
+    ids=[
+        "raid-life",
+        "normal-life-after-leaks",
+        "agreeing-with-one-misread",
+        "raid-life-over-normal-screen",
+        "single-normal-read",
+        "single-raid-read",
+        "both-values-read",
+        "other-value-read-once",
+    ],
+)
+def test_life_decides_before_the_pre_battle_screen(played, button, lives, difficulty, note, shown):
+    draft, pending, intervals = played(button, lives)
+    assert not pending
+    assert draft["copilot"]["difficulty"] == difficulty
+    assert draft["difficulty_basis"]["note"] == note
+    assert images(draft["difficulty_basis"]["evidence"]) == shown
+    assert intervals == {0.5 if difficulty == 2 else 1.0}
+
+
+def test_raid_button_against_normal_life_is_asked_and_analysed_as_raid(played):
+    draft, (item,), intervals = played("开始突袭", (3, 3, 3, 3, 3))
+    assert draft["copilot"]["difficulty"] == 2
+    assert [c["value"] for c in item["candidates"]] == [2, 1]
+    assert images(item["evidence"]) == ["pre-battle.jpg", "life-points.jpg"]
+    assert images(draft["difficulty_basis"]["evidence"]) == ["pre-battle.jpg", "life-points.jpg"]
+    assert intervals == {0.5}
+
+
+def test_unusable_life_without_a_pre_battle_screen_is_asked(played):
+    draft, (item,), _ = played(None, (3, 3, 1, 1, 1))
+    assert "没有拍到本关的开战前画面" in item["reason"]
+    assert draft["difficulty_basis"]["evidence"] == []
+
+
+def test_life_that_is_the_same_in_both_difficulties_is_not_used(played):
+    draft, pending, _ = played("开始突袭", (3, 3, 3, 3, 3), runes=(RAID_RECOVERY,))
+    assert not pending
+    assert draft["copilot"]["difficulty"] == 2
+    assert draft["difficulty_basis"]["note"] == "拍到了“开始突袭”的画面"
+
+
+@pytest.mark.parametrize(
+    ("chosen", "interval"), [(Difficulty.NORMAL, 1.0), (Difficulty.RAID, 0.5), (Difficulty.BOTH, None)]
+)
+def test_chosen_difficulty_overrides_life_and_screen(played, chosen, interval):
+    # 画面上两种依据互相矛盾，指定了难度就都不看
+    draft, pending, intervals = played("开始突袭", (3, 3, 3, 3, 3), chosen=chosen)
+    assert not pending
+    assert draft["copilot"]["difficulty"] == chosen
+    assert draft["difficulty_basis"] == {"note": "由参数 --difficulty 指定", "evidence": []}
+    assert intervals == {interval}

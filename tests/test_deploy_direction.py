@@ -592,7 +592,7 @@ def test_a_skill_or_talent_that_uses_facing_makes_the_direction_matter(tmp_path)
 def test_an_operator_that_is_not_settled_is_never_direction_free():
     identifier = Identifier(SymmetricCatalog())
     assert not identifier.direction_free(identifier.identify(symmetric_panels("塞雷", 0.6)), ())
-    # 拍到了编队界面、干员不在编队名单里：名字要确认，朝向也要问
+    # 拍到了编队界面、干员不在编队名单里：名字不算定下来，朝向仍要问
     assert not identifier.direction_free(identifier.identify(symmetric_panels()), ("冻河",))
     # 冻河的攻击范围不对称
     assert not Identifier(Catalog()).direction_free(Identifier(Catalog()).identify(symmetric_panels("冻河")), ())

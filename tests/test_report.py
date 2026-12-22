@@ -410,6 +410,25 @@ def test_review_item_shows_its_position_frames_and_choices(tmp_path):
     assert '"inserted"（已补上）' in page.text["guide"] and "actions" in page.text["guide"]
 
 
+def test_missed_deploy_item_says_how_many_deploys_are_missing(tmp_path):
+    from dataclasses import replace
+
+    from test_draft_compiler import compile_, deploy, missed_deploy, observe
+
+    obs = observe([deploy(18.0, "塔露拉"), deploy(45.0, "冻河")])
+    draft = compile_(replace(obs, missed_deploys=(missed_deploy(30.0, 7, 5, 2),)))
+    write_report(tmp_path, draft)
+    page = Page((tmp_path / REPORT_FILE).read_text("utf-8"))
+    (review,) = [p for p in draft["pending"] if p["kind"] == "review"]
+    pid = review["id"]
+    assert "第 1 个动作和第 2 个动作之间：可能漏认了 2 次部署" in page.text[pid]
+    assert [unquote(src) for src in page.images[pid]] == ["missed-030.0-before.jpg", "missed-030.0-after.jpg"]
+    row = page.text[f"cut-{pid}"]
+    assert "可能漏认了 2 次部署" in row and "0:30.0–0:30.4" in row
+    # 不套用跳剪的说法
+    assert "剪" not in page.text[pid] and "剪" not in row
+
+
 def test_camera_move_hint_shows_its_position_and_frames(tmp_path):
     from test_draft_compiler import camera_move, compile_, deploy, observe
 
@@ -433,6 +452,79 @@ def test_camera_move_hint_shows_its_position_and_frames(tmp_path):
     assert hid not in page.anchors["a2"]
     # 提示区的导语不再说提示不用处理：镜头移动的提示要在作业里补动作
     assert "提示不用处理" not in html and "要在定稿后的作业里补上移动镜头动作" in html
+
+
+@pytest.mark.parametrize("last", [False, True], ids=["between-actions", "after-the-last-action"])
+@pytest.mark.parametrize(
+    ("left", "order"),
+    [
+        (20.0, ["离场", "镜头移动", "技能释放"]),
+        (25.0, ["离场", "镜头移动", "技能释放"]),  # 和镜头移动开始同一时刻：离场在前
+        (26.0, ["镜头移动", "离场", "技能释放"]),
+        (30.0, ["镜头移动", "技能释放", "离场"]),
+    ],
+    ids=["leave-before-move", "leave-at-move", "leave-while-moving", "leave-after-move"],
+)
+def test_camera_moves_leaves_and_events_between_two_actions_are_in_time_order(tmp_path, left, order, last):
+    from dataclasses import replace
+
+    from test_draft_compiler import camera_move, compile_, deploy, evidence, observe, released, with_skills
+
+    from maavideo2copilot.observation import Departure, LeaveReason
+
+    # 同一个间隔里：25 秒开始镜头移动，28 秒放技能，left 秒离场
+    obs = observe(
+        [deploy(10.0, "塔露拉"), deploy(12.0, "冻河", location=(2, 2)), deploy(40.0, "德克萨斯")],
+        moves=(camera_move(25.0),),
+    )
+    obs = replace(obs, departures=(Departure(1, left, LeaveReason.DEFEATED, evidence(left)),))
+    draft = compile_(with_skills(obs, released(0, 28.0)))
+    (hint,), (leave,), (event,) = draft["hints"], draft["departures"], draft["unit_events"]
+    assert hint["pointer"] == leave["pointer"] == event["pointer"] == "/actions/2"
+    if last:
+        for item in (hint, leave, event):
+            item["pointer"] = f"/actions/{len(draft['copilot']['actions'])}"
+    write_report(tmp_path, draft)
+    html = (tmp_path / REPORT_FILE).read_text("utf-8")
+    places = {
+        "镜头移动": html.index(f'id="camera-{hint["id"]}"'),
+        "离场": html.index(f'id="{leave["id"]}"'),
+        "技能释放": html.index(f'id="{event["id"]}"'),
+    }
+    assert sorted(places, key=places.__getitem__) == order
+    following = html.index('id="a3"')
+    assert all((place > following) == last for place in places.values())
+
+
+@pytest.mark.parametrize(
+    ("unsure", "released", "label"),
+    [
+        (True, 30.0, "可能释放"),
+        (True, None, "可能释放"),  # 标记消失、看不出单位还在不在：没有释放时刻，也拿不准
+        (False, 30.0, "技能释放"),
+        (False, None, "技能就绪"),
+    ],
+    ids=["unsure-released", "unsure-unknown", "released", "ready"],
+)
+def test_unsure_releases_are_labelled_as_possible(tmp_path, draft, unsure, released, label):
+    draft["unit_events"] = [
+        {
+            "id": "e1",
+            "kind": "skill",
+            "pointer": "/actions/1",
+            "unit": "/actions/0",
+            "video_time": 30.0,
+            "game_time": None,
+            "ready": [27.0, 30.0],
+            "released": released,
+            "trigger": "manual",
+            "gives_cost": False,
+            "unsure": unsure,
+            "message": "说明",
+            "evidence": [],
+        }
+    ]
+    assert render(tmp_path, draft).classes["e1", "n"] == f"{label}视频时间 0:30.0"
 
 
 def test_timed_action_shows_its_wait_condition_and_both_frames(tmp_path):
