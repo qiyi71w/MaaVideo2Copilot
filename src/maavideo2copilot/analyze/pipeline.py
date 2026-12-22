@@ -1,5 +1,5 @@
 """analyze 的流水线：视频输入 → 画面状态与 HUD → 视频准入（对局切分、开局、跳剪）→ 关卡 → 难度 → 倍速 → 编队名单
-→ 移镜 → 部署 → 后续证据、技能、撤退与离场 → 游戏时钟 → 跳剪的弱依据 → 部署观测 → 草稿。"""
+→ 移镜 → 部署 → 后续证据、技能、撤退与离场 → 漏认部署的检查 → 游戏时钟 → 跳剪的弱依据 → 部署观测 → 草稿。"""
 
 import functools
 import itertools
@@ -40,6 +40,7 @@ from maavideo2copilot.analyze.gameclock import (
 from maavideo2copilot.analyze.identity import Identifier
 from maavideo2copilot.analyze.jumpcut import at_change, cost_jumps, explain_kill_jump, tile_changes
 from maavideo2copilot.analyze.leave import LeaveFinder
+from maavideo2copilot.analyze.missed import Decrease, check_deploys
 from maavideo2copilot.analyze.ocr import TextRecognizer
 from maavideo2copilot.analyze.projection import tile_centers
 from maavideo2copilot.analyze.report import write_report
@@ -50,6 +51,7 @@ from maavideo2copilot.analyze.screen import (
     LIFE_REGION,
     PARADOX_TITLE,
     RAID_BUTTON,
+    REMAINING_REGION,
     SPEED_BUTTON_REGION,
     START_BUTTON_REGION,
     TITLE_REGION,
@@ -94,6 +96,7 @@ from maavideo2copilot.observation import (
     Estimate,
     Evidence,
     GameClock,
+    MissedDeploy,
     PossibleCut,
     Retreat,
     SkillEvent,
@@ -677,6 +680,13 @@ def analyze(
     found = replace(found, selects=pause_holds(found.selects, [(s.index, s.time) for s in battle_samples], paused))
     deployments, selects, skill_events = found.deployments, found.selects, found.skill_events
     unread, retreats, departures = found.unread, found.retreats, found.departures
+    audit = check_deploys([(s.time, s.reading.remaining) for s in battle_samples], deployments)
+    if audit.problem is not None:
+        raise UnsupportedVideo(audit.problem)
+    missed = tuple(
+        _missed_deploy(video, out_dir, battle_samples, n, decrease, count)
+        for n, (decrease, count) in enumerate(audit.gaps, 1)
+    )
     if level is None:
         decision = unseen_difficulty(resources, top, stage.level, deployments)
         if decision.candidates:
@@ -768,6 +778,7 @@ def analyze(
         device_skills=tuple(found.device_skills),
         kills=tuple(kills),
         costs=tuple(costs),
+        missed_deploys=missed,
     )
     draft = compile_draft(observation, resources.versions, load_protocol(resources).minimum_required)
     (out_dir / DRAFT_FILE).write_text(json.dumps(draft, ensure_ascii=False, indent=2) + "\n", "utf-8")
@@ -1102,6 +1113,31 @@ def _possible_cut(
         ),
     )
     return PossibleCut(before.time, after.time, cut.note, evidence)
+
+
+def _missed_deploy(
+    video: Video, out_dir: Path, samples: Sequence[Scanned], n: int, decrease: Decrease, count: int
+) -> MissedDeploy:
+    """漏认了 count 次部署的位置，附上“剩余可放置角色”减少前后的画面，框出读数。"""
+    before = next(s for s in samples if s.time == decrease.start)
+    after = next(s for s in samples if s.time == decrease.end)
+    evidence = (
+        Evidence(
+            _save_frame(video, out_dir, f"missed-{n:02d}-before.jpg", before, REMAINING_REGION),
+            f"减少前最后一次读到 {decrease.before}，框出“剩余可放置角色”",
+            before.time,
+        ),
+        Evidence(
+            _save_frame(video, out_dir, f"missed-{n:02d}-after.jpg", after, REMAINING_REGION),
+            f"减少后第一次读到 {decrease.after}，框出“剩余可放置角色”",
+            after.time,
+        ),
+    )
+    _progress(
+        f"漏认部署：{clock(before.time)}–{clock(after.time)} “剩余可放置角色”从 {decrease.before} 减到 {decrease.after}，"
+        f"缺 {count} 次部署，列为待确认项"
+    )
+    return MissedDeploy(before.time, after.time, decrease.before, decrease.after, count, evidence)
 
 
 def _camera_move(

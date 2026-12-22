@@ -410,6 +410,25 @@ def test_review_item_shows_its_position_frames_and_choices(tmp_path):
     assert '"inserted"（已补上）' in page.text["guide"] and "actions" in page.text["guide"]
 
 
+def test_missed_deploy_item_says_how_many_deploys_are_missing(tmp_path):
+    from dataclasses import replace
+
+    from test_draft_compiler import compile_, deploy, missed_deploy, observe
+
+    obs = observe([deploy(18.0, "塔露拉"), deploy(45.0, "冻河")])
+    draft = compile_(replace(obs, missed_deploys=(missed_deploy(30.0, 7, 5, 2),)))
+    write_report(tmp_path, draft)
+    page = Page((tmp_path / REPORT_FILE).read_text("utf-8"))
+    (review,) = [p for p in draft["pending"] if p["kind"] == "review"]
+    pid = review["id"]
+    assert "第 1 个动作和第 2 个动作之间：可能漏认了 2 次部署" in page.text[pid]
+    assert [unquote(src) for src in page.images[pid]] == ["missed-030.0-before.jpg", "missed-030.0-after.jpg"]
+    row = page.text[f"cut-{pid}"]
+    assert "可能漏认了 2 次部署" in row and "0:30.0–0:30.4" in row
+    # 不套用跳剪的说法
+    assert "剪" not in page.text[pid] and "剪" not in row
+
+
 def test_camera_move_hint_shows_its_position_and_frames(tmp_path):
     from test_draft_compiler import camera_move, compile_, deploy, observe
 

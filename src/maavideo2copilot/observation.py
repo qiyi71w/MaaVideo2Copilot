@@ -362,6 +362,23 @@ class PossibleCut:
 
 
 @dataclass(frozen=True)
+class MissedDeploy:
+    """漏认了部署的位置：“剩余可放置角色”减少了，说明有人上场，却找不到对应的部署（见 analyze/missed.py）。草稿在这里
+    列一个核对型待确认项。"""
+
+    start: float  # 减少前最后一次读数的视频时间
+    end: float  # 减少后第一次读数的视频时间
+    before: int  # 减少前后的“剩余可放置角色”
+    after: int
+    count: int  # 缺几次部署；一次减少几个、只认出一部分时比减少的少
+    evidence: tuple[Evidence, ...]  # 减少前后的画面
+
+    def __post_init__(self):
+        if not self.evidence:
+            raise ValueError(f"{self.start} 秒处漏认了部署的位置没有证据")
+
+
+@dataclass(frozen=True)
 class CameraMove:
     """对局中途的一次镜头移动（移镜）：整体平移了视角，人写作业里对应移动镜头动作 MoveCamera。工具不写这个动作，
     草稿在这里给一条提示。"""
@@ -562,3 +579,4 @@ class DeploymentObservation:
     # 对局里扫描帧上的击杀数和费用读数（视频时间, 读数），按时间排列：择时动作的时机条件只按击杀数选锚点
     kills: tuple[tuple[float, int], ...] = ()
     costs: tuple[tuple[float, int], ...] = ()
+    missed_deploys: tuple[MissedDeploy, ...] = ()  # 漏认了部署的位置，按时间排列
