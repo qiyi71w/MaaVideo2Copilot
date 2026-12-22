@@ -373,7 +373,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--difficulty",
         type=_difficulty,
         metavar="普通|突袭|兼容",
-        help="作业的难度，覆盖按开战前画面的判断；兼容表示普通和突袭都能用",
+        help="作业的难度，覆盖按画面的判断；兼容表示普通和突袭都能用",
     )
     analyze_cmd.set_defaults(handler=_analyze)
 

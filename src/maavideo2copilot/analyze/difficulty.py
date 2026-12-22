@@ -1,10 +1,32 @@
-"""没拍到本关开战前画面时难度候选的先后：拿各名干员第一次部署时待部署区卡片上读到的费用，和游戏数据在普通、突袭下
-应有的费用比较。只用来排先后、写提示，难度由用户在定稿时选。"""
+"""判断难度的两种读数：对局里的目标生命和关卡文件里普通、突袭的目标生命比较，定下打的是哪种；没有别的依据时，拿各名
+干员第一次部署时待部署区卡片上读到的费用，和游戏数据在普通、突袭下应有的费用比较，只用来给候选排先后、写提示，难度由
+用户在定稿时选。"""
 
 from collections.abc import Sequence
 
 from maavideo2copilot.observation import CardCost, DeployEvent, Difficulty, UnitKind
 from maavideo2copilot.resources import Resources, StageLevel, UnknownOperator
+
+_LIFE_DELAYS = (1.5, 4.0, 8.0)  # 对局开始后这么多秒读目标生命
+_LIFE_SHARES = (0.35, 0.7)  # 以及对局进行到这些比例时
+_LIFE_READS = 2  # 至少这么多张画面读到同一个对得上的值才算
+
+
+def life_times(start: float, end: float) -> list[float]:
+    """读目标生命的视频时间；start、end 是对局的开始和结束，对局太短、落在结束以后的不要。"""
+    times = {start + d for d in _LIFE_DELAYS} | {start + share * (end - start) for share in _LIFE_SHARES}
+    return sorted(t for t in times if t < end)
+
+
+def life_difficulty(reads: Sequence[int | None], normal: int | None, raid: int | None) -> Difficulty | None:
+    """按各张画面读到的目标生命判断难度，normal、raid 是本关普通、突袭的目标生命。两者相同或说不准、对得上的读数不到
+    两张、两种难度的值都读到过（例如普通漏怪以后掉到突袭的值）时为 None。两种难度都对不上的读数不管。"""
+    if normal is None or raid is None or normal == raid:
+        return None
+    normals, raids = reads.count(normal), reads.count(raid)
+    if (normals and raids) or max(normals, raids) < _LIFE_READS:
+        return None
+    return Difficulty.RAID if raids else Difficulty.NORMAL
 
 
 def card_costs(resources: Resources, level: StageLevel, deployments: Sequence[DeployEvent]) -> list[CardCost]:

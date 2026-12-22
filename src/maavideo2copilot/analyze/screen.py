@@ -43,6 +43,10 @@ COST_REGION = (1195, 490, 1275, 545)  # 右下角费用数字
 # 一个文件里可能拼着录屏布局不同的几个对局，所以按准入切出的对局分别计票（见 pipeline.scan）。
 COST_REGIONS = (COST_REGION, (1195, 506, 1275, 561))
 KILLS_REGION = (530, 12, 630, 48)  # 顶部击杀数“0/36”
+LIFE_REGION = (670, 8, 805, 44)  # 顶部击杀数右边的目标生命：白色的塔图标和它右侧偏红的数字，用于证据图
+_LIFE_ICON_BAND = (660, 0, 740, 44)  # 找塔图标的范围；图标和数字的左右位置随录屏布局略有不同，数字按图标定位
+_LIFE_ICON_AREA = 120  # 塔图标的白色像素至少这么多
+_LIFE_OFFSET = (18, 92)  # 数字在塔图标右边缘右侧的这段范围里
 PANEL_TABS_REGION = (0, 378, 430, 406)  # 侧视机位左侧信息面板的“技能 特性 天赋”
 SPEED_ICON_REGION = (1070, 62, 1135, 78)  # 倍速按钮上的箭头：1 倍速一个，2 倍速两个
 SPEED_BUTTON_REGION = (1060, 18, 1140, 82)  # 整个倍速按钮，用于证据图
@@ -614,6 +618,42 @@ class ScreenReader:
             if text is not None and (killed := _KILLS.fullmatch(text)):
                 return int(killed[1])
         return None
+
+    def life(self, frame: np.ndarray) -> int | None:
+        """顶部的目标生命：先找白色的塔图标，再读它右侧偏红的数字。读不出时为 None。"""
+        band = cv2.cvtColor(_crop(frame, _LIFE_ICON_BAND), cv2.COLOR_BGR2HSV)
+        white = ((band[..., 1] < 50) & (band[..., 2] > 120)).astype(np.uint8)
+        count, _, stats, _ = cv2.connectedComponentsWithStats(white, connectivity=8)
+        if count < 2:
+            return None
+        x, y, width, height, area = (int(v) for v in stats[1 + int(stats[1:, cv2.CC_STAT_AREA].argmax())])
+        if area < _LIFE_ICON_AREA:
+            return None
+        right = _LIFE_ICON_BAND[0] + x + width
+        box = (right + _LIFE_OFFSET[0], y - 2, right + _LIFE_OFFSET[1], min(_LIFE_ICON_BAND[3], y + height + 4))
+        image = _inside(frame, box, 10, 10)
+        if image is None:
+            return None
+        # 只留偏红的像素：红色分量比另外两个高出多少。背景透过半透明的顶栏，所以按这一块里最红处的比例取阈值
+        pixels = image.astype(np.int32)
+        red = pixels[..., 2] - np.maximum(pixels[..., 0], pixels[..., 1])
+        mask = (red > max(18, 0.45 * np.percentile(red, 99))).astype(np.uint8)
+        count, _, stats, _ = cv2.connectedComponentsWithStats(mask, connectivity=8)
+        digits = [s for s in stats[1:count].tolist() if s[2] <= 20 and 11 <= s[3] <= 26 and s[4] >= 14]
+        if not digits:
+            return None
+        x0, x1 = min(s[0] for s in digits), max(s[0] + s[2] for s in digits)
+        y0, y1 = min(s[1] for s in digits), max(s[1] + s[3] for s in digits)
+        # 换成白底黑字、四周留边再识别
+        level = max(1, np.percentile(red[y0:y1, x0:x1], 98))
+        gray = np.clip(red * (255 / level), 0, 255).astype(np.uint8)
+        gray = gray[max(0, y0 - 3) : y1 + 3, max(0, x0 - 5) : x1 + 5]
+        gray = 255 - cv2.copyMakeBorder(gray, 6, 6, 10, 10, cv2.BORDER_CONSTANT, value=0)
+        big = cv2.resize(gray, None, fx=2, fy=2, interpolation=cv2.INTER_CUBIC)
+        text = re.sub(r"\D", "", self._ocr(cv2.cvtColor(big, cv2.COLOR_GRAY2BGR), digits=True).text)
+        if not text and (x1 - x0) / (y1 - y0) < 0.55:
+            return 1  # 单独一个“1”太窄，文字识别常读不出
+        return int(text) if text else None
 
     def title(self, frame: np.ndarray) -> str | None:
         """开场标题里的关卡代号；悖论模拟的开场标题读成 PARADOX_TITLE（叠在战斗画面上时可能带着背景里读出的杂字），

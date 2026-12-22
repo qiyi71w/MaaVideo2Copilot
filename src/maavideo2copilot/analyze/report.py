@@ -614,7 +614,7 @@ def _optional(value: Any) -> str:
 
 
 def _difficulty(value: Any, basis: DifficultyBasisJSON, pid: str | None) -> str:
-    """难度、它的依据和开战前画面的证据图；列为待确认项时链接到那一项。"""
+    """难度、它的依据和证据图（开战前画面、读到目标生命的画面）；列为待确认项时链接到那一项。"""
     link = f' <a href="#{_e(pid)}">{_e(pid)}</a>' if pid else ""
     shown = f'{_value("difficulty", value)}{link}<p class="basis">依据：{_e(basis["note"])}</p>'
     return shown + (_evidence(basis["evidence"]) if basis["evidence"] else "")

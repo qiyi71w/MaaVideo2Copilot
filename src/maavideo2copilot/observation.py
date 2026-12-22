@@ -39,6 +39,11 @@ class DifficultyBasis(StrEnum):
     NO_PRE_BATTLE = "没有拍到本关的开战前画面，难度列为待确认项"
     NO_RAID_VERSION = "没有拍到本关的开战前画面，本关没有突袭版本，按普通"
     ARGUMENT = "由参数 --difficulty 指定"
+    LIFE_POINTS = "按目标生命判断"
+    # 对局里的目标生命是突袭的，开战前画面却是普通的
+    LIFE_OVER_PRE_BATTLE = "按目标生命判断：拍到的开战前画面是普通，对局里的目标生命是突袭，两者不一致，采用目标生命"
+    # 开战前画面是“开始突袭”，对局里的目标生命却是普通的
+    LIFE_CONFLICT = "拍到了“开始突袭”的画面，对局里的目标生命却是普通，两者不一致，难度列为待确认项，暂按突袭"
 
 
 class Flag(StrEnum):
@@ -178,12 +183,12 @@ class CardCost:
 
 @dataclass(frozen=True)
 class DifficultyDecision:
-    """作业的难度和它的依据。拍到本关的开战前画面或由参数指定时定下来；没拍到时列为待确认项：candidates 是普通和突袭，
-    更可能的在前，value 是第一个候选。"""
+    """作业的难度和它的依据。由参数指定、读得出目标生命或拍到本关的开战前画面时定下来；都没有，或者拍到“开始突袭”、
+    目标生命却是普通时列为待确认项：candidates 是普通和突袭，更可能的在前，value 是第一个候选。"""
 
     value: Difficulty
     basis: DifficultyBasis
-    evidence: tuple[Evidence, ...] = ()  # 开战前画面；没拍到或由参数指定时为空
+    evidence: tuple[Evidence, ...] = ()  # 开战前画面、读到目标生命的画面；都没有或由参数指定时为空
     candidates: tuple[Difficulty, ...] = ()  # 列为待确认项时的候选；定下来时为空
     cards: tuple[CardCost, ...] = ()  # 排候选先后用到的卡片费用，只在列为待确认项时有
 

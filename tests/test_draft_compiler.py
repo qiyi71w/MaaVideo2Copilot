@@ -468,6 +468,22 @@ def test_unseen_difficulty_is_pending_with_raid_first_when_cards_say_so():
     assert draft["difficulty_basis"] == {"note": "没有拍到本关的开战前画面，难度列为待确认项", "evidence": []}
 
 
+def test_raid_button_against_normal_life_is_pending_with_both_screens():
+    screens = (*PRE_BATTLE, *evidence(13.5, "对局里的目标生命是 3"))
+    order = (Difficulty.RAID, Difficulty.NORMAL)
+    decision = DifficultyDecision(Difficulty.RAID, DifficultyBasis.LIFE_CONFLICT, screens, order)
+    draft = compile_(observe([deploy(18.0, "塔露拉")], difficulty=decision))
+    [item] = items_at(draft, "/difficulty")
+    assert draft["copilot"]["difficulty"] == 2
+    assert [(c["value"], c["confidence"]) for c in item["candidates"]] == [(2, None), (1, None)]
+    assert "目标生命却是普通，两者不一致" in item["reason"] and "突袭排在前面" in item["reason"]
+    assert "没有拍到" not in item["reason"] and "卡片费用" not in item["reason"]
+    images = [e.image for e in screens]
+    assert [e["image"] for e in item["evidence"]] == images
+    assert [e["image"] for e in draft["difficulty_basis"]["evidence"]] == images
+    assert "两者不一致" in draft["difficulty_basis"]["note"] and "暂按突袭" in draft["difficulty_basis"]["note"]
+
+
 @pytest.mark.parametrize(
     ("cards", "lead"),
     [
