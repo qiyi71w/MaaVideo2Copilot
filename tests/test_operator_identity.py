@@ -128,12 +128,13 @@ def test_skill_name_is_matched_only_within_the_operators_own_skills():
     assert pending_at(compile_one(identity), "/opers/0/skill")[0]["candidates"] == []
 
 
-def test_misread_skill_name_becomes_pending_with_the_right_number_among_candidates():
-    # 只读出“冰河之息”的一半：把握 0.99 × 0.5，低于几技能的阈值
+def test_half_read_skill_name_that_matches_only_one_skill_is_adopted():
+    # 只读出“冰河之息”的一半：把握 0.99 × 0.5，低于几技能的阈值，但冻河的其他技能都对不上
     identity = identify("冻河", "冰之")
+    assert values(identity.skill) == [1] and identity.skill[0].confidence < 0.7
     draft = compile_one(identity)
-    [item] = pending_at(draft, "/opers/0/skill")
-    assert 1 in [c["value"] for c in item["candidates"]]
+    assert draft["copilot"]["opers"][0]["skill"] == 1
+    assert not pending_at(draft, "/opers/0/skill")
 
 
 def test_skill_less_operator_gets_skill_zero_and_no_skill_items():
@@ -145,15 +146,14 @@ def test_skill_less_operator_gets_skill_zero_and_no_skill_items():
     assert not pending_at(draft, "/opers/0/skill") and not pending_at(draft, "/opers/0/skill_usage")
 
 
-def test_operator_not_in_roster_is_pending_with_roster_names_as_candidates():
+def test_operator_read_clearly_is_adopted_even_when_the_roster_lacks_it():
     identity = identify("冻河", "寒潮")
     assert identity.flags(("塔露拉", "冻河")) == frozenset()
     assert identity.flags(()) == frozenset()  # 没拍到编队界面时不核对
     assert identity.flags(("塔露拉", "德克萨斯")) == {Flag.NOT_IN_ROSTER}
     draft = compile_one(identity, roster=("塔露拉", "德克萨斯"))
-    [item] = pending_at(draft, "/actions/0/name")
-    assert "不在编队名单内" in item["reason"]
-    assert [c["value"] for c in item["candidates"]] == ["冻河", "塔露拉", "德克萨斯"]
+    assert draft["copilot"]["actions"][0]["name"] == "冻河"
+    assert not pending_at(draft, "/actions/0/name")
 
 
 def test_name_not_in_operator_data_is_pending():
@@ -301,7 +301,7 @@ def test_tile_type_follows_operator_position():
 def test_uncertain_operator_does_not_constrain_tile_type():
     # 只读出“塔露”：塔露拉会列为待确认项，不能按近战位排除格子，否则真正部署的远程位会被排除。
     assert identify("塔露", "焚烬").tile_positions(()) == frozenset()
-    # 不在编队名单内的干员同样会列为待确认项。
+    # 不在编队名单内的干员，读得准也不按它的数据排除格子。
     assert identify("冻河", "寒潮").tile_positions(("塔露拉",)) == frozenset()
     assert identify("冻河", "寒潮").tile_positions(("冻河",)) == {"RANGED"}
 

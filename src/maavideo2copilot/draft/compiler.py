@@ -90,7 +90,7 @@ class Threshold:
 @dataclass(frozen=True)
 class Thresholds:
     """判定待确认项的阈值：干员名、几技能、格子、朝向各一组，在校准集上定（见 docs/draft.md）；关卡、职业 role 和
-    单位类别用 other。
+    单位类别用 other。不在编队名单里的干员，名字用 off_roster。
 
     校准集上（工单 07，按最终代码扫描；差距阈值 0.2）：干员名受影响的 95 项最高候选都对、把握都在 0.937 以上，0.95
     会多问 6 项，保持 0.9；几技能 75 项都对，最低的两项是 0.709 和 0.833，放到 0.7；格子最高候选错的项把握最高
@@ -99,6 +99,7 @@ class Thresholds:
     次高的差距大多在 0.2 以上，差距帮不上忙，各字段都保持 0.2。"""
 
     name: Threshold = Threshold(min_confidence=0.9, min_margin=0.2)
+    off_roster: Threshold = Threshold(min_confidence=0.95, min_margin=0.2)
     skill: Threshold = Threshold(min_confidence=0.7, min_margin=0.2)
     location: Threshold = Threshold(min_confidence=0.9, min_margin=0.2)
     direction: Threshold = Threshold(min_confidence=0.85, min_margin=0.2)
@@ -239,6 +240,12 @@ def uncertainty(candidates: tuple[Candidate[Any], ...], threshold: Threshold) ->
     if top - second < min_margin:
         reasons.append(f"最高与次高把握之差 {_shown(top - second)} 低于 {_shown(min_margin)}")
     return reasons
+
+
+def _name_settled(event: DeployEvent, thresholds: Thresholds) -> bool:
+    """名字不用列为待确认项。编队名单可能漏读，不在编队名单里的干员名字读得更准时也直接采用。"""
+    off_roster = Flag.NOT_IN_ROSTER in event.flags
+    return not uncertainty(event.name, thresholds.off_roster if off_roster else thresholds.name)
 
 
 def _details(source: Source) -> str:
@@ -449,13 +456,14 @@ def compile_draft(
                 )
             continue
         d = index_of[id(event)]
+        named = _name_settled(event, thresholds)
         if Flag.NOT_IN_ROSTER in event.flags:
             name = b.field(
                 f"{where}/name",
                 event.name,
                 event.evidence,
-                thresholds.name,
-                extra_reasons=(NOT_IN_ROSTER_REASON,),
+                thresholds.off_roster,
+                extra_reasons=() if named else (NOT_IN_ROSTER_REASON,),
                 extra_values=tuple(n for n in obs.roster if n not in deployed),
             )
         else:
@@ -488,7 +496,6 @@ def compile_draft(
                 if flag in event.flags
             ),
         )
-        named = Flag.NOT_IN_ROSTER not in event.flags and not uncertainty(event.name, thresholds.name)
         if event.direction_free and named and not unsure:
             # 朝向不影响执行的干员（Identifier.direction_free）：写最可能的朝向，不列待确认项。名字或类别还要确认时，换成别的单位
             # 朝向可能就有影响，仍按下面的规则判断。
@@ -571,7 +578,9 @@ def compile_draft(
         alike = all(same_release(release_effect(*usage_for(n)), release_effect(*written)) for n in possible)
         # 几技能已定、这个技能是自动触发或被动的：MAA 不用去点它，技能用法写 0，看不看得到就绪标记都不影响
         triggers = {s.number: s.trigger for s in event.skills}
-        settled = event.skill and not uncertainty(event.skill, thresholds.skill)
+        # 名字定了、这名干员各次部署读到的技能名合起来也只对得上一个技能：就是它，不看读字的把握
+        only = _name_settled(event, thresholds) and len({c.value for d in mine for c in obs.deployments[d].skill}) == 1
+        settled = bool(event.skill) and (only or not uncertainty(event.skill, thresholds.skill))
         not_pressed = settled and triggers.get(_ranked(event.skill)[0].value) in (
             SkillTrigger.AUTO,
             SkillTrigger.PASSIVE,
@@ -602,8 +611,8 @@ def compile_draft(
             ]
         )
         quiet = not released and not doubts and _skill_free(event, unsure_at, position, thresholds)
-        if quiet and uncertainty(event.skill, thresholds.skill):
-            # 整局没放过技能，各技能都是手动触发、没有被动：带哪个技能都不影响执行，取最可能的，不问
+        if settled or quiet:
+            # quiet：整局没放过技能，各技能都是手动触发、没有被动：带哪个技能都不影响执行，取最可能的，不问
             skill = _json_value(_ranked(event.skill)[0].value) if event.skill else min(s.number for s in event.skills)
         else:
             skill = b.field(f"/opers/{i}/skill", event.skill, event.evidence, thresholds.skill)
@@ -1366,8 +1375,7 @@ def _skill_free(event: DeployEvent, unsure_at: set[int], position: dict[int, int
     return (
         bool(event.skills)
         and all(s.trigger == SkillTrigger.MANUAL and not s.passive_effect for s in event.skills)
-        and not uncertainty(event.name, thresholds.name)
-        and Flag.NOT_IN_ROSTER not in event.flags
+        and _name_settled(event, thresholds)
         and position.get(id(event)) not in unsure_at
     )
 

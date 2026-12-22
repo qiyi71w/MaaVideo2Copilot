@@ -228,7 +228,7 @@ def test_not_in_roster_item_offers_recognized_names_then_undeployed_roster():
     obs = observe(
         [
             deploy(18.0, "塔露拉"),
-            deploy(30.0, "", operator=cands(("德克萨斯", 0.03), ("能天使", 0.95)), flags=[Flag.NOT_IN_ROSTER]),
+            deploy(30.0, "", operator=cands(("德克萨斯", 0.03), ("能天使", 0.949)), flags=[Flag.NOT_IN_ROSTER]),
             deploy(45.0, "冻河"),
         ],
         roster=("塔露拉", "德克萨斯", "冻河", "斯卡蒂"),
@@ -239,11 +239,73 @@ def test_not_in_roster_item_offers_recognized_names_then_undeployed_roster():
     assert item["kind"] == "field"
     assert "不在编队名单内" in item["reason"]
     assert [(c["value"], c["confidence"]) for c in item["candidates"]] == [
-        ("能天使", 0.95),
+        ("能天使", 0.949),
         ("德克萨斯", 0.03),
         ("冻河", None),
         ("斯卡蒂", None),
     ]
+
+
+@pytest.mark.parametrize(
+    ("name", "asked"),
+    [
+        (cands(("能天使", 0.95)), False),
+        (cands(("能天使", 0.949)), True),
+        (cands(("能天使", 0.95), ("德克萨斯", 0.8)), True),  # 和次高的差距不够，本来就要问
+    ],
+    ids=["at-0.95", "just-below", "close-second"],
+)
+def test_operator_outside_the_roster_is_asked_only_when_the_name_is_not_read_clearly(name, asked):
+    event = deploy(18.0, "", operator=name, flags=[Flag.NOT_IN_ROSTER])
+    draft = compile_(observe([event], roster=("塔露拉", "冻河")))
+    assert draft["copilot"]["actions"][0]["name"] == draft["copilot"]["opers"][0]["name"] == "能天使"
+    items = items_at(draft, "/actions/0/name")
+    assert bool(items) == asked
+    if asked:
+        assert "不在编队名单内" in items[0]["reason"]
+        assert [c["value"] for c in items[0]["candidates"]][-2:] == ["塔露拉", "冻河"]
+
+
+@pytest.mark.parametrize(
+    ("name", "skill", "flags", "written", "asked"),
+    [
+        (0.99, cands((3, 0.4)), (), 3, False),
+        (0.99, cands((3, 0.4), (1, 0.1)), (), 3, True),
+        (0.99, (), (), None, True),
+        (0.89, cands((3, 0.4)), (), 3, True),
+        (0.95, cands((3, 0.4)), (Flag.NOT_IN_ROSTER,), 3, False),
+        (0.94, cands((3, 0.4)), (Flag.NOT_IN_ROSTER,), 3, True),
+    ],
+    ids=["one-skill", "two-skills", "unread", "name-asked", "off-roster-adopted", "off-roster-asked"],
+)
+def test_the_only_matching_skill_is_adopted_once_the_name_is_settled(name, skill, flags, written, asked):
+    event = replace(deploy(18.0, "", operator=cands(("能天使", name)), flags=flags), skill=skill)
+    draft = compile_(observe([event], roster=("塔露拉",)))
+    assert draft["copilot"]["opers"][0]["skill"] == written
+    assert bool(items_at(draft, "/opers/0/skill")) == asked
+
+
+@pytest.mark.parametrize(
+    ("first", "second", "written", "asked"),
+    [
+        (cands((3, 0.4)), cands((3, 0.5)), 3, False),
+        (cands((3, 0.4)), (), 3, False),
+        (cands((3, 0.4)), cands((1, 0.5)), 3, True),
+        ((), cands((3, 0.5)), None, True),
+    ],
+    ids=["same-skill", "second-unread", "different-skills", "first-unread"],
+)
+def test_redeployed_operator_keeps_the_skill_question_when_the_readings_disagree(first, second, written, asked):
+    obs = observe(
+        [
+            replace(deploy(18.0, "能天使"), skill=first),
+            replace(deploy(60.0, "能天使", location=(2, 1)), skill=second),
+        ]
+    )
+    draft = compile_(obs)
+    [entry] = draft["copilot"]["opers"]
+    assert entry["skill"] == written
+    assert bool(items_at(draft, "/opers/0/skill")) == asked
 
 
 # 边界测试用一组写明的阈值（各字段都是 0.9、0.2），和校准出来的默认值无关。
@@ -315,12 +377,14 @@ def test_rotation_symmetric_operator_gets_the_most_likely_direction_without_an_i
 
 
 def test_free_direction_is_still_asked_while_the_unit_itself_is_unsettled():
+    off_roster = cands(("塞雷娅", 0.94))
     split = cands((Direction.UP, 0.6), (Direction.RIGHT, 0.45))
     either = cands((UnitKind.OPERATOR, 0.5), (UnitKind.SUMMON, 0.5))
     obs = observe(
         [
             free(deploy(18.0, "", operator=cands(("塞雷娅", 0.6)), direction=split)),  # 名字拿不准
-            free(deploy(30.0, "塞雷娅", direction=split, flags=[Flag.NOT_IN_ROSTER])),  # 不在编队名单内
+            # 不在编队名单内，名字也不够准
+            free(deploy(30.0, "", operator=off_roster, direction=split, flags=[Flag.NOT_IN_ROSTER])),
             free(deploy(45.0, "塞雷娅", direction=split), kind=either),  # 类别分不开
         ],
         roster=("米格鲁",),
