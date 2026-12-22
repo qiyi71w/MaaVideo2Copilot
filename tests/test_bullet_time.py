@@ -18,6 +18,7 @@ from maavideo2copilot.observation import (
     SkillEvent,
     SkillStop,
     SkillTrigger,
+    SpeedToggle,
     Unit,
     UnitKind,
     UnitMove,
@@ -449,6 +450,17 @@ def test_review_for_missing_actions_never_splits_the_bullet_time_from_its_action
     wide = replace(missed_deploy(29.0), end=33.0)
     (review,) = [p for p in compile_(replace(obs, missed_deploys=(wide,)))["pending"] if p["kind"] == "review"]
     assert review["positions"] == ["/actions/1", f"/actions/{size + 1}"]
+
+
+@pytest.mark.parametrize("gap", [possible_cut, missed_deploy])
+def test_review_for_missing_actions_does_not_pass_an_action_that_comes_later(gap):
+    """子弹时间 30.0 开始，写在 31 秒以后的部署前面，倍速切换（31.1）又排在它前面：30.0–30.4 发生的事在倍速切换之前。"""
+    obs = replace(two_deploys(opened(30.0, 31.0), 31.2), speed_toggles=(SpeedToggle(31.1, evidence(31.1, "倍速切换")),))
+    field = "possible_cuts" if gap is possible_cut else "missed_deploys"
+    draft = compile_(replace(obs, **{field: (gap(30.0),)}))
+    assert [kind for kind, _ in kinds(draft)[:4]] == ["Deploy", "SpeedUp", "BulletTime", "Deploy"]
+    (review,) = [p for p in draft["pending"] if p["kind"] == "review"]
+    assert review["pointer"] == "/actions/1" and "positions" not in review
 
 
 def released_at(ready, start, end, k):
