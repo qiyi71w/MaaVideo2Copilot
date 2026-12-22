@@ -95,6 +95,8 @@ def evaluate(
     direction_symmetric = 0
     undetermined = 0
     unverifiable = dict.fromkeys(UNVERIFIABLE_FIELDS, 0)
+    unchecked: Counter[str] = Counter()
+    unchecked_actions: dict[str, Counter[str]] = {"tool": Counter(), "reference": Counter()}
     others: dict[str, Counter[str]] = {"tool": Counter(), "reference": Counter()}
     timing: Counter[str] = Counter()
     samples: list[dict[str, Any]] = []
@@ -152,6 +154,12 @@ def evaluate(
             undetermined += result["undetermined"]
             for field, count in result["reference_unverifiable"].items():
                 unverifiable[field] += count
+            left = result["unchecked"]
+            unchecked.update(
+                battles=int(bool(left["battle"])), units=len(left["units"]), skill_usage=left["skill_usage"]
+            )
+            for side, counts in left["actions"].items():
+                unchecked_actions[side].update(counts)
             for side, counts in result["other_actions"].items():
                 others[side].update(counts)
             timing.update(result["timing"])
@@ -173,6 +181,10 @@ def evaluate(
         "direction_symmetric": direction_symmetric,
         "undetermined": undetermined,
         "reference_unverifiable": unverifiable,
+        "unchecked": {
+            **{key: unchecked[key] for key in ("battles", "units", "skill_usage")},
+            "actions": {side: dict(sorted(counts.items())) for side, counts in unchecked_actions.items()},
+        },
         "other_actions": {side: dict(sorted(counts.items())) for side, counts in others.items()},
         "timing": dict(timing),
         "silent_errors": silent,
@@ -214,6 +226,14 @@ def summary_lines(result: dict[str, Any]) -> list[str]:
         for s in samples:
             if any(s.get("reference_unverifiable", {}).values()):
                 lines.append(f"  {s['id']}：" + _unverifiable(s["reference_unverifiable"]))
+    unchecked = _unchecked(result["unchecked"], result["unchecked"]["battles"], result["unchecked"]["units"])
+    if unchecked:
+        lines.append(f"没有核对、不在上面各项里的部分：{unchecked}")
+        for s in samples:
+            left = s.get("unchecked")
+            if left and (listed := _unchecked(left, bool(left["battle"]), len(left["units"]))):
+                names = "、".join(str(u["unit"]) for u in left["units"])
+                lines.append(f"  {s['id']}：{listed}" + (f"（{names}）" if names else ""))
     not_compared = [s["id"] for s in samples if "compared" in s and not s["compared"]]
     if not_compared:
         lines.append(f"部署对应不上、其他字段未比较的样本：{'、'.join(not_compared)}")
@@ -248,11 +268,21 @@ def summary_lines(result: dict[str, Any]) -> list[str]:
         code = f"退出码 {f['exit_code']}" if f["exit_code"] else ""
         lines.append(f"失败样本 {f['id']}：" + "，".join(filter(None, (code, *reason[:1]))))
     if result["zero_silent_errors"]:
-        lines.append("零静默错误：成立")
+        lines.append("零静默错误：成立" + (f"，只指核对过的部分；没有核对的还有：{unchecked}" if unchecked else ""))
     else:
-        lines.append(f"零静默错误：不成立（静默错误 {result['silent_errors']} 个，失败的样本 {len(failed)} 个）")
+        line = f"零静默错误：不成立（静默错误 {result['silent_errors']} 个，失败的样本 {len(failed)} 个）"
+        lines.append(line + (f"；另有没有核对的：{unchecked}" if unchecked else ""))
     return lines
 
 
 def _unverifiable(counts: dict[str, int]) -> str:
     return "，".join(f"{FIELD_LABELS[field]} {n} 个" for field, n in counts.items() if n)
+
+
+def _unchecked(left: dict[str, Any], battles: int, units: int) -> str:
+    """没有核对的单位、动作和技能用法的数量；都核对过时是空字符串。left 是一个样本或全部样本的 unchecked。"""
+    tool, reference = (sum(left["actions"][side].values()) for side in ("tool", "reference"))
+    parts = [(battles, f"整局单位的对局 {battles:d} 个"), (units, f"单位 {units} 个")]
+    parts += [(tool, f"草稿动作 {tool} 个"), (reference, f"人写作业动作 {reference} 个")]
+    parts.append((left["skill_usage"], f"技能用法 {left['skill_usage']} 个"))
+    return "，".join(text for count, text in parts if count)

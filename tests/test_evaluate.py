@@ -3,7 +3,6 @@
 import http.client
 import io
 import json
-import sys
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -1683,9 +1682,11 @@ def level(value: Any, *candidates: int) -> Draft:
     return draft.field("/difficulty", *candidates) if candidates else draft
 
 
-def scored(tmp_path: Path, draft: Draft, corrections: list[dict[str, Any]], labelled: dict[str, Any]) -> dict[str, Any]:
+def scored(
+    tmp_path: Path, draft: Draft, corrections: list[dict[str, Any]], labelled: dict[str, Any], **options: Any
+) -> dict[str, Any]:
     """清单带 corrections 时，走完整的清单读取和评估。"""
-    cases = prepare(write_manifest(tmp_path, corrections, labelled), tmp_path / "videos", PROTOCOL)
+    cases = prepare(write_manifest(tmp_path, corrections, labelled), tmp_path / "videos", PROTOCOL, **options)
     return evaluate(cases, PROTOCOL, tmp_path / "out", fake_analyze({"s1": draft.data}), RESOURCES)
 
 
@@ -1875,31 +1876,6 @@ def test_usage_of_a_self_triggered_skill_is_left_out_when_the_skill_is_unverifia
     }
 
 
-@pytest.mark.parametrize(
-    ("usage", "tool_skills", "releases", "expected"),
-    [
-        (1, 0, None, {}),  # 草稿好了就用：人写作业的两个技能动作都可能包含在里面
-        ((2, 1), 0, None, {"skill_action": 1}),  # 只放一次，抵不掉两个
-        (0, 0, None, {"skill_action": 2}),
-        (0, 4, None, {}),  # 多出来的可能是人写作业技能用法里的释放
-        (0, 4, 3, {"skill_action": 1}),  # 标了一共放 3 次：第 4 个是多的
-    ],
-    ids=["好了就用", "只放一次", "没有写", "多两个", "多过标的次数"],
-)
-def test_unverifiable_skill_usage_still_checks_the_skill_actions(usage, tool_skills, releases, expected):
-    skills = [act("Skill", name=X)]
-    truth = raw_reference([deploy(X, [5, 3]), deploy(Y, [5, 5]), *skills * 2], {X: 3, Y: 1})
-    draft = raw_draft([deploy(X, [5, 3]), deploy(Y, [5, 5]), *skills * tool_skills], {X: usage, Y: 1})
-    noted = {} if releases is None else {X: (releases, None)}
-    result = blind(draft, truth, "/opers/0/skill_usage", releases=noted)
-    assert silent(result) == expected
-    assert unverifiable(result) == {"skill_usage": 1}
-    assert [(u["subject"], u["result"]) for u in result["skill_usage"]] == [(X, "not_compared"), (Y, "correct")]
-    # 别的干员的技能用法没标，照样比较。
-    draft.data["copilot"]["opers"][1]["skill_usage"] = 0
-    assert silent(blind(draft, truth, "/opers/0/skill_usage", releases=noted)) == expected | {"skill_usage": 1}
-
-
 def test_unverifiable_usage_action_marks_that_unit():
     actions = [deploy(X, [5, 3]), act("SkillUsage", name=X, skill_usage=1)]
     # 草稿写好了就用仅一次：不标时和人写作业不同，标了以后不比较，也不会拿 null 当成不自动来比。
@@ -1908,134 +1884,6 @@ def test_unverifiable_usage_action_marks_that_unit():
     result = blind(draft, truth, "/actions/1/skill_usage")
     assert [u["result"] for u in result["skill_usage"]] == ["not_compared"]
     assert counts(result, "skill_usage") == {} and unverifiable(result) == {"skill_usage": 1}
-
-
-@pytest.mark.parametrize(
-    ("tool", "marks", "expected"),
-    [
-        ([], ["name"], {}),  # 草稿没有：不算漏掉
-        ([Y], ["name"], {}),  # 不知道是谁：算作它
-        ([X, Y], ["name"], {"skill_action": 1}),  # 只抵一个
-        ([X], ["location"], {}),  # 知道是塔露拉、不知道放没放
-        ([Y], ["location"], {"skill_action": 1}),  # 写着的名字没标，放给别人是错的
-    ],
-    ids=["没有", "一个", "两个", "名字对", "名字不对"],
-)
-def test_unverifiable_skill_action_takes_one_draft_action_and_spares_the_usage(tool, marks, expected):
-    deploys = [deploy(X, [5, 3]), deploy(Y, [5, 5])]
-    truth = raw_reference([*deploys, act("Skill", name=X)], {X: 0, Y: 0})
-    draft = raw_draft([*deploys, *(act("Skill", name=n) for n in tool)], {X: 0, Y: 0})
-    result = blind(draft, truth, *(f"/actions/2/{m}" for m in marks))
-    assert silent(result) == expected
-    assert unverifiable(result) == {"skill_action": 1}
-    assert counts(result, "skill_usage") == {"correct": 2}
-
-
-@pytest.mark.parametrize(("usage", "expected"), [((2, 2), {}), ((2, 3), {"skill_usage": 1, "skill_action": 1})])
-def test_unverifiable_skill_action_counts_as_a_possible_release(usage, expected):
-    # 人写作业一个看得清、一个看不清的技能动作：草稿写成使用 2 次说得通，3 次怎样都对不上。
-    truth = raw_reference([deploy(X, [5, 3]), act("Skill", name=X), act("Skill", name=X)], {X: 0})
-    result = blind(raw_draft([deploy(X, [5, 3])], {X: usage}), truth, "/actions/2/location")
-    assert silent(result) == expected
-
-
-def test_one_unverifiable_skill_action_does_not_excuse_two_operators():
-    deploys = [deploy(X, [5, 3]), deploy(Y, [5, 5])]
-    truth = raw_reference([*deploys, act("Skill", name=X)], {X: 0, Y: 0})
-    result = blind(raw_draft(deploys, {X: (2, 1), Y: (2, 1)}), truth, "/actions/2/name")
-    assert counts(result, "skill_usage") == {"correct": 1, "silent_error": 1}
-
-
-@pytest.mark.parametrize(("kind", "field"), [("Retreat", "retreat"), ("BulletTime", "bullet_time")])
-@pytest.mark.parametrize(("tool", "wrong"), [([], 0), ([Y], 0), ([Y, X], 1)], ids=["没有", "一个", "两个"])
-def test_unverifiable_retreat_and_bullet_time_take_one_draft_action(kind, field, tool, wrong):
-    deploys = [deploy(X, [5, 3]), deploy(Y, [5, 5])]
-    truth = raw_reference([*deploys, act(kind, location=[5, 3])], {X: 0, Y: 0})
-    draft = raw_draft([*deploys, *(act(kind, name=n) for n in tool)], {X: 0, Y: 0})
-    result = blind(draft, truth, "/actions/2/location")
-    assert silent(result) == ({field: wrong} if wrong else {})
-    assert unverifiable(result) == {field: 1}
-
-
-def test_verified_bullet_time_before_an_unverifiable_action_is_still_compared():
-    actions = [deploy(X, [5, 3]), act("BulletTime", name=X), act("Skill", name=X)]
-    truth = raw_reference(actions, {X: 0})
-    result = blind(raw_draft(actions, {X: 0}), truth, "/actions/2/location")
-    assert counts(result, "bullet_time") == {"correct": 1} and silent(result) == {}
-    plain = blind(raw_draft([actions[0], actions[2]], {X: 0}), truth, "/actions/2/location")
-    assert silent(plain) == {"bullet_time": 1}
-
-
-def test_unit_is_known_to_have_left_when_it_is_deployed_again_after_an_unverifiable_retreat():
-    # 看不清撤了谁，之后塔露拉又部署了一次：后面按名字写的技能是第二次部署的她。
-    actions = [deploy(X, [5, 3]), act("Retreat", name=X), deploy(X, [6, 3]), act("Skill", name=X)]
-    result = blind(raw_draft(actions, {X: 0}), raw_reference(actions, {X: 0}), "/actions/1/name")
-    assert silent(result) == {} and counts(result, "skill_action") == {"correct": 1}
-
-
-def test_marked_skill_action_does_not_excuse_more_releases_than_noted():
-    # 塔露拉标明只放了 1 次，看得清的那次已经占掉：草稿给她写的第二次不能算作看不清的那次，也不能归入技能用法。
-    deploys = [deploy(X, [5, 3]), deploy(Y, [5, 5])]
-    truth = raw_reference([*deploys, act("Skill", name=X), act("Skill", name=Y)], {X: 0, Y: 0})
-    draft = raw_draft([*deploys, act("Skill", name=X), act("Skill", name=X)], {X: 0, Y: 0})
-    marks = ("/opers/0/skill_usage", "/actions/3/name")
-    assert silent(blind(draft, truth, *marks, releases={X: (1, None)})) == {"skill_action": 1}
-    assert silent(blind(draft, truth, *marks, releases={X: (2, None)})) == {}
-
-
-@pytest.mark.parametrize(("usage", "wrong"), [(None, 1), (0, 1), (1, 0)], ids=["没写", "不自动", "好了就用"])
-def test_draft_without_a_usage_setting_does_not_cover_a_missed_skill_action(usage, wrong):
-    device = {"location": [4, 4]}
-    actions = [deploy(X, [5, 3]), act("SkillUsage", **device, skill_usage=1), act("Skill", **device)]
-    written = [] if usage is None else [act("SkillUsage", **device, skill_usage=usage)]
-    result = blind(raw_draft([actions[0], *written], {X: 0}), raw_reference(actions, {X: 0}), "/actions/1/skill_usage")
-    assert silent(result) == ({"skill_action": wrong} if wrong else {})
-
-
-def test_misplaced_bullet_time_is_not_excused_by_another_marked_action():
-    # 人写作业的子弹时间在放技能前面，草稿写到了提前结束技能前面；旁边另有一个看不清的放技能动作。
-    bullet, skill = act("BulletTime", name=X), act("Skill", name=X)
-    truth = raw_reference([deploy(X, [5, 3]), bullet, skill, skill, skill], {X: 0})
-    draft = raw_draft([deploy(X, [5, 3]), skill, bullet, skill, skill], {X: 0})
-    draft.data["skill_stops"] = ["/actions/3"]
-    assert counts(blind(draft, truth, "/actions/4/location", stops={3}), "bullet_time") == {"silent_error": 2}
-    # 都是放技能时也一样：看得清的动作先尽量对应上，不会为了子弹时间各自落空
-    other = raw_draft([deploy(X, [5, 3]), deploy(Y, [5, 5]), skill, bullet, skill, act("Skill", name=Y)], {X: 0, Y: 0})
-    seen_well = raw_reference(
-        [deploy(X, [5, 3]), deploy(Y, [5, 5]), bullet, skill, skill, act("Skill", name=Y)], {X: 0, Y: 0}
-    )
-    assert counts(blind(other, seen_well, "/actions/5/location"), "bullet_time") == {"silent_error": 2}
-
-
-def test_mark_with_a_known_name_only_takes_that_unit_on_a_reused_tile():
-    tile = [5, 3]
-    truth = raw_reference(
-        [deploy(X, tile), act("Skill", name=X), act("Retreat", name=X), deploy(Y, tile)], {X: 0, Y: 0}
-    )
-    draft = raw_draft(
-        [deploy(X, tile), act("Retreat", name=X), deploy(Y, tile), act("Skill", location=tile)], {X: 0, Y: 0}
-    )
-    assert silent(blind(draft, truth, "/actions/1/location")) == {"skill_action": 1}
-
-
-def test_marked_release_is_not_given_to_an_operator_noted_without_releases():
-    deploys = [deploy(X, [5, 3]), deploy(Y, [5, 5])]
-    truth = raw_reference([*deploys, act("Skill", name=X)], {X: 0, Y: 0})
-    draft = raw_draft(deploys, {X: 0, Y: (2, 1)})
-    result = blind(draft, truth, "/actions/2/name", releases={X: (1, False), Y: (0, False)})
-    assert {row["subject"]: row["result"] for row in result["skill_usage"]} == {X: "correct", Y: "silent_error"}
-
-
-def test_marks_on_a_redeployed_operator_keep_the_order_of_a_correct_draft():
-    def once(tile):
-        return [deploy(X, tile), act("BulletTime", name=X, location=tile), act("Skill", name=X, location=tile)]
-
-    actions = [*once([5, 3]), act("Retreat", name=X), *once([5, 5])]
-    marks = ("/actions/1/location", "/actions/2/name", "/actions/2/location", "/actions/6/location")
-    result = blind(raw_draft(actions, {X: 0}), raw_reference(actions, {X: 0}), *marks)
-    assert silent(result) == {} and counts(result, "bullet_time") == {"correct": 1}
-    pairs = {(p["tool_action"], p["reference_action"]) for p in result["action_positions"]}
-    assert pairs == {(i, i) for i in (1, 2, 3, 5, 6)}
 
 
 def test_mark_on_a_group_entry_that_is_not_used_is_rejected_when_the_used_one_omits_the_field(tmp_path):
@@ -2065,139 +1913,161 @@ def test_usage_action_mark_needs_a_unit_with_a_skill(tmp_path, target, accepted)
             prepare(path, tmp_path / "videos", PROTOCOL, skill_less=lambda _: {Y})
 
 
-def test_mark_on_one_operator_keeps_the_deletable_extra_of_another():
-    # 德克萨斯多出的那次带删除候选。塔露拉的动作标了以后，还是把它当作多出的，不换成不能删的。
-    deploys = [deploy(X, [5, 3]), deploy(Y, [5, 5])]
-    truth = raw_reference([*deploys, act("Skill", name=X), act("Skill", name=Y)], {X: 0, Y: 0})
-    draft = raw_draft([*deploys, act("Skill", name=Y), act("Skill", name=X), act("Skill", name=Y)], {X: 0, Y: 0})
-    draft.delete_candidate(2)
-    for marks in ((), ("/actions/2/location",), ("/actions/2/name",)):
-        assert silent(blind(draft, truth, *marks)) == {}
-
-
-@pytest.mark.parametrize(
-    ("marks", "releases", "wrong"),
-    [
-        (["location"], {X: (1, None)}, 1),  # 看不清的那次写着塔露拉，她只放过 1 次：不能算作德克萨斯放的
-        (["location"], {X: (2, None)}, 0),
-        (["name"], {X: (1, None)}, 0),  # 不知道是谁：可以是德克萨斯放的
-        (["name"], {X: (1, None), Y: (0, None)}, 1),
-    ],
-    ids=["写着名字", "次数够", "不知道是谁", "两个人都用满"],
-)
-def test_draft_action_with_a_pending_name_does_not_borrow_the_releases_of_another(marks, releases, wrong):
-    deploys = [deploy(X, [5, 3]), deploy(Y, [5, 5])]
-    actions = [*deploys, act("Skill", name=X), act("Skill", name=X)]
-    draft = raw_draft(actions, {X: 0, Y: 0})
-    draft.field("/actions/3/name", X, Y)
-    pointers = [f"/actions/3/{mark}" for mark in marks]
-    result = blind(draft, raw_reference(actions, {X: 0, Y: 0}), *pointers, releases=releases)
-    assert silent(result) == ({"skill_action": wrong} if wrong else {})
-
-
-def test_pending_draft_action_stays_with_the_clear_action_it_matches():
-    # 别的干员的技能用法看不清。塔露拉的技能动作两边对得上：不能把它当作德克萨斯多出的、可以删的，好让前面多出的子弹时间跟着删掉。
-    deploys, skill = [deploy(X, [5, 3]), deploy(Y, [5, 5])], act("Skill", name=X)
-    draft = raw_draft([*deploys, act("BulletTime", name=X), skill], {X: 0, Y: 0})
-    draft.field("/actions/3/name", X, Y).delete_candidate(3)
-    draft.data["bullet_times"] = [{"pointer": "/actions/2", "next": "/actions/3"}]
-    result = blind(draft, raw_reference([*deploys, skill], {X: 0, Y: 0}), "/opers/1/skill_usage")
-    assert silent(result) == {"bullet_time": 1}
-
-
-def test_pending_release_is_counted_for_the_operator_it_is_matched_as():
-    # 两次看不清的释放。草稿有三次：第三次不能一面当作塔露拉的、占掉一次，一面让塔露拉的另外两次还算两次，正好相同。
-    deploys, skill = [deploy(X, [5, 3]), deploy(Y, [5, 5])], act("Skill", name=X)
-    draft = raw_draft([*deploys, skill, skill, act("Skill", name=Y)], {X: 0, Y: 0})
-    draft.field("/actions/4/name", Y, X)
-    marks = [f"/actions/{i}/name" for i in (2, 3)]
-    result = blind(draft, raw_reference([*deploys, skill, skill], {X: 0, Y: 0}), *marks)
-    assert silent(result) == {"skill_action": 1}
-
-
-def test_a_unit_leaves_only_once_among_unverifiable_retreats():
-    # 三次看不清的撤退，场上只有两名干员。草稿撤了三次，中间一次的目标待确认（塔露拉或德克萨斯）：总有一次是多的。
-    deploys = [deploy(X, [5, 3]), deploy(Y, [5, 5])]
-    first, second = act("Retreat", name=X), act("Retreat", name=Y)
-    truth = raw_reference([*deploys, first, second, second], {X: 0, Y: 0})
-    draft = raw_draft([*deploys, first, first, second], {X: 0, Y: 0})
-    draft.field("/actions/3/name", X, Y)
-    result = blind(draft, truth, "/actions/2/location", "/actions/3/location", "/actions/4/name")
-    assert silent(result) == {"retreat": 1}
-
-
-def test_marks_across_many_usage_actions_are_counted_without_reaching_the_limit():
-    # 装置的技能用法改了六次，每次后面有三次看不清的释放：都是有限次数，合计才有影响，不用逐段试。草稿多放的一次照常报出来。
-    usage, skill = act("SkillUsage", name="某装置", skill_usage=2, skill_times=1), act("Skill", name="某装置")
-    actions = [deploy("某装置", [5, 3]), *[usage, skill, skill, skill] * 6]
-    marks = [f"/actions/{i}/location" for i, action in enumerate(actions) if action["type"] == "Skill"]
-    truth = raw_reference(actions, {})
-    assert silent(blind(raw_draft(actions, {}, kinds={0: "device"}), truth, *marks)) == {}
-    result = blind(raw_draft([*actions, skill], {}, kinds={0: "device"}), truth, *marks)
-    assert silent(result) == {"skill_action": 1}
-    assert not any("可能多报" in p.get("note", "") for p in result["action_positions"])
+def test_usage_action_mark_uses_the_unit_that_is_on_the_tile_at_that_time(tmp_path):
+    # 没有技能的德克萨斯撤下以后，塔露拉挪到这一格：标的是塔露拉的技能用法。
+    actions = [deploy(Y, [5, 3]), act("Retreat", name=Y), deploy(X, [5, 5])]
+    actions += [act("SetUnitLocation", name=X, location=[5, 3]), act("SkillUsage", location=[5, 3], skill_usage=1)]
+    labelled = raw_reference(actions, {X: 0, Y: 0})
+    labelled["opers"][1]["skill"] = 0
+    result = scored(
+        tmp_path, raw_draft(actions[:4], {X: 0}), [null("/actions/4/skill_usage")], labelled, skill_less=lambda _: {Y}
+    )
+    assert [u["unit"] for u in result["samples"][0]["unchecked"]["units"]] == [X]
+    assert result["totals"]["skill_usage"]["silent_error"] == 0
 
 
 DEVICE, NEAR, FAR = "某装置", [5, 3], [5, 5]
 
 
+def unchecked(result: dict[str, Any]) -> tuple[Any, int, int]:
+    """（没有核对的单位，整局时是 "整局"；草稿、人写作业没有比较的动作数）。"""
+    left = result["unchecked"]
+    units = "整局" if left["battle"] else [u["unit"] for u in left["units"]]
+    return units, *(sum(left["actions"][side].values()) for side in ("tool", "reference"))
+
+
 @pytest.mark.parametrize(
-    ("clear", "tool", "right"),
+    ("pointers", "units"),
     [
-        # 看不清的撤退之后，看得清的动作依次是撤退、放技能：撤的是前一个，放技能的是后一个
-        (["Retreat", "Skill"], [("Retreat", NEAR), ("Skill", FAR)], True),
-        (["Retreat", "Skill"], [("Retreat", FAR), ("Skill", NEAR)], False),
-        (["Retreat", "Skill"], [("Retreat", FAR), ("Retreat", NEAR), ("Skill", FAR)], False),  # 撤下以后又放技能
-        # 只有放技能：那次撤退可能没有发生，也可能撤的是另一个
-        (["Skill"], [("Skill", NEAR)], True),
-        (["Skill"], [("Skill", FAR)], True),
-        (["Skill"], [("Retreat", NEAR), ("Skill", FAR)], True),
-        (["Skill"], [("Retreat", FAR), ("Skill", NEAR)], True),
-        (["Skill", "Skill"], [("Skill", NEAR), ("Skill", FAR)], False),  # 中间没有别的撤退，两次是同一个
+        (["/actions/2/location"], [X]),
+        (["/actions/3/location"], [X]),
+        (["/actions/4/location"], [X]),
+        (["/opers/0/skill_usage"], [X]),
+        (["/actions/2/name"], "整局"),
+        (["/actions/5/location"], "整局"),  # 本来就只写着格子
     ],
+    ids=["子弹时间", "技能动作", "撤退", "技能用法", "不知道是谁", "只写格子"],
 )
-@pytest.mark.parametrize("marks", [["location"], ["name", "location"]], ids=["写着名字", "全看不清"])
-def test_clear_actions_after_an_unverifiable_retreat_share_one_history(clear, tool, right, marks):
+def test_marked_action_or_usage_leaves_the_whole_unit_out(pointers, units):
+    # 塔露拉的技能动作、撤退、子弹时间和技能用法全写错了，德克萨斯漏了一次技能：只有没标的单位照常报错。
+    deploys = [deploy(X, NEAR), deploy(Y, FAR)]
+    act_of_y = act("Skill", location=FAR)
+    truth = raw_reference(
+        [*deploys, act("BulletTime", name=X), act("Skill", name=X), act("Retreat", name=X), act_of_y], {X: 0, Y: 0}
+    )
+    draft = raw_draft([*deploys, act("Skill", name=X), act("Skill", name=X)], {X: (2, 3), Y: 0})
+    result = blind(draft, truth, *pointers)
+    whole = units == "整局"
+    assert silent(result) == ({} if whole else {"skill_action": 1})
+    assert unchecked(result) == (units, 2, 4 if whole else 3)
+    assert {u["subject"]: u["result"] for u in result["skill_usage"]} == {
+        X: "not_compared",
+        Y: "not_compared" if whole else "correct",
+    }
+    assert result["unchecked"]["skill_usage"] == (2 if whole else 1)
+    # 没有比较的动作逐条列出，带下标和说明；别的动作和不标时一样
+    rows = [p for p in result["action_positions"] if p["result"] == "not_compared"]
+    assert {p["tool_action"] for p in rows} == {2, 3, None} and all(p["note"] for p in rows)
+    assert counts(result, "operator") == {"correct": 2} and counts(result, "order") == {"correct": 1}
+
+
+def test_name_on_a_mark_covers_every_unit_with_that_name():
+    # 两次部署的同名装置，标了其中一次撤退：两个都不核对，别的装置照常比较。
+    deploys = [deploy(DEVICE, NEAR), deploy(DEVICE, FAR), deploy("别的装置", [4, 4])]
+    truth = raw_reference([*deploys, act("Skill", location=FAR), act("Retreat", name=DEVICE)], {})
+    kinds = dict.fromkeys(range(3), "device")
+    draft = raw_draft([*deploys, act("Skill", location=NEAR), act("Skill", location=[4, 4])], {}, kinds)
+    result = blind(draft, truth, "/actions/4/location")
+    assert unchecked(result) == ([DEVICE], 1, 2)
+    assert silent(result) == {"skill_action": 1}
+
+
+def test_deploys_and_moves_are_still_compared_when_the_whole_battle_is_unchecked():
+    actions = [deploy(X, NEAR), act("Skill", name=X), act("SetUnitLocation", name=X, location=[4, 4]), deploy(Y, FAR)]
+    truth = raw_reference(actions, {X: 0, Y: 0})
+    draft = raw_draft([actions[0], act("SetUnitLocation", name=X, location=[1, 1])], {X: 0})
+    result = blind(draft, truth, "/actions/1/name")
+    assert silent(result) == {"order": 1, "set_unit_location": 1}
+    assert unchecked(result) == ("整局", 0, 1)
+
+
+@pytest.mark.parametrize(
+    ("candidates", "extra", "expected"),
+    [
+        ([X, Y], False, ["pending_hit"]),  # 和德克萨斯看得清的那次对应上
+        ([X, Y], True, ["correct", "not_compared"]),  # 目标确定的先对应，剩下的可能是塔露拉放的
+        (["冻河", "冻河"], True, ["correct", "silent_error"]),  # 候选里没有不核对的单位：照常算多出
+    ],
+    ids=["对应上", "对应不上", "候选都核对过"],
+)
+def test_pending_target_is_left_out_only_when_it_matches_nothing(candidates, extra, expected):
+    deploys = [deploy(X, NEAR), deploy(Y, FAR), deploy("冻河", [4, 4])]
+    usages = {X: 0, Y: 0, "冻河": 0}
+    truth = raw_reference([*deploys, act("Skill", name=X), act("Skill", name=Y)], usages)
+    acts = [act("Skill", name=candidates[0]), *[act("Skill", name=Y)] * extra]
+    draft = raw_draft([*deploys, *acts], usages).field("/actions/3/name", *candidates)
+    result = blind(draft, truth, "/actions/3/location")
+    rows = [p for p in result["action_positions"] if p["tool_action"] is not None]
+    assert sorted(p["result"] for p in rows) == expected
+    if "not_compared" in expected:
+        assert "待确认" in next(p["note"] for p in rows if p["result"] == "not_compared")
+
+
+def test_bullet_time_is_left_out_with_its_unit_or_with_the_action_after_it():
+    # 点开塔露拉以后部署德克萨斯，点开德克萨斯以后塔露拉放技能：标了塔露拉，两个都不比较；德克萨斯自己的照常比较。
+    deploys = [deploy(X, NEAR), act("BulletTime", name=X), deploy(Y, FAR)]
+    around = [act("BulletTime", name=Y), act("Skill", name=X)]
+    own = [act("BulletTime", name=Y), act("Skill", name=Y)]
+    truth = raw_reference([*deploys, *around, *own], {X: 0, Y: 0})
+    draft = raw_draft([deploys[0], deploys[2], own[1]], {X: 0, Y: 0})
+    assert counts(blind(draft, truth), "bullet_time") == {"silent_error": 3}
+    result = blind(draft, truth, "/actions/4/location")
+    assert counts(result, "bullet_time") == {"silent_error": 1}
+    assert unchecked(result) == ([X], 0, 3)
+
+
+@pytest.mark.parametrize("covered", [True, False], ids=["同一格又部署了单位", "这一格没有再部署"])
+def test_unit_told_by_a_tile_after_an_unverifiable_retreat(covered):
+    # 看不清塔露拉撤没撤。后来部署在这一格上的单位是确定的，照常比较；没有再部署时，按格子写的技能可能是塔露拉的，也可能是
+    # 预先摆在那一格的装置的，两个都不核对。
+    later = [deploy(Y, NEAR)] if covered else []
+    truth = raw_reference([deploy(X, NEAR), act("Retreat", name=X), *later, act("Skill", location=NEAR)], {X: 0, Y: 0})
+    draft = raw_draft([deploy(X, NEAR), *([act("Retreat", name=X), *later] if covered else [])], {X: 0, Y: 0})
+    result = blind(draft, truth, "/actions/1/location")
+    assert unchecked(result)[0] == ([X] if covered else [X, NEAR])
+    assert silent(result) == ({"skill_action": 1} if covered else {})
+
+
+def test_unit_uncovered_by_a_retreat_that_may_not_have_happened_is_left_out():
+    # 装置上又压了一个同格的单位。看不清上面的撤没撤，之后按格子撤的可能是下面的装置：装置后来的动作也不核对。
+    deploys = [deploy(DEVICE, NEAR), deploy(X, NEAR)]
+    clear = [act("Retreat", location=NEAR), act("Skill", name=DEVICE)]
+    truth = raw_reference([*deploys, act("Retreat", name=X), *clear], {X: 0})
+    result = blind(raw_draft(deploys, {X: 0}, {0: "device"}), truth, "/actions/2/location")
+    assert unchecked(result) == ([X, DEVICE], 0, 3)
+    assert silent(result) == {}
+
+
+def test_move_of_a_same_name_unit_is_left_out_when_the_retreat_decides_which_one():
+    # 撤的其实是第二个装置，标注只留了名字；之后按名字挪的是哪一个，要看撤了谁。
     deploys = [deploy(DEVICE, NEAR), deploy(DEVICE, FAR)]
-    truth = raw_reference([*deploys, act("Retreat", name=DEVICE), *(act(kind, name=DEVICE) for kind in clear)], {})
-    actions = [*deploys, *(act(kind, location=tile) for kind, tile in tool)]
-    draft = raw_draft(actions, {}, kinds={0: "device", 1: "device"})
-    assert (silent(blind(draft, truth, *(f"/actions/2/{mark}" for mark in marks))) == {}) == right
-
-
-def test_unverifiable_retreat_is_not_the_unit_that_acts_later():
-    # 看不清撤了谁，之后塔露拉还在放技能：草稿在那里撤下塔露拉是错的，撤下德克萨斯说得通。
-    deploys, skill = [deploy(X, [5, 3]), deploy(Y, [5, 5])], act("Skill", name=X)
-    truth = raw_reference([*deploys, act("Retreat", name=Y), skill], {X: 0, Y: 0})
-    for name, wrong in ((X, {"retreat": 1}), (Y, {})):
-        draft = raw_draft([*deploys, act("Retreat", name=name), skill], {X: 0, Y: 0})
-        assert {k: v for k, v in silent(blind(draft, truth, "/actions/2/name")).items() if k == "retreat"} == wrong
-
-
-def test_reaching_the_history_limit_may_report_more_but_says_so(monkeypatch):
-    deploys = [deploy(DEVICE, NEAR), deploy(DEVICE, FAR)]
-    truth = raw_reference([*deploys, act("Retreat", name=DEVICE), act("Skill", name=DEVICE)], {})
-    draft = raw_draft([*deploys, act("Skill", location=FAR)], {}, kinds={0: "device", 1: "device"})
-    monkeypatch.setattr(sys.modules[InvalidReference.__module__], "HISTORY_LIMIT", 1)
+    moved = act("SetUnitLocation", name=DEVICE, location=[1, 1])
+    draft = raw_draft([*deploys, act("Retreat", location=FAR), moved], {}, {0: "device", 1: "device"})
+    truth = raw_reference([*deploys, act("Retreat", name=DEVICE, location=FAR), moved], {})
     result = blind(draft, truth, "/actions/2/location")
-    assert silent(result) == {"skill_action": 2}
-    notes = [p.get("note", "") for p in result["action_positions"] if p["result"] == "silent_error"]
-    assert all("可能多报" in note for note in notes)
+    assert silent(result) == {} and counts(result, "set_unit_location") == {}
+    assert result["unchecked"]["actions"] == {
+        side: {"Retreat": 1, "SetUnitLocation": 1} for side in ("tool", "reference")
+    }
 
 
-@pytest.mark.parametrize("limited", [False, True])
-def test_reaching_the_search_limit_may_report_more_but_says_so(monkeypatch, limited):
-    # 塔露拉标明只放了 1 次。草稿第一个技能动作的目标待确认（塔露拉或德克萨斯），要算作德克萨斯看不清的那次，才没有静默错误。
-    deploys = [deploy(X, [5, 3]), deploy(Y, [5, 5])]
-    truth = raw_reference([*deploys, act("Skill", name=X), act("Skill", name=Y)], {X: 0, Y: 0})
-    draft = raw_draft([*deploys, act("Skill", name=X), act("Skill", name=X)], {X: 0, Y: 0})
-    draft.field("/actions/2/name", X, Y)
-    if limited:
-        monkeypatch.setattr(sys.modules[InvalidReference.__module__], "HOME_LIMIT", 1)
-    result = blind(draft, truth, "/actions/3/location", releases={X: (1, None)})
-    assert silent(result) == ({"skill_action": 1} if limited else {})
-    notes = [p.get("note", "") for p in result["action_positions"] if p["result"] == "silent_error"]
-    assert all("可能多报" in note for note in notes)
+@pytest.mark.parametrize("marks", [(), ("/opers/0/skill_usage",)], ids=["不标", "标了塔露拉"])
+def test_leaving_actions_out_does_not_widen_the_gap_of_a_missing_one(marks):
+    # 德克萨斯漏掉的技能在塔露拉的技能之前，核对型待确认项在塔露拉的技能之后：补不上这一次，塔露拉不核对时也一样。
+    deploys = [deploy(X, NEAR), deploy(Y, FAR)]
+    truth = raw_reference([*deploys, act("Skill", name=Y), act("Skill", name=X)], {X: 0, Y: 0})
+    draft = raw_draft([*deploys, act("Skill", name=X)], {X: 0, Y: 0}).review(3)
+    assert counts(blind(draft, truth, *marks), "skill_action").get("silent_error") == 1
 
 
 def test_every_new_mark_goes_through_the_manifest_and_the_summary(tmp_path):
@@ -2227,6 +2097,16 @@ def test_every_new_mark_goes_through_the_manifest_and_the_summary(tmp_path):
     [line] = [line for line in summary_lines(result) if line.startswith("参照无法核对、未比较的字段：")]
     for label in ("干员", "几技能", "难度", "技能用法", "技能动作", "撤退", "子弹时间"):
         assert f"{label} 1 个" in line
+    # 说零静默错误成立时，同时写明还有多少没有核对。
+    assert result["unchecked"] == {
+        "battles": 1,
+        "units": 0,
+        "skill_usage": 2,  # 德克萨斯的部署名字也标了，不知道她的技能用法是哪一条
+        "actions": {"tool": {}, "reference": {"BulletTime": 1, "Retreat": 1, "Skill": 1}},
+    }
+    left = "整局单位的对局 1 个，人写作业动作 3 个，技能用法 2 个"
+    assert summary_lines(result)[-1] == f"零静默错误：成立，只指核对过的部分；没有核对的还有：{left}"
+    assert f"  s1：{left}" in summary_lines(result)
 
 
 @pytest.mark.parametrize(
