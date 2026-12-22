@@ -8,8 +8,8 @@ FORMAT_VERSION = 1
 FIELD = "field"  # 指向作业里的一个字段，候选是这个字段可能的取值
 ACTION = "action"  # 指向整个动作，候选只有保留和删除；不改作业内容
 CATEGORY = "category"  # 指向一个部署动作，候选是单位的类别（observation.UnitKind 的取值）：干员、召唤物或关卡装置
-# 核对型：指向两个动作之间的位置（/actions/N 指第 N+1 个动作（从 0 数的第 N 个）之前），这里可能剪掉了一段、少了动作。
-# 候选是没有漏掉和已补上；补上时把漏掉的动作写进这一项的 actions，定稿处理完其他待确认项以后插到这个位置。
+# 核对型：指向两个动作之间的位置（/actions/N 指第 N+1 个动作（从 0 数的第 N 个）之前），这里可能剪掉了一段、或者漏认了部署，
+# 少了动作。候选是没有漏掉和已补上；补上时把漏掉的动作写进这一项的 actions，定稿处理完其他待确认项以后插到这个位置。
 REVIEW = "review"
 
 KEEP = "keep"
@@ -41,6 +41,7 @@ class PendingJSON(TypedDict):
     evidence: list[EvidenceJSON]
     chosen: Any  # 初始为 null，由人填写
     actions: NotRequired[list[Any]]  # 只有核对型有：补上的动作，写法同作业里的动作，初始为空
+    missed_deploys: NotRequired[int]  # 只有漏认了部署的核对型有：这里缺几次部署
 
 
 class BattleJSON(TypedDict):

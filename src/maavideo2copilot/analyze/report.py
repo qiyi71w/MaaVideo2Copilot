@@ -181,7 +181,9 @@ def _target(copilot: dict[str, Any], kinds: list[Any], item: PendingJSON) -> str
     kind = kinds[i] if i is not None and i < len(kinds) else None
     field = _field(tokens[2], kind) if len(tokens) == 3 else None
     if item["kind"] == REVIEW and i is not None:
-        return f"{_gap(len(copilot.get('actions', [])), i)}：可能剪掉了一段，有没有少了动作"
+        missed = item.get("missed_deploys")
+        what = f"可能漏认了 {missed} 次部署" if missed else "可能剪掉了一段，有没有少了动作"
+        return f"{_gap(len(copilot.get('actions', [])), i)}：{what}"
     if i is not None and len(tokens) in (2, 3):
         label = _action_label(copilot.get("actions", []), kinds, i)
         if field:
@@ -406,9 +408,15 @@ def _cut_row(item: PendingJSON) -> str:
     """时间线里核对型待确认项指向的位置。"""
     pid = _e(item["id"])
     span = _span(item["evidence"])
+    missed = item.get("missed_deploys")
+    label, what, ask = (
+        ("可能漏认", f"可能漏认了 {_e(missed)} 次部署", "有没有漏掉部署")
+        if missed
+        else ("可能剪辑", "可能剪掉了一段", "有没有少了动作")
+    )
     return (
-        f'<li class="cut" id="cut-{pid}"><div class="n">可能剪辑</div><div class="body">'
-        f'<p class="flags">{span}这里可能剪掉了一段。待确认：<a href="#{pid}">{pid} 有没有少了动作</a></p></div></li>'
+        f'<li class="cut" id="cut-{pid}"><div class="n">{label}</div><div class="body">'
+        f'<p class="flags">{span}这里{what}。待确认：<a href="#{pid}">{pid} {ask}</a></p></div></li>'
     )
 
 

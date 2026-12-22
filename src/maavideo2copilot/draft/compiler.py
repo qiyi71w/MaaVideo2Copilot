@@ -61,7 +61,7 @@ from maavideo2copilot.observation import (
     Flag,
     GameClock,
     LeaveReason,
-    PossibleCut,
+    MissedDeploy,
     ReleaseBasis,
     Retreat,
     SkillEvent,
@@ -175,6 +175,11 @@ CUT_REASON = (
     "这里可能剪掉了一段视频，可能少了动作；也可能是工具没能定位的技能、召唤物爆炸或别的费用来源（例如敌人掉落的费用）。"
     '对照前后画面和视频：没有漏掉动作时选 "none_missing"；漏掉了动作时，把它们按作业里动作的写法依次写进这一项的 '
     'actions，再选 "inserted"'
+)
+MISSED_DEPLOY_REASON = (
+    '对照前后画面和视频：没有漏时选 "none_missing"；漏了时，把缺的部署按作业里动作的写法依次写进这一项的 actions，再选 '
+    '"inserted"。补上的是干员时，在干员表末尾加上这名干员并写好技能用法；工具也没有认出这名干员之后的技能动作和撤退，'
+    "要在它们的位置手工加核对型待确认项补上"
 )
 VIEW_UNKNOWN_REASON = (
     "这次部署在镜头移动以后，移动后的视角从画面上估不出来：候选是在按朝向选择界面推测的几种视角下换算出的格子，"
@@ -309,14 +314,13 @@ class _Builder:
         candidates: list[CandidateJSON] = [{"value": KEEP, "confidence": None}, {"value": DELETE, "confidence": None}]
         self.add(pointer, ACTION, [reason], candidates, evidence)
 
-    def review(self, pointer: str, cut: PossibleCut) -> None:
-        """核对型待确认项：pointer 指向一个位置（/actions/N 是第 N+1 个动作（从 0 数的第 N 个）之前），这里可能剪掉了一段、
-        少了动作。"""
+    def review(self, pointer: str, reasons: list[str], evidence: tuple[Evidence, ...]) -> None:
+        """核对型待确认项：pointer 指向一个位置（/actions/N 是第 N+1 个动作（从 0 数的第 N 个）之前），这里可能少了动作。"""
         candidates: list[CandidateJSON] = [
             {"value": NONE_MISSING, "confidence": None},
             {"value": INSERTED, "confidence": None},
         ]
-        self.add(pointer, REVIEW, [cut.reason, CUT_REASON], candidates, cut.evidence)
+        self.add(pointer, REVIEW, reasons, candidates, evidence)
         self.pending[-1]["actions"] = []
 
     def category(self, pointer: str, name: Any, event: DeployEvent) -> None:
@@ -549,9 +553,14 @@ def compile_draft(
             n -= 1
         return n
 
-    for cut in obs.possible_cuts:
-        # 指向突变后的第一个动作之前：突变前（含突变前那一刻）的动作都排在它前面
-        b.review(f"/actions/{outside_bullet(sum(1 for item in timeline if item[0] <= cut.start))}", cut)
+    for gap in sorted((*obs.possible_cuts, *obs.missed_deploys), key=lambda g: g.start):
+        # 指向变化后的第一个动作之前：变化前（含变化前那一刻）的动作都排在它前面
+        where = f"/actions/{outside_bullet(sum(1 for item in timeline if item[0] <= gap.start))}"
+        if isinstance(gap, MissedDeploy):
+            b.review(where, [_missed_reason(gap), MISSED_DEPLOY_REASON], gap.evidence)
+            b.pending[-1]["missed_deploys"] = gap.count
+        else:
+            b.review(where, [gap.reason, CUT_REASON], gap.evidence)
 
     opers = []
     for i, (name, event) in enumerate(first_deploy.items()):
@@ -1197,6 +1206,16 @@ def _camera_hint(position: int, move: CameraMove, deploys_after: bool) -> HintJS
         "message": f"这里镜头移动了{kills}。{CAMERA_MOVE_HINT}{after}",
         "evidence": _evidence(move.evidence),
     }
+
+
+def _missed_reason(gap: MissedDeploy) -> str:
+    """漏认部署的核对原因：读数怎么变、认出了几次、缺几次。"""
+    entered = gap.before - gap.after
+    known = f"只认出了 {entered - gap.count} 次" if gap.count < entered else "却没有认出来"
+    return (
+        f"这里缺 {gap.count} 次部署：“剩余可放置角色”从 {gap.before} 减到 {gap.after}，说明有 {entered} 个单位上场，"
+        f"工具{known}"
+    )
 
 
 def _unconfirmed_reason(event: DeployEvent) -> str:

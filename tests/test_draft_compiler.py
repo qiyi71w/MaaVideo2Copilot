@@ -1,4 +1,5 @@
 import json
+import pickle
 from dataclasses import replace
 
 import pytest
@@ -20,6 +21,7 @@ from maavideo2copilot.observation import (
     Evidence,
     Flag,
     GameClock,
+    MissedDeploy,
     PossibleCut,
     SkillEvent,
     SkillInfo,
@@ -546,6 +548,43 @@ def possible_cut(start: float) -> PossibleCut:
     before = Evidence(f"cut-{start:05.1f}-before.jpg", "突变前最后一张画面，框出击杀数", start)
     after = Evidence(f"cut-{start:05.1f}-after.jpg", "突变后第一张画面，框出击杀数", end)
     return PossibleCut(start, end, f"{start}–{end} 之间画面突变，击杀数从 3 变成 9", (before, after))
+
+
+def missed_deploy(start: float, before: int = 7, after: int = 6, count: int = 1) -> MissedDeploy:
+    end = round(start + 0.4, 3)
+    pictures = (
+        Evidence(f"missed-{start:05.1f}-before.jpg", f"减少前最后一次读到 {before}", start),
+        Evidence(f"missed-{start:05.1f}-after.jpg", f"减少后第一次读到 {after}", end),
+    )
+    return MissedDeploy(start, end, before, after, count, pictures)
+
+
+def test_missed_deploys_are_review_items_with_their_own_reason():
+    # 动作：0 塔露拉（18.0）、1 德克萨斯（30.0）、2 冻河（45.0）、3 SkillDaemon。50 秒还有一处可能的剪辑
+    deploys = [deploy(18.0, "塔露拉"), deploy(30.0, "德克萨斯"), deploy(45.0, "冻河")]
+    gaps = (missed_deploy(25.0), missed_deploy(60.0, 5, 2, 2))
+    draft = compile_(replace(observe(deploys, cuts=(possible_cut(50.0),)), missed_deploys=gaps))
+    first, cut, last = [p for p in draft["pending"] if p["kind"] == "review"]
+    assert [(p["pointer"], p.get("missed_deploys")) for p in (first, cut, last)] == [
+        ("/actions/1", 1),
+        ("/actions/3", None),
+        ("/actions/3", 2),
+    ]
+    assert [c["value"] for c in first["candidates"]] == ["none_missing", "inserted"]
+    assert (first["chosen"], first["actions"]) == (None, [])
+    assert [e["image"] for e in first["evidence"]] == ["missed-025.0-before.jpg", "missed-025.0-after.jpg"]
+    # 原因写明缺几次、读数怎么变，提醒补上的干员的技能和撤退也要补；不说成剪掉了视频
+    assert "缺 1 次部署" in first["reason"] and "从 7 减到 6" in first["reason"]
+    assert "技能" in first["reason"] and "撤退" in first["reason"]
+    assert "剪掉" not in first["reason"] and "剪掉" in cut["reason"]
+    # 一次减 3 个、认出了 1 个：合成一项，写明还缺 2 次
+    assert "缺 2 次部署" in last["reason"] and "从 5 减到 2" in last["reason"] and "只认出了 1 次" in last["reason"]
+
+
+def test_observation_saved_before_missed_deploys_existed_still_compiles():
+    obs = observe([deploy(18.0, "塔露拉")])
+    del obs.__dict__["missed_deploys"]  # 旧版本保存的观测里没有这个字段
+    assert compile_(pickle.loads(pickle.dumps(obs))) == compile_(observe([deploy(18.0, "塔露拉")]))
 
 
 def test_possible_cut_is_a_review_item_at_the_position_between_actions():
