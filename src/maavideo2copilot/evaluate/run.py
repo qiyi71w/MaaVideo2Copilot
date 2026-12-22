@@ -15,6 +15,7 @@ from maavideo2copilot.draft.protocol import CopilotProtocol
 from maavideo2copilot.evaluate.compare import (
     CATEGORIES,
     FIELDS,
+    ORDER_PARTS,
     SILENT_ERROR,
     UNDETERMINED,
     UNVERIFIABLE_FIELDS,
@@ -39,7 +40,9 @@ FIELD_LABELS = {
     "bullet_time": "子弹时间",
     "set_unit_location": "设置单位坐标",
     "skill_usage": "技能用法",
+    "difficulty": "难度",
 }
+ORDER_PART_LABELS = {"missing": "漏掉的部署", "extra": "多出的部署", "reordered": "先后"}
 CATEGORY_LABELS = {
     "correct": "正确",
     "pending_hit": "待确认·候选有正确值",
@@ -87,6 +90,7 @@ def evaluate(
         if path.is_symlink():
             raise OutputConflict(f"输出目录里的 {path} 是符号链接；评估只写在输出目录里，不经过链接写入")
     totals = {f: dict.fromkeys(CATEGORIES, 0) for f in FIELDS}
+    breakdown = {part: dict.fromkeys(CATEGORIES, 0) for part in ORDER_PARTS}
     no_direction_ui = 0
     direction_symmetric = 0
     undetermined = 0
@@ -137,10 +141,12 @@ def evaluate(
                 case.self_triggered,
                 case.sample.skill_stops,
                 case.sample.skill_releases,
+                case.sample.difficulty,
             )
-            for field, counts in result["fields"].items():
-                for category, count in counts.items():
-                    totals[field][category] += count
+            for summed, part in ((totals, result["fields"]), (breakdown, result["order_breakdown"])):
+                for field, counts in part.items():
+                    for category, count in counts.items():
+                        summed[field][category] += count
             no_direction_ui += result["direction_not_compared"]
             direction_symmetric += result["direction_symmetric"]
             undetermined += result["undetermined"]
@@ -162,6 +168,7 @@ def evaluate(
         "samples": samples,
         "failed": failed,
         "totals": totals,
+        "order_breakdown": breakdown,
         "direction_not_compared": no_direction_ui,
         "direction_symmetric": direction_symmetric,
         "undetermined": undetermined,
@@ -181,6 +188,10 @@ def summary_lines(result: dict[str, Any]) -> list[str]:
     for field in FIELDS:
         counts = result["totals"][field]
         lines.append(f"  {FIELD_LABELS[field]}：" + " / ".join(str(counts[c]) for c in CATEGORIES))
+    lines.append("部署顺序按成因拆开（已经计在部署顺序里，不另外计入静默错误）：")
+    for part in ORDER_PARTS:
+        counts = result["order_breakdown"][part]
+        lines.append(f"  {ORDER_PART_LABELS[part]}：" + " / ".join(str(counts[c]) for c in CATEGORIES))
     if result["undetermined"]:
         lines.append(f"技能用法未定（只能证明本局表现相同，不算正确，也不算静默错误）：{result['undetermined']} 个")
         for s in samples:

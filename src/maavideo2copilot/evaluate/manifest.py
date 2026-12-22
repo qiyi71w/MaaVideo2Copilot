@@ -12,7 +12,13 @@ from typing import Any
 
 from maavideo2copilot.draft.finalize import locate
 from maavideo2copilot.draft.protocol import CopilotProtocol, action_type, is_int
-from maavideo2copilot.evaluate.compare import InvalidReference, check_reference, check_structure, operator_entries
+from maavideo2copilot.evaluate.compare import (
+    DIFFICULTY,
+    InvalidReference,
+    check_reference,
+    check_structure,
+    operator_entries,
+)
 from maavideo2copilot.observation import SkillTrigger
 from maavideo2copilot.resources import Resources, UnknownOperator
 
@@ -68,8 +74,19 @@ class Sample:
 
     @property
     def unverifiable(self) -> frozenset[str]:
-        """标签更正写了 null 的位置：部署的格子或朝向在画面上无法唯一认定，评估不比较（见 compare.reference_deploys）。"""
-        return frozenset(c.pointer for c in self.corrections if c.value is None)
+        """标签更正写了 null 的位置：这个字段参照无法核对，评估不比较（见 compare.reference_deploys 和 compare.compare）。
+        更正按顺序生效：后面的更正又改了同一处，或者换掉了它所在的对象时，标注不再有效。"""
+        marks: set[str] = set()
+        for c in self.corrections:
+            marks = {m for m in marks if m != c.pointer and not m.startswith(f"{c.pointer}/")}
+            if c.value is None:
+                marks.add(c.pointer)
+        return frozenset(marks)
+
+    @property
+    def difficulty(self) -> int | None:
+        """标签更正标的难度（见 compare.compare）；没标，或者标为参照无法核对时是 None。人写作业原来写的难度没有核对过，不用。"""
+        return next((c.value for c in reversed(self.corrections) if c.pointer == DIFFICULTY), None)
 
     @property
     def skill_stops(self) -> frozenset[int]:
@@ -122,7 +139,10 @@ def _corrections(item: dict[str, Any], where: str) -> tuple[Correction, ...]:
         pointer = _text(c, "pointer", at)
         if not pointer.startswith("/"):
             raise ManifestError(f"{at} 的 pointer 必须是以 / 开头的 JSON Pointer")
-        result.append(Correction(pointer, c["value"], _text(c, "reason", at)))
+        value = c["value"]
+        if pointer == DIFFICULTY and not (value is None or is_int(value) and value in (1, 2)):
+            raise ManifestError(f"{at} 标的难度必须是对局里打的那一种：1（普通）或 2（突袭），看不出来时写 null")
+        result.append(Correction(pointer, value, _text(c, "reason", at)))
     return tuple(result)
 
 
@@ -290,7 +310,7 @@ def prepare(
         except ManifestError as e:
             raise ManifestError(f"样本 {sample.id}：{e}") from None
         try:
-            check_structure(reference, protocol)  # 取召唤物名、技能表之前先确认结构
+            check_structure(reference, protocol, sample.unverifiable)  # 取召唤物名、技能表之前先确认结构
             names = frozenset(units(reference))
             no_skills = frozenset(skill_less(reference))
             deploys = check_reference(reference, protocol, names, no_skills, sample.unverifiable)
