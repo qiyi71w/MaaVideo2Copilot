@@ -118,7 +118,7 @@
 
 ### 离场列表
 
-`departures` 按视频时间列出撤退以外的离场：单位被击倒、到时消失（例如有持续时间的召唤物）、被触发后消耗（例如落地即爆的棋子）。离场不写进作业，只供报告显示，以及定稿检查格子占用：离场以后这一格可以再部署。每条有编号 `id`（如 `l1`）、`unit`（离场的单位的部署动作，例如 `/actions/3`）、`pointer`（离场之后的第一个动作之前，写法同核对型的 `/actions/N`）、视频时间 `video_time` 和那时的游戏时钟 `game_time`、`game_time_error`（同 `action_times`）、原因 `reason`（`"defeated"` 被击倒、`"expired"` 到时消失、`"consumed"` 被触发后消耗）、说明 `message` 和证据 `evidence`（离场前后的画面）。原因按画面推断，只供参考。离场列表由工具生成，不要改动：定稿检查它的格式，`unit` 要指向一个部署动作，`pointer` 要在这个部署动作之后。
+`departures` 按视频时间列出撤退以外的离场：单位被击倒、到时消失（例如有持续时间的召唤物）、被触发后消耗（例如落地即爆的棋子）。离场不写进作业，只供报告显示，以及定稿检查格子占用：离场以后这一格可以再部署。每条有编号 `id`（如 `l1`）、`unit`（离场的单位的部署动作，例如 `/actions/3`）、`pointer`（离场之后的第一个动作之前，写法同核对型的 `/actions/N`）、视频时间 `video_time` 和那时的游戏时钟 `game_time`、`game_time_error`（同 `action_times`）、原因 `reason`（`"defeated"` 被击倒、`"expired"` 到时消失、`"consumed"` 被触发后消耗）、说明 `message` 和证据 `evidence`（离场前后的画面）。原因按画面推断，只供参考。离场列表由工具生成，不要改动。定稿只检查每条的 `unit` 和 `pointer`：`unit` 要指向一个部署动作，`pointer` 要在这个部署动作之后；其他字段不检查。
 
 ## 待确认项
 
@@ -229,7 +229,7 @@ mv2c finalize 草稿.json --out 作业.json
 ### 定稿的步骤
 
 1. 检查草稿结构：是合法的 JSON，格式版本是 `1`，并且有定稿要用的顶层字段 `copilot`、`pending`、`resources`、`generated_opers`（`source`、`difficulty_basis`、`evidence`、`unit_kinds` 和 `hints` 供报告和评估使用，定稿不检查）。
-2. 检查待确认项：每一项都填了 `chosen`，指向的位置在作业里存在，操作型的选定值是 `"keep"` 或 `"delete"`，类别型的选定值是 `"operator"`、`"summon"` 或 `"device"`，核对型的选定值是 `"none_missing"` 或 `"inserted"`（选 `"inserted"` 时 `actions` 里至少有一个动作，选 `"none_missing"` 时 `actions` 是空的）；字段型待确认项指向作业里的一个字段（例如 `/stage_name`，或某个动作、干员条目里的字段），不能指向整个动作列表、干员表或单个动作、单个条目。同时检查干员表：最前面的条目仍然依次是 `generated_opers` 里的干员、带 `generated` 标记，后面的条目都不带这个标记；以及[离场列表](#离场列表)的格式（没有离场列表的旧草稿按没有离场处理）。
+2. 检查待确认项：每一项都填了 `chosen`，指向的位置在作业里存在，操作型的选定值是 `"keep"` 或 `"delete"`，类别型的选定值是 `"operator"`、`"summon"` 或 `"device"`，核对型的选定值是 `"none_missing"` 或 `"inserted"`（选 `"inserted"` 时 `actions` 里至少有一个动作，选 `"none_missing"` 时 `actions` 是空的）；字段型待确认项指向作业里的一个字段（例如 `/stage_name`，或某个动作、干员条目里的字段），不能指向整个动作列表、干员表或单个动作、单个条目。同时检查干员表：最前面的条目仍然依次是 `generated_opers` 里的干员、带 `generated` 标记，后面的条目都不带这个标记；以及[离场列表](#离场列表)里每条的 `unit` 和 `pointer`（没有离场列表的旧草稿按没有离场处理）。
 3. 把字段型的选定值写回作业，按类别型的选定值写上或去掉部署动作的 `role`、改写撤下这次部署的撤退动作，然后从后往前删除选了 `"delete"` 的动作（写在它前面的子弹时间动作跟着删除，见 `bullet_times`），最后把核对型待确认项里补上的动作插到它指向的位置。
 4. 整理干员表：工具生成的条目已经没有部署动作把它当干员部署时，删除这个条目；你手工加的条目一律保留。留下的条目去掉 `generated` 字段。
 5. 检查作业。
@@ -243,6 +243,7 @@ mv2c finalize 草稿.json --out 作业.json
 按作业协议（以草稿记录的 MAA 提交为准）：
 
 - 必填字段：`stage_name`、`minimum_required`（MAA 版本号，例如 `v6.7.0`）；部署动作的 `name`、`location`、`direction`；其他动作类型的必填字段；
+- 技能（`Skill`）、技能用法（`SkillUsage`）、撤退和子弹时间动作的 `name` 和 `location` 至少写一个；
 - 动作类型和朝向必须是协议里的值（中英文写法都可以）；
 - `location` 必须是两个整数 `[列, 行]`；`rect`、`begin`、`end` 必须是四个整数 `[x, y, 宽, 高]`，宽和高不能为 0；`distance` 必须是两个数；
 - 干员表和群组里的每名干员都要写技能用法（`skill_usage`，0–3）；几技能（`skill`）可以不写，写了必须是 0–3；写了技能使用次数（`skill_times`）的必须是正整数，写了练度要求（`requirements`）的必须是对象、其中各项是整数（`elite` −1–2、`skill_level` −1–10、`module` −1–5）；难度（`difficulty`）必须是 0–3；群组里至少要有一名干员；

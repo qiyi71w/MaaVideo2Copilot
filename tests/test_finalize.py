@@ -292,13 +292,26 @@ REJECTIONS = {
     ),
     "review-past-the-end": (
         _add_review("p6", "/actions/7", "none_missing", []),
-        "核对型待确认项必须指向作业里的一个位置",
+        "/actions/N 是第 N+1 个动作（从 0 数的第 N 个）之前",
     ),
     "review-inserted-action-is-checked": (
         _add_review(
             "p6", "/actions/3", "inserted", [{"type": "Deploy", "name": "冻河", "location": [1, 1], "direction": "Up"}]
         ),
         "/actions/3 之前补上的第 1 个动作（待确认项 p6）：格子 [1, 1] 是近战位，冻河 是远程干员",
+    ),
+    "skill-without-target": (_insert_action({"type": "Skill"}), "/actions/5：Skill 动作缺少必填字段 name 或 location"),
+    "skill-usage-without-target": (
+        _insert_action({"type": "SkillUsage", "skill_usage": 1}),
+        "/actions/5：SkillUsage 动作缺少必填字段 name 或 location",
+    ),
+    "review-inserted-skill-without-target": (
+        _add_review("p6", "/actions/3", "inserted", [{"type": "技能"}]),
+        "/actions/3 之前补上的第 1 个动作（待确认项 p6）：Skill 动作缺少必填字段 name 或 location",
+    ),
+    "review-inserted-skill-usage-without-target": (
+        _add_review("p6", "/actions/3", "inserted", [{"type": "SkillUsage", "skill_usage": 1}]),
+        "/actions/3 之前补上的第 1 个动作（待确认项 p6）：SkillUsage 动作缺少必填字段 name 或 location",
     ),
     "set-location-off-map": (
         _insert_action({"type": "SetUnitLocation", "name": "冻河", "location": [3, 0]}),
@@ -340,6 +353,8 @@ REJECTIONS = {
         [{"type": "SetUnitLocation", "name": "冻河", "location": [2, 1]}],
         [{"type": "Skill", "name": "冻河", "role": "support"}],
         [{"type": "SkillUsage", "name": "冻河", "role": "Support", "skill_usage": 2, "skill_times": 1}],
+        [{"type": "Skill", "location": [2, 0]}],
+        [{"type": "SkillUsage", "location": [2, 0], "skill_usage": 1}],
         [{"type": "BulletTime", "name": "冻河", "role": "support"}, {"type": "Skill", "name": "冻河"}],
         [{"type": "BulletTime", "name": "塔露拉"}, {"type": "Retreat", "name": "塔露拉", "location": [1, 0]}],
     ],
@@ -347,6 +362,8 @@ REJECTIONS = {
         "设置单位坐标在地图内",
         "技能的职业相符",
         "技能用法的职业相符",
+        "技能只写格子",
+        "技能用法只写格子",
         "子弹时间的职业相符",
         "子弹时间和撤退同一个单位",
     ],

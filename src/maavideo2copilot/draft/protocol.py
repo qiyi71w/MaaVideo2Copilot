@@ -22,7 +22,8 @@ TIMING_FIELDS: dict[str, int | None] = {
 # 各动作类型（英文名）的必填字段；元组表示其中至少填一个。
 REQUIRED_FIELDS: dict[str, tuple[str | tuple[str, ...], ...]] = {
     "Deploy": ("name", "location", "direction"),
-    "SkillUsage": ("skill_usage",),
+    "Skill": (("name", "location"),),
+    "SkillUsage": (("name", "location"), "skill_usage"),
     "BulletTime": (("name", "location"),),
     "Retreat": (("name", "location"),),
     "MoveCamera": ("distance",),

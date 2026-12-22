@@ -454,6 +454,8 @@ def _event_label(item: UnitEventJSON) -> str:
         return "点选单位"
     if item.get("trigger") == "auto":
         return "自动技能"
+    if item.get("unsure"):
+        return "可能释放"
     return "技能释放" if item.get("released") is not None else "技能就绪"
 
 
@@ -524,10 +526,13 @@ def _timeline(draft: DraftJSON) -> str:
             left_from.setdefault(unit, []).append(x)
 
     def happenings(i: int) -> list[str]:
-        """第 i 个动作之前的点选、技能事件和离场，按时间排列。"""
-        rows = [(item.get("video_time") or 0.0, _event_row(item, actions, kinds)) for item in events.get(i, [])]
-        rows += [(item.get("video_time") or 0.0, _leave_row(item, actions, kinds)) for item in leaves.get(i, [])]
-        return [row for _, row in sorted(rows, key=lambda r: r[0])]
+        """第 i 个动作之前的离场、镜头移动、点选和技能事件，按时间排列，时刻相同时按这个次序；镜头移动按开始的时刻。"""
+        rows = [(item.get("video_time"), _leave_row(item, actions, kinds)) for item in leaves.get(i, [])]
+        for hint in moves.get(i, []):
+            times = [e["video_time"] for e in hint.get("evidence", []) if _number(e.get("video_time"))]
+            rows.append((min(times, default=None), _camera_row(hint)))
+        rows += [(item.get("video_time"), _event_row(item, actions, kinds)) for item in events.get(i, [])]
+        return [row for _, row in sorted(rows, key=lambda r: r[0] or 0.0)]
 
     timings = draft.get("action_timing", [])
     stops = {i for p in draft.get("skill_stops", []) if (i := _index(_tokens(p), "actions")) is not None}
@@ -539,7 +544,6 @@ def _timeline(draft: DraftJSON) -> str:
     rows = []
     for i, action in enumerate(actions):
         rows += [_cut_row(item) for item in cuts.get(i, [])]
-        rows += [_camera_row(hint) for hint in moves.get(i, [])]
         rows += happenings(i)
         # 动作的时刻（部署是费用骤降的那一帧，没有骤降的部署是拖卡界面结束后的第一帧）写在左栏：游戏时钟和视频时间。
         # 各条证据的视频时间写在每张证据图下面。
@@ -560,8 +564,7 @@ def _timeline(draft: DraftJSON) -> str:
             f"{flags}{_hint_links(hints.get(i, []))}{_leave_links(left_from.get(i, []))}{figures}</div></li>"
         )
     rows += [_cut_row(item) for i, group in sorted(cuts.items()) if i >= len(actions) for item in group]
-    rows += [_camera_row(hint) for i, group in sorted(moves.items()) if i >= len(actions) for hint in group]
-    rows += [row for i in sorted(set(events) | set(leaves)) if i >= len(actions) for row in happenings(i)]
+    rows += [row for i in sorted({*events, *leaves, *moves}) if i >= len(actions) for row in happenings(i)]
     return f'<ol class="timeline">{"".join(rows)}</ol>'
 
 
