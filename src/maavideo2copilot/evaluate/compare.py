@@ -1287,7 +1287,7 @@ def _effect(phases: list[tuple[int, _Phase]], explicit: list[int]) -> list[tuple
 
 
 def _same_effect(a: tuple[Any, ...], b: tuple[Any, ...]) -> bool:
-    """释放效果相同：段数相同，每一段在执行上相同（draft.usage.same_release）。只用于列为待确认项的技能用法：候选之间
+    """列候选时不区分的释放效果：段数相同，每一段都不区分（draft.usage.same_release）。只用于列为待确认项的技能用法：候选之间
     “好了就用”和两次以上不分，和草稿编译列候选时一样。没有列为待确认项的按取值严格比较。"""
     if len(a) != len(b):
         return False

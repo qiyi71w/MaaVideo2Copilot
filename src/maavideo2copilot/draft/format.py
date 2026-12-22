@@ -59,7 +59,7 @@ class SourceJSON(TypedDict):
 
 class DifficultyBasisJSON(TypedDict):
     note: str  # 难度的依据，例如“拍到了“开始突袭”的画面”
-    evidence: list[EvidenceJSON]  # 开战前画面；没拍到或由参数指定时为空
+    evidence: list[EvidenceJSON]  # 开战前画面、读到目标生命的画面；都没有或由参数指定时为空
 
 
 # 提示的类型：镜头移动。pointer 指向一个位置（/actions/N 是第 N+1 个动作（从 0 数的第 N 个）之前），作业要在这里补移动

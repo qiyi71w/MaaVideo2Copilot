@@ -586,7 +586,7 @@ def compile_draft(
         sure = sum(e.released is not None and not e.unsure for e in manual)
         possible = range(sure, sure + (2 if unread else sum(e.unsure for e in manual)) + 1)
         written = usage_for(released)
-        # 各种可能写出来在执行上都一样（draft.usage.same_release）时，没有要问的
+        # 各种可能写出来在列候选时都不区分（draft.usage.same_release）时，没有要问的
         alike = all(same_release(release_effect(*usage_for(n)), release_effect(*written)) for n in possible)
         triggers = {s.number: s.trigger for s in event.skills}
         top = _ranked(event.skill)[0].value if event.skill else None
