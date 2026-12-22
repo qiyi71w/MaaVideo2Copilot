@@ -617,18 +617,24 @@ def test_select_and_skill_events_sit_on_the_timeline_with_every_field():
     obs = replace(
         observe([deploy(18.0, "塔露拉"), deploy(40.0, "冻河", location=(2, 2))]),
         selects=(select,),
-        skill_events=(released(0, 30.0, gives_cost=True), released(1, 40.0, trigger=SkillTrigger.AUTO)),
+        skill_events=(
+            released(0, 30.0, gives_cost=True),
+            released(1, 40.0, trigger=SkillTrigger.AUTO),
+            released(0, 50.0, unsure=True),
+        ),
     )
     events = compile_(obs)["unit_events"]
     assert [(e["id"], e["kind"], e["pointer"], e["unit"], e["video_time"]) for e in events] == [
         ("e1", "select", "/actions/1", "/actions/0", 25.0),
         ("e2", "skill", "/actions/1", "/actions/0", 30.0),
         ("e3", "skill", "/actions/2", "/actions/1", 40.0),
+        ("e4", "skill", "/actions/2", "/actions/0", 47.0),
     ]
-    assert [(e["ready"], e["released"], e["trigger"], e["gives_cost"]) for e in events] == [
-        (None, None, None, None),
-        ([27.0, 30.0], 30.0, "manual", True),
-        (None, None, "auto", False),
+    assert [(e["ready"], e["released"], e["trigger"], e["gives_cost"], e["unsure"]) for e in events] == [
+        (None, None, None, None, None),
+        ([27.0, 30.0], 30.0, "manual", True, False),
+        (None, None, "auto", False, False),
+        ([47.0, 50.0], None, "manual", False, True),
     ]
     assert all(e["message"] and e["evidence"] for e in events[:2])
 

@@ -12,7 +12,14 @@ from typing import Any
 
 from maavideo2copilot.analyze import DRAFT_FILE
 from maavideo2copilot.draft.protocol import CopilotProtocol
-from maavideo2copilot.evaluate.compare import CATEGORIES, FIELDS, SILENT_ERROR, UNVERIFIABLE_FIELDS, compare
+from maavideo2copilot.evaluate.compare import (
+    CATEGORIES,
+    FIELDS,
+    SILENT_ERROR,
+    UNDETERMINED,
+    UNVERIFIABLE_FIELDS,
+    compare,
+)
 from maavideo2copilot.evaluate.manifest import Case, Sample
 
 RESULT_FILE = "evaluation.json"
@@ -45,10 +52,14 @@ class OutputConflict(Exception):
     """输出目录里的样本目录不能写；消息是给用户看的原因。"""
 
 
-def run_analyze(sample: Sample, video: Path, out: Path, force: bool = False) -> tuple[int, str]:
-    """在子进程里运行 mv2c analyze，进度照常输出到标准错误。"""
+def run_analyze(
+    sample: Sample, video: Path, out: Path, resources: dict[str, str], force: bool = False
+) -> tuple[int, str]:
+    """在子进程里运行 mv2c analyze，进度照常输出到标准错误。resources 是评估固定的资源版本，子进程用同样的两个提交，
+    不重新读资源清单：评估运行得久，中途可能有人更新了清单。"""
     argv = [sys.executable, "-m", "maavideo2copilot", "analyze", str(video), "--out", str(out)]
     argv += ["--battle", str(sample.battle), "--bv", sample.bv, "--part", str(sample.part)]
+    argv += ["--resource-versions", resources["maa"], resources["gamedata"]]
     if force:
         argv.append("--force")
     env = {**os.environ, "PYTHONIOENCODING": "utf-8"}
@@ -66,7 +77,8 @@ def evaluate(
     resources: dict[str, str],
     progress: Callable[[str], None] = lambda line: None,
 ) -> dict[str, Any]:
-    """逐个样本运行 analyze 并比较；analyze 返回非零的样本计为失败，不参与计数。
+    """逐个样本运行 analyze 并比较；analyze 返回非零，或者草稿记录的资源版本和 resources（评估固定的版本）不同的样本计为
+    失败，不参与计数。
 
     样本的输出目录在 out/samples/<id>；这两层里有符号链接时，在运行任何 analyze 之前抛 OutputConflict，
     免得 analyze 经链接写到输出目录以外。
@@ -77,6 +89,7 @@ def evaluate(
     totals = {f: dict.fromkeys(CATEGORIES, 0) for f in FIELDS}
     no_direction_ui = 0
     direction_symmetric = 0
+    undetermined = 0
     unverifiable = dict.fromkeys(UNVERIFIABLE_FIELDS, 0)
     others: dict[str, Counter[str]] = {"tool": Counter(), "reference": Counter()}
     timing: Counter[str] = Counter()
@@ -95,6 +108,10 @@ def evaluate(
             "battle": sample.battle,
             "corrections": [{"pointer": c.pointer, "value": c.value, "reason": c.reason} for c in sample.corrections],
             "skill_stops": [{"action": s.action, "reason": s.reason} for s in sample.stops],
+            "skill_releases": [
+                {"operator": r.operator, "releases": r.releases, "unused": r.unused, "reason": r.reason}
+                for r in sample.releases
+            ],
             "output": rel.as_posix(),
             "analyze_exit_code": code,
         }
@@ -102,8 +119,13 @@ def evaluate(
             entry["analyze_output"] = output
             failed.append({"id": sample.id, "exit_code": code, "output": output})
             progress(f"  analyze 失败，退出码 {code}")
+        elif (draft := json.loads((out / rel / DRAFT_FILE).read_text("utf-8")))["resources"] != resources:
+            used = draft["resources"]
+            reason = f"草稿用的资源版本（MAA {used['maa']}，游戏数据 {used['gamedata']}）和评估固定的版本不同，没有比较"
+            entry["resources"] = used
+            failed.append({"id": sample.id, "exit_code": code, "output": reason})
+            progress(f"  {reason}")
         else:
-            draft = json.loads((out / rel / DRAFT_FILE).read_text("utf-8"))
             result = compare(
                 draft,
                 case.reference,
@@ -114,12 +136,14 @@ def evaluate(
                 case.symmetric,
                 case.self_triggered,
                 case.sample.skill_stops,
+                case.sample.skill_releases,
             )
             for field, counts in result["fields"].items():
                 for category, count in counts.items():
                     totals[field][category] += count
             no_direction_ui += result["direction_not_compared"]
             direction_symmetric += result["direction_symmetric"]
+            undetermined += result["undetermined"]
             for field, count in result["reference_unverifiable"].items():
                 unverifiable[field] += count
             for side, counts in result["other_actions"].items():
@@ -140,6 +164,7 @@ def evaluate(
         "totals": totals,
         "direction_not_compared": no_direction_ui,
         "direction_symmetric": direction_symmetric,
+        "undetermined": undetermined,
         "reference_unverifiable": unverifiable,
         "other_actions": {side: dict(sorted(counts.items())) for side, counts in others.items()},
         "timing": dict(timing),
@@ -151,11 +176,19 @@ def evaluate(
 def summary_lines(result: dict[str, Any]) -> list[str]:
     """标准输出里打印的汇总。"""
     samples, failed = result["samples"], result["failed"]
-    lines = [f"评估了 {len(samples)} 个样本，analyze 失败 {len(failed)} 个。"]
+    lines = [f"评估了 {len(samples)} 个样本，失败 {len(failed)} 个。"]
     lines.append("字段：" + " / ".join(CATEGORY_LABELS[c] for c in CATEGORIES))
     for field in FIELDS:
         counts = result["totals"][field]
         lines.append(f"  {FIELD_LABELS[field]}：" + " / ".join(str(counts[c]) for c in CATEGORIES))
+    if result["undetermined"]:
+        lines.append(f"技能用法未定（只能证明本局表现相同，不算正确，也不算静默错误）：{result['undetermined']} 个")
+        for s in samples:
+            lines += [
+                f"  {s['id']} {u['subject']}：{u['note']}"
+                for u in s.get("skill_usage", [])
+                if u["result"] == UNDETERMINED
+            ]
     if result["direction_not_compared"]:
         lines.append(f"没有朝向选择界面、朝向不比较的召唤物和关卡装置部署：{result['direction_not_compared']} 个")
     if result["direction_symmetric"]:
@@ -170,7 +203,7 @@ def summary_lines(result: dict[str, Any]) -> list[str]:
         for s in samples:
             if any(s.get("reference_unverifiable", {}).values()):
                 lines.append(f"  {s['id']}：" + _unverifiable(s["reference_unverifiable"]))
-    not_compared = [s["id"] for s in samples if s["analyze_exit_code"] == 0 and not s["compared"]]
+    not_compared = [s["id"] for s in samples if "compared" in s and not s["compared"]]
     if not_compared:
         lines.append(f"部署对应不上、其他字段未比较的样本：{'、'.join(not_compared)}")
     pending = [s["pending"] for s in samples if "pending" in s]
@@ -201,13 +234,12 @@ def summary_lines(result: dict[str, Any]) -> list[str]:
     lines.append(f"资源版本：MAA {result['resources']['maa']}，游戏数据 {result['resources']['gamedata']}")
     for f in failed:
         reason = f["output"].strip().splitlines()
-        lines.append(f"失败样本 {f['id']}：退出码 {f['exit_code']}" + (f"，{reason[0]}" if reason else ""))
+        code = f"退出码 {f['exit_code']}" if f["exit_code"] else ""
+        lines.append(f"失败样本 {f['id']}：" + "，".join(filter(None, (code, *reason[:1]))))
     if result["zero_silent_errors"]:
         lines.append("零静默错误：成立")
     else:
-        lines.append(
-            f"零静默错误：不成立（静默错误 {result['silent_errors']} 个，analyze 失败的样本 {len(failed)} 个）"
-        )
+        lines.append(f"零静默错误：不成立（静默错误 {result['silent_errors']} 个，失败的样本 {len(failed)} 个）")
     return lines
 
 

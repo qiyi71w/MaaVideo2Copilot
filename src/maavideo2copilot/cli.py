@@ -235,7 +235,8 @@ def _analyze(args: argparse.Namespace) -> int:
     try:
         with tempfile.TemporaryDirectory(prefix="mv2c-analyze-") as staging:
             try:
-                draft = analyze(video, Path(staging), source, open_resources(), args.battle, args.difficulty)
+                res = open_resources(*args.resource_versions or ())
+                draft = analyze(video, Path(staging), source, res, args.battle, args.difficulty)
             except UnsupportedVideo as e:
                 print(f"视频不受支持：{e}")
                 print("没有写出草稿。")
@@ -299,7 +300,7 @@ def _evaluate(args: argparse.Namespace) -> int:
             cases,
             protocol,
             out,
-            functools.partial(run_analyze, force=args.force),
+            functools.partial(run_analyze, resources=res.versions, force=args.force),
             res.versions,
             progress=lambda line: print(line, file=sys.stderr, flush=True),
         )
@@ -375,6 +376,8 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="普通|突袭|兼容",
         help="作业的难度，覆盖按画面的判断；兼容表示普通和突袭都能用",
     )
+    # 只给 mv2c evaluate 的分析子进程用（evaluate.run_analyze）：和评估用同样的两个提交，不读资源清单
+    analyze_cmd.add_argument("--resource-versions", nargs=2, help=argparse.SUPPRESS)
     analyze_cmd.set_defaults(handler=_analyze)
 
     finalize = commands.add_parser("finalize", help="检查处理完待确认项的草稿，通过后写出作业")

@@ -7,6 +7,7 @@
 判断规则见 reference_deploys。
 """
 
+from bisect import bisect
 from collections import Counter, defaultdict
 from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass
@@ -23,7 +24,7 @@ from maavideo2copilot.draft.protocol import (
     role_profession,
 )
 from maavideo2copilot.draft.usage import EVERY, JUDGE, release_effect, same_release
-from maavideo2copilot.observation import UnitKind
+from maavideo2copilot.observation import SkillTrigger, UnitKind
 
 DEPLOY = "Deploy"
 SKILL = "Skill"
@@ -56,6 +57,9 @@ PENDING_HIT = "pending_hit"  # 待确认且候选中有正确值
 PENDING_MISS = "pending_miss"  # 待确认但候选中没有正确值
 SILENT_ERROR = "silent_error"  # 静默错误：没有列为待确认项，而且是错的
 CATEGORIES = (CORRECT, PENDING_HIT, PENDING_MISS, SILENT_ERROR)
+# 技能用法的另一种结果，不属于四类：一边是好了就用、另一边合计放 N 次，视频里也正好放了 N 次、没有好了却放着不用，只能证明
+# 本局表现相同，判断不了配置是否等效（ADR-0004）。单独计数，不算正确，也不算静默错误。
+UNDETERMINED = "undetermined"
 # 逐位对照里不参加比较的字段：召唤物和关卡装置以及没有技能的干员的几技能，工具有“没有朝向选择界面”证据的部署的朝向，
 # 朝向不影响执行（analyze.identity.facing_irrelevant）、工具没有问朝向的干员的朝向，以及参照无法核对（标签更正写了 null）的格子和朝向。
 NOT_COMPARED = "not_compared"
@@ -556,12 +560,15 @@ def compare(
     symmetric: Collection[str] = (),
     self_triggered: Mapping[str, Collection[int]] | None = None,
     stops: Collection[int] = (),
+    releases: Mapping[str, tuple[int | None, bool | None]] | None = None,
 ) -> dict[str, Any]:
     """返回 JSON 结构的比较结果：各字段四类计数，部署的逐位对照，其他动作的对照和技能用法的对照。
     units、skill_less、unverifiable 见 reference_deploys；symmetric 是人写作业里朝向不影响执行的干员
     （analyze.identity.symmetric_operators）；self_triggered 是干员名到它的自动触发和被动技能（几技能）的映射
     （evaluate.manifest.self_triggered_skills），见 _usage；stops 是人写作业里表示提前结束技能的技能动作的下标（清单的
-    skill_stops 标注），草稿一边取草稿的 skill_stops。人写作业不能用来比较时抛 InvalidReference（见 check_reference）。"""
+    skill_stops 标注），草稿一边取草稿的 skill_stops；releases 是干员名到（视频里放了几次技能，有没有好了却放着不用）的
+    标注（清单的 skill_releases），看不清的一项是 None，见 _same_battle。
+    人写作业不能用来比较时抛 InvalidReference（见 check_reference）。"""
     ref = check_reference(reference, protocol, units, skill_less, unverifiable)
     tool = _tool_deploys(draft, protocol)
     counts = {f: dict.fromkeys(CATEGORIES, 0) for f in FIELDS}
@@ -643,7 +650,18 @@ def compare(
         "reference_unverifiable": {f: sum(getattr(r, f) is None for r in ref) for f in UNVERIFIABLE_FIELDS},
         "positions": positions,
         **_compare_actions(
-            draft, reference, protocol, units, skill_less, self_triggered or {}, tool, ref, alignment, counts, stops
+            draft,
+            reference,
+            protocol,
+            units,
+            skill_less,
+            self_triggered or {},
+            tool,
+            ref,
+            alignment,
+            counts,
+            stops,
+            releases or {},
         ),
     }
 
@@ -652,6 +670,8 @@ MISSING_NOTE = "人写作业有、草稿里没有"
 EXTRA_NOTE = "草稿多出、人写作业没有"
 REORDERED_NOTE = "与部署之间的先后和人写作业不同，只记录"
 NORMALIZED_NOTE = "与另一边的技能用法释放效果相同，归入技能用法比较"
+UNDETERMINED_NOTE = "和另一边的技能用法是同一批释放，归入技能用法的未定"
+DELETION_NOTE = "给带删除候选的技能动作选“删除”以后"
 
 # 待确认项的候选：(写下的值加上各候选, 候选；没有列为待确认项时是 None)
 Options = Callable[[str, Any], tuple[list[Any], list[Any] | None]]
@@ -974,10 +994,117 @@ def _effect(phases: list[tuple[int, _Phase]], explicit: list[int]) -> list[tuple
 
 
 def _same_effect(a: tuple[Any, ...], b: tuple[Any, ...]) -> bool:
-    """释放效果相同：段数相同，每一段在执行上相同（draft.usage.same_release）。"""
+    """释放效果相同：段数相同，每一段在执行上相同（draft.usage.same_release）。只用于列为待确认项的技能用法：候选之间
+    “好了就用”和两次以上不分，和草稿编译列候选时一样。没有列为待确认项的按取值严格比较。"""
     if len(a) != len(b):
         return False
     return all(same_release(x, y) for x, y in zip(a, b, strict=True))
+
+
+def _limited(a: tuple[Any, ...], b: tuple[Any, ...]) -> int | None:
+    """归并后一边是好了就用、另一边合计放有限的 N 次（N ≥ 1）时，返回 N；其他情况返回 None。"""
+    for auto, other in ((a, b), (b, a)):
+        if auto == (EVERY,) and len(other) == 1 and is_int(other[0]):
+            return other[0]
+    return None
+
+
+def _same_battle(count: int, noted: tuple[int | None, bool | None] | None, events: list[dict[str, Any]]) -> bool | None:
+    """视频里是不是正好放了 count 次、又没有好了却放着不用。返回 True：是，次数和放着不用都按清单标注核对过；False：
+    是，但有一项没标或看不清，按草稿的技能事件判断，没核对过；None：不是，或者说不准，要严格比较。
+
+    noted 是清单标注（放了几次，有没有放着不用），标了的一项以标注为准，两项都标了就不看草稿。events 是草稿里这个对象的手动
+    技能事件（_release_events），有一项要靠它判断时，里面不能有拿不准的，确定的释放也要正好 count 次：对不上说明草稿漏看或
+    多看了，不能用来判断。"""
+    times, unused = noted or (None, None)
+    if unused or times not in (None, count):
+        return None
+    if times is not None and unused is not None:
+        return True
+    if any(e["unsure"] for e in events):
+        return None
+    released = sum(e["released"] is not None for e in events)
+    if released != count or unused is None and released != len(events):
+        return None
+    return False
+
+
+def _release_events(
+    draft: dict[str, Any], tool: list[_ToolDeploy], ref: list[_RefDeploy], pairs: Mapping[int, int]
+) -> dict[tuple[Any, ...], list[dict[str, Any]]]:
+    """草稿的手动技能事件，按技能用法的对象归集。pairs 是对应上的部署（草稿里的序号 -> 人写作业里的序号）。
+
+    部署和人写作业对应上、名字和类别也对得上的，算人写作业里那个单位的；没有对应上、名字和类别都确定的，算写下的单位的。
+    说不准是谁放的，对每个可能的单位都按拿不准（unsure）处理：名字没读出来，对应上的部署名字或类别不同，待确认的部署还能和
+    另一个没有对应上的部署换着对应，以及没有对应上、名字或类别待确认或者带删除候选的部署。"""
+
+    def owner(j: int) -> tuple[Any, ...]:
+        return ("op", ref[j].operator) if ref[j].is_operator else ("pair", j)
+
+    loose_tool = [t for i, t in enumerate(tool) if i not in pairs]
+    loose_ref = [j for j in range(len(ref)) if j not in set(pairs.values())]
+
+    def owners(i: int, t: _ToolDeploy) -> tuple[set[tuple[Any, ...]], bool]:
+        """第 i 次部署的单位可能是哪些对象，是不是确定。"""
+        pending = t.operator.pending is not None or t.kind.pending is not None
+        possible = {("op", name) for name in t.operator.options()}
+        possible |= {owner(j) for j in loose_ref if t.consistent(ref[j])}
+        if i not in pairs:
+            if t.name_unknown:
+                return possible | {owner(j) for j in range(len(ref))}, False
+            if pending or t.deletable:
+                return possible, False
+            name = t.operator.value
+            return {("op", name) if t.kind.value == UnitKind.OPERATOR else ("unit", name, False)}, True
+        r, key = ref[pairs[i]], owner(pairs[i])
+        swappable = pending and (
+            any(t.consistent(ref[j]) and owner(j) != key for j in loose_ref) or any(o.consistent(r) for o in loose_tool)
+        )
+        if t.name_unknown or not t.consistent(r) or swappable:
+            return possible | {key}, False
+        return {key}, True
+
+    deploys = {f"/actions/{t.action}": owners(i, t) for i, t in enumerate(tool)}
+    events: dict[tuple[Any, ...], list[dict[str, Any]]] = defaultdict(list)
+    for event in draft.get("unit_events", []):
+        if event["trigger"] != SkillTrigger.MANUAL or event["unit"] not in deploys:
+            continue
+        keys, sure = deploys[event["unit"]]
+        for key in keys:
+            events[key].append(event if sure else {**event, "unsure": True})
+    return events
+
+
+def _judge_release(
+    effect: tuple[Any, ...],
+    reference: tuple[Any, ...],
+    noted: tuple[int | None, bool | None] | None,
+    events: list[dict[str, Any]],
+) -> tuple[str, str, bool | None]:
+    """草稿的释放效果 effect 和人写作业的 reference（都是归并后的）比较：正确、未定或静默错误，以及说明、未定有没有按清单标注
+    核对过（见 _same_battle；不是未定时为 None）。"""
+    if effect == reference:
+        return CORRECT, "", None
+    count = _limited(effect, reference)
+    verified = None if count is None else _same_battle(count, noted, events)
+    if verified is None:
+        return SILENT_ERROR, "", None
+    limited = f"合计放 {count} 次"
+    tool, ref = ("好了就用", limited) if effect == (EVERY,) else (limited, "好了就用")
+    basis = "次数和放着不用按清单标注" if verified else "按草稿的技能事件判断，没核对过"
+    note = f"草稿{tool}，人写作业{ref}，视频里正好放了 {count} 次，没有好了却放着不用（{basis}）"
+    return UNDETERMINED, note, verified
+
+
+def _skill_deletions(starts: list[int], deletable: list[int], matched: Collection[int]) -> list[tuple[int, ...]]:
+    """给带删除候选的技能动作（deletable，动作下标）选“删除”的各种删法，删得少的在前，再优先删没有对应上的（matched 是
+    对应上的）。starts 是各次技能用法设定的位置：同一段设定里删哪几个释放效果都一样，只取一种。"""
+    groups: dict[int, list[int]] = defaultdict(list)
+    for index in sorted(deletable, key=lambda index: index in matched):
+        groups[bisect(starts, index)].append(index)
+    ways = product(*([group[:n] for n in range(len(group) + 1)] for group in groups.values()))
+    deletions = [tuple(index for part in way for index in part) for way in islice(ways, 4096)]
+    return sorted(filter(None, deletions), key=lambda d: (len(d), sum(index in matched for index in d)))
 
 
 def _subject_label(subject: tuple[Any, ...], ref: list[_RefDeploy]) -> Any:
@@ -999,13 +1126,21 @@ def _usage(
     skill_less: Collection[str],
     self_triggered: Mapping[str, Collection[int]],
     stops: tuple[Collection[int], Collection[int]],
-) -> tuple[list[dict[str, Any]], set[int], set[int]]:
-    """技能用法按对象比较释放效果，返回（逐个对象的结果，归入技能用法的草稿技能动作，归入技能用法的人写作业技能动作）。
+    events: Mapping[tuple[Any, ...], list[dict[str, Any]]],
+    releases: Mapping[str, tuple[int | None, bool | None]],
+) -> tuple[list[dict[str, Any]], dict[int, str], dict[int, str], set[int]]:
+    """技能用法按对象比较释放效果，返回（逐个对象的结果，归入技能用法的草稿技能动作，归入技能用法的人写作业技能动作，要解除
+    对应的草稿技能动作）；归入的技能动作带说明。
 
     比较的对象：两边都按干员部署、草稿干员表里也有条目的干员（没有技能的干员除外），以及两边技能用法动作的其他对象。
     释放效果按先后算（_segments）：干员条目和技能用法动作的各次设定，加上这个对象上所有的技能动作（不管有没有和对面
     对应上：对应关系只用来给技能动作计分，释放效果不随配对变化）；两边相同时，这个对象上没有对应上的技能动作归入技能
     用法、不单独计分。不同时技能动作照常按漏掉、多出计分，技能用法只比较设定的释放。
+    写下的释放和人写作业不同、但给带删除候选的技能动作选“删除”就相同时，计“待确认且候选中有正确值”，留下的技能动作归入
+    技能用法，要删的那几个按多出计分。要删的已经和人写作业这个对象的技能动作对应上时，解除这个对应，人写作业的那个技能动作
+    也归入技能用法；对应的是别的对象时不解除（用户把目标改对就行，不用删）。
+    一边是好了就用、另一边合计放 N 次时，视频里也正好这样放（_same_battle；events 是草稿里各对象的手动技能事件，
+    releases 是清单标注）就记为未定（UNDETERMINED），技能动作同样归入技能用法；否则按不同处理。
     提前结束技能的技能动作（stops：草稿、人写作业各自的动作下标）不是一次释放，不算进释放效果，照常按目标比较。
     两边用的是同一个自动触发或被动技能（_unprompted）时，MAA 不会点它释放，释放效果一律算相同，这个干员身上没有对应上的
     技能动作也归入技能用法。"""
@@ -1045,24 +1180,57 @@ def _usage(
             every[side][act.subject].append((k, act.index))
             if k not in used:
                 unmatched[side][act.subject].append((k, act.index))
-    results, absorbed_tool, absorbed_ref = [], set(), set()
+    results: list[dict[str, Any]] = []
+    absorbed_tool: dict[int, str] = {}
+    absorbed_ref: dict[int, str] = {}
+    unpaired: set[int] = set()
     for subject in subjects:
         tool_phases, extra, missing = phases[0][subject], unmatched[0][subject], unmatched[1][subject]
         reference_auto = _effect(phases[1][subject], [])[0]
+        reference_all = _effect(phases[1][subject], [index for _, index in every[1][subject]])[0]
+        explicit = [index for _, index in every[0][subject]]
         pending = any(p.pending for _, p in tool_phases)
+        note, verified = "", None
+        deleted: tuple[int, ...] = ()  # 选“删除”才和人写作业一致的草稿技能动作
         if subject[0] == "op" and _unprompted(subject[1], copilot, tool_index, entries, self_triggered):
             # 两边用的是同一个自动触发或被动技能：MAA 不会去点它，技能用法写什么、写没写技能动作，效果都一样。
-            same = absorbed = unprompted = True
-        else:
-            unprompted = False
-            reference_all = _effect(phases[1][subject], [index for _, index in every[1][subject]])[0]
-            tool_all = _effect(tool_phases, [index for _, index in every[0][subject]])
-            absorbed = any(_same_effect(v, reference_all) for v in tool_all)
+            absorbed, note = True, UNPROMPTED_NOTE
+            result = PENDING_HIT if pending else CORRECT
+        elif pending:
+            absorbed = any(_same_effect(v, reference_all) for v in _effect(tool_phases, explicit))
             same = absorbed or any(_same_effect(v, reference_auto) for v in _effect(tool_phases, []))
-        result = (PENDING_HIT if same else PENDING_MISS) if pending else (CORRECT if same else SILENT_ERROR)
+            result = PENDING_HIT if same else PENDING_MISS
+        else:
+            noted = releases.get(subject[1]) if subject[0] == "op" else None
+            seen = events.get(subject, [])
+            result, note, verified = _judge_release(_effect(tool_phases, explicit)[0], reference_all, noted, seen)
+            absorbed = result != SILENT_ERROR
+            if not absorbed and _effect(tool_phases, [])[0] == reference_auto:
+                result = CORRECT
+            elif not absorbed:
+                paired = set(explicit) - {index for _, index in extra}
+                deletable = [tool_acts[SKILL][k].index for k, _ in every[0][subject] if tool_acts[SKILL][k].deletable]
+                for removed in _skill_deletions([pos for pos, _ in tool_phases], deletable, paired):
+                    kept = [index for index in explicit if index not in removed]
+                    found, reason, checked = _judge_release(_effect(tool_phases, kept)[0], reference_all, noted, seen)
+                    if found != SILENT_ERROR:
+                        result = PENDING_HIT if found == CORRECT else found
+                        note = DELETION_NOTE + (f"：{reason}" if reason else "和人写作业的释放相同")
+                        absorbed, deleted, verified = True, removed, checked
+                        break
+        dropped = [
+            (i, j)
+            for i, j in skill_pairs
+            if tool_acts[SKILL][i].index in deleted and ref_acts[SKILL][j].subject == subject
+        ]
+        unpaired.update(i for i, _ in dropped)
+        extra = extra + [(i, tool_acts[SKILL][i].index) for i, _ in dropped]
+        missing = missing + [(j, ref_acts[SKILL][j].index) for _, j in dropped]
+        gone = [k for k, index in extra if index in deleted]
         if absorbed:
-            absorbed_tool.update(k for k, _ in extra)
-            absorbed_ref.update(k for k, _ in missing)
+            folded = UNDETERMINED_NOTE if result == UNDETERMINED else NORMALIZED_NOTE
+            absorbed_tool.update({k: folded for k, _ in extra if k not in gone})
+            absorbed_ref.update({k: folded for k, _ in missing})
         written = None
         if not any(p.value[0] is None for _, p in tool_phases if p.pending):
             written = _segments([(pos, release_effect(*p.value)) for pos, p in tool_phases], [])
@@ -1071,12 +1239,14 @@ def _usage(
             "tool": {"skill_usage": written, "pending": pending, "unmatched_skills": len(extra)},
             "reference": {"skill_usage": reference_auto, "unmatched_skills": len(missing)},
             "result": result,
-            "normalized": len(extra) + len(missing) if absorbed else 0,
+            "normalized": len(extra) - len(gone) + len(missing) if absorbed else 0,
         }
-        if unprompted:
-            entry["note"] = UNPROMPTED_NOTE
+        if verified is not None:
+            entry["verified"] = verified
+        if note:
+            entry["note"] = note
         results.append(entry)
-    return results, absorbed_tool, absorbed_ref
+    return results, absorbed_tool, absorbed_ref, unpaired
 
 
 UNPROMPTED_NOTE = "两边用的是同一个自动触发或被动技能，MAA 不会点它释放，技能用法写什么效果都一样"
@@ -1120,6 +1290,7 @@ def _compare_actions(
     alignment: _DeployAlignment,
     counts: dict[str, dict[str, int]],
     stops: Collection[int],
+    releases: Mapping[str, tuple[int | None, bool | None]],
 ) -> dict[str, Any]:
     """部署以外的动作的比较，以及漏掉和多出的部署的计分，结果计入 counts；返回要并入比较结果的部分。
 
@@ -1127,7 +1298,7 @@ def _compare_actions(
     正确值”，否则计静默错误。草稿多出的动作：有带删除候选的操作型待确认项指向它时计“待确认且候选中有正确值”，否则计
     静默错误；多出的子弹时间后面的动作也是选“删除”就去掉的（多出、带删除候选，或部署对应选定删除的部署）时，定稿
     跟着删除这个子弹时间，同样计“待确认且候选中有正确值”。即时还是择时、技能和撤退与部署之间的先后只记录，不计分。
-    stops 是人写作业里提前结束技能的技能动作（见 _usage）。"""
+    stops 是人写作业里提前结束技能的技能动作，releases 是清单标注的释放（见 _usage）。"""
     copilot = draft["copilot"]
     tool_actions, ref_actions = copilot["actions"], reference["actions"]
     fields = {p["pointer"]: p for p in draft["pending"] if p["kind"] == FIELD}
@@ -1194,7 +1365,7 @@ def _compare_actions(
         kept, shifted = _match_targets([tool_acts[SKILL][i] for i in ti], [ref_acts[SKILL][j] for j in ri])
         ordered[SKILL] += [(ti[a], ri[b]) for a, b in kept]
         moved[SKILL] += [(ti[a], ri[b]) for a, b in shifted]
-    usage, absorbed_tool, absorbed_ref = _usage(
+    usage, absorbed_tool, absorbed_ref, unpaired = _usage(
         copilot,
         reference,
         tool,
@@ -1205,9 +1376,15 @@ def _compare_actions(
         skill_less,
         self_triggered,
         (tool_stops, stops),
+        _release_events(draft, tool, ref, tool_pair),
+        releases,
     )
     for entry in usage:
-        counts["skill_usage"][entry["result"]] += 1
+        if entry["result"] in CATEGORIES:
+            counts["skill_usage"][entry["result"]] += 1
+    # 技能用法选定删除的技能动作按多出计分，后面的子弹时间、间隙都按解除对应以后算
+    for matches in (ordered, moved):
+        matches[SKILL] = [(i, j) for i, j in matches[SKILL] if i not in unpaired]
 
     # 子弹时间按写在哪个动作前对应：两边紧接着的动作是对应上的同一对动作，而且对象对得上（_same_target）。
     counterpart: dict[Any, tuple[str, int]] = {(DEPLOY, i): (DEPLOY, j) for i, j in pairs}
@@ -1279,14 +1456,14 @@ def _compare_actions(
             if i in used_tool:
                 continue
             if kind == SKILL and i in absorbed_tool:
-                record(kind, field, t.index, None, NORMALIZED, NORMALIZED_NOTE)
+                record(kind, field, t.index, None, NORMALIZED, absorbed_tool[i])
             else:
                 extra(kind, field, t.index, t.deletable)
         for j, r in enumerate(ref_kind):
             if j in used_ref:
                 continue
             if kind == SKILL and j in absorbed_ref:
-                record(kind, field, None, r.index, NORMALIZED, NORMALIZED_NOTE)
+                record(kind, field, None, r.index, NORMALIZED, absorbed_ref[j])
             else:
                 missing(kind, field, r.index)
     for i, j in bullet_pairs:
@@ -1313,6 +1490,7 @@ def _compare_actions(
         "other_actions": {"tool": dict(sorted(tool_other.items())), "reference": dict(sorted(ref_other.items()))},
         "action_positions": positions,
         "skill_usage": usage,
+        "undetermined": sum(entry["result"] == UNDETERMINED for entry in usage),
         "timing": {
             "matched": len(timing),
             "immediate_vs_timed": sum(_timed(tool_actions[a]) != _timed(ref_actions[b]) for a, b in timing),

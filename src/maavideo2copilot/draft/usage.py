@@ -1,5 +1,5 @@
-"""技能用法的释放效果：MAA 按一次技能用法设定（skill_usage、skill_times）会怎样释放技能。草稿编译（几种可能的写法
-效果相同时不问）和评估比较（按效果比较技能用法）共用这一套归一。"""
+"""技能用法的释放效果：MAA 按一次技能用法设定（skill_usage、skill_times）会怎样释放技能。草稿编译用 same_release 判断几种
+可能的写法要不要问；评估按释放效果比较技能用法，只有列为待确认项的候选才用 same_release。"""
 
 from typing import Any
 
