@@ -2054,6 +2054,36 @@ def test_mark_on_one_operator_keeps_the_deletable_extra_of_another():
         assert silent(blind(draft, truth, *marks)) == {}
 
 
+@pytest.mark.parametrize(
+    ("marks", "releases", "wrong"),
+    [
+        (["location"], {X: (1, None)}, 1),  # 看不清的那次写着塔露拉，她只放过 1 次：不能算作德克萨斯放的
+        (["location"], {X: (2, None)}, 0),
+        (["name"], {X: (1, None)}, 0),  # 不知道是谁：可以是德克萨斯放的
+        (["name"], {X: (1, None), Y: (0, None)}, 1),
+    ],
+    ids=["写着名字", "次数够", "不知道是谁", "两个人都用满"],
+)
+def test_draft_action_with_a_pending_name_does_not_borrow_the_releases_of_another(marks, releases, wrong):
+    deploys = [deploy(X, [5, 3]), deploy(Y, [5, 5])]
+    actions = [*deploys, act("Skill", name=X), act("Skill", name=X)]
+    draft = raw_draft(actions, {X: 0, Y: 0})
+    draft.field("/actions/3/name", X, Y)
+    pointers = [f"/actions/3/{mark}" for mark in marks]
+    result = blind(draft, raw_reference(actions, {X: 0, Y: 0}), *pointers, releases=releases)
+    assert silent(result) == ({"skill_action": wrong} if wrong else {})
+
+
+def test_pending_draft_action_stays_with_the_clear_action_it_matches():
+    # 别的干员的技能用法看不清。塔露拉的技能动作两边对得上：不能把它当作德克萨斯多出的、可以删的，好让前面多出的子弹时间跟着删掉。
+    deploys, skill = [deploy(X, [5, 3]), deploy(Y, [5, 5])], act("Skill", name=X)
+    draft = raw_draft([*deploys, act("BulletTime", name=X), skill], {X: 0, Y: 0})
+    draft.field("/actions/3/name", X, Y).delete_candidate(3)
+    draft.data["bullet_times"] = [{"pointer": "/actions/2", "next": "/actions/3"}]
+    result = blind(draft, raw_reference([*deploys, skill], {X: 0, Y: 0}), "/opers/1/skill_usage")
+    assert silent(result) == {"bullet_time": 1}
+
+
 @pytest.mark.parametrize("limited", [False, True])
 def test_reaching_the_search_limit_may_report_more_but_says_so(monkeypatch, limited):
     # 塔露拉标明只放了 1 次。草稿第一个技能动作的目标待确认（塔露拉或德克萨斯），要算作德克萨斯看不清的那次，才没有静默错误。

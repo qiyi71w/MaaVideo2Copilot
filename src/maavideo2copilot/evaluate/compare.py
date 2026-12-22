@@ -1535,7 +1535,8 @@ class _Allocator:
     """决定人写作业里参照无法核对的动作（标注）各算作草稿的哪个动作；技能动作、撤退、子弹时间和技能用法都用这一个结果。
 
     一个标注最多用一次，要满足已经知道的条件：还写着的名字或格子（_hits），放技能和提前结束技能分开，以及清单标明的释放次数
-    （人写作业里看得清的释放加上算给这个对象的，不超过这个次数）。放技能的标注也可以算作一个对象的释放而不对应草稿的技能动作
+    （人写作业里看得清的释放加上算给这个对象的，不超过这个次数）。一次释放只在它算给的那个对象的格里用（_take），那一格的
+    总数由 _spend 限制。放技能的标注也可以算作一个对象的释放而不对应草稿的技能动作
     （包含在草稿的技能用法里）。两边都看得清、目标相同的动作先尽量对应上，不能为了解释别的差异让它们各自落空。满足条件的分配里
     取静默错误最少的，其次待确认最少的，再其次前面最近一次部署相同最多的。
 
@@ -1585,7 +1586,8 @@ class _Allocator:
                         clear = self.ref[BULLET_TIME][bullet]
                         results = [_same_target(a, clear) and _paired_result(a, clear) for a in self.tool[BULLET_TIME]]
                         same = self._miss(clear.index), tuple(results)
-                    kinds[number, takers, owners, same, bisect(switches, mark.index)].append(k)
+                    who = None if mark.blind == 2 else (mark.names, mark.keys)
+                    kinds[number, takers, owners, same, bisect(switches, mark.index), who].append(k)
         for k, mark in enumerate(self.ref[BULLET_TIME]):
             if mark.blind:
                 takers = frozenset(i for i, a in enumerate(self.tool[BULLET_TIME]) if _hits(a, mark))
@@ -1620,7 +1622,9 @@ class _Allocator:
         """参照无法核对的释放可能是这个对象放的。"""
         if mark.blind == 2 or mark.subject == subject:
             return True
-        if mark.tiles or subject[0] == "tile":
+        if mark.tiles:  # 只写着格子（两项都有的看得清）：当时可能在这一格上的
+            return subject in map(self._owner, mark.keys)
+        if subject[0] == "tile":
             return False
         return (self.known[subject[1]] if subject[0] == "pair" else (subject[1], subject[0] == "op")) in mark.names
 
@@ -1651,11 +1655,19 @@ class _Allocator:
         bullets = self._bullet(self.before[0].get((kind, i)), self.before[1].get((kind, j)))
         return _with(cost, (), ("clear", number, i, j), bullets)
 
-    def _take(self, number: int, i: int) -> list[Step]:
-        """草稿的动作算作一个标注。"""
+    def _take(self, number: int, i: int, subject: tuple[Any, ...]) -> list[Step]:
+        """草稿的动作算作一个标注。放技能时算 subject 的一次释放，所以草稿的动作和标注都要可能是它的：目标列为待确认项的动作
+        归到别的对象的格里时，也只能用那个对象的标注。"""
         steps, kind = [], GROUPS[number]
+        act = self.tool[kind][i]
+        if number == RELEASE and subject not in ({self._owner(key) for key in act.keys} or {act.subject}):
+            return steps
         for slot, sort in enumerate(self.kinds):
             if sort[0] == number and i in sort[1]:
+                mark = self.ref[kind][self.stock[slot][0]]
+                unknown = bool(mark.tiles) and mark.top[0] == "tile"  # 认不出这一格上是谁，格子相同就行（_hits）
+                if number == RELEASE and not unknown and not self._may_own(subject, mark):
+                    continue
                 near = any(self.ref[kind][k].anchor == self.tool[kind][i].anchor for k in self.stock[slot])
                 bullet = self.before[1].get((kind, self.stock[slot][0]))
                 bullets = self._bullet(self.before[0].get((kind, i)), bullet, counted=True)
@@ -1734,7 +1746,7 @@ class _Allocator:
                 row.append({})
                 self._spend(row[-1], row[-2], losses[j], *limits)
             for i in tool:
-                alone = self._take(number, i) + extras[i]
+                alone = self._take(number, i, subject) + extras[i]
                 below: list[Ways] = []
                 for n, above in enumerate(row):
                     cell: Ways = {}
@@ -1875,13 +1887,23 @@ class _Allocator:
                     homes[number, side, k] = list(dict.fromkeys(possible))
         return homes
 
+    def _clear(self, number: int, tool: list[int], ref: list[int]) -> int:
+        """一格里草稿的动作最多能和几个看得清的动作对应上。"""
+        kind = GROUPS[number]
+        kept = sum(i in tool and j in ref for i, j in self.matched[kind])
+
+        def pair(a: int, b: int) -> tuple[int, ...] | None:
+            return (1,) if _hits(self.tool[kind][tool[a]], self.ref[kind][ref[b]]) else None
+
+        return max(kept, len(_align(len(tool), len(ref), pair, 1)))
+
     def solve(self) -> _Plan:
         homes = self._homes()
         if not self.marked:
             homes = {which: possible[:1] for which, possible in homes.items()}
         bullets = self._loose_bullets()
         found: dict[Any, Ways] = {}
-        best = None
+        best = clear = None
         ways = product(*homes.values())
         for choice in islice(ways, HOME_LIMIT):
             cells: dict[tuple[int, tuple[Any, ...]], tuple[list[int], list[int]]] = {
@@ -1889,6 +1911,12 @@ class _Allocator:
             }
             for (number, side, k), subject in zip(homes, choice):
                 cells.setdefault((number, subject), ([], []))[side].append(k)
+            # 目标说不准的动作换一种归法，也不能让本来对应得上的看得清的动作落空
+            pairs = sum(self._clear(number, *sides) for (number, _), sides in cells.items())
+            if clear is None:
+                clear = pairs
+            elif pairs < clear:
+                continue
             options = [bullets]
             for (number, subject), (tool, ref) in cells.items():
                 key = number, subject, tuple(tool), tuple(ref)
