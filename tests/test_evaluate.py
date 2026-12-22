@@ -1023,6 +1023,67 @@ def test_usage_that_deleting_an_unsure_skill_action_fixes_is_pending():
     assert counts(thrice, "skill_usage") == {"silent_error": 1}
 
 
+def test_deleting_a_paired_skill_action_is_scored_the_same_everywhere():
+    # 人写只放一次；草稿写了子弹时间 + 拿不准的技能动作，之后又设成仅一次。拿不准的那个和人写的技能动作对应上了，但要删掉它
+    # 释放才一致：技能动作、跟着删除的子弹时间都算待确认，人写的技能动作归入技能用法，不算漏掉。
+    actions = [
+        deploy(X, [5, 3]),
+        act("BulletTime", name=X),
+        act("Skill", name=X),
+        act("SkillUsage", name=X, skill_usage=2, skill_times=1),
+    ]
+    draft = seen(raw_draft(actions, {X: 0}), UNSURE, RELEASED).delete_candidate(2)
+    draft.data["bullet_times"] = [{"pointer": "/actions/1", "next": "/actions/2", "message": "合成"}]
+    result = compare(draft.data, raw_reference([deploy(X, [5, 3]), act("Skill", name=X)], {X: 0}), PROTOCOL)
+    for field in ("skill_usage", "skill_action", "bullet_time"):
+        assert counts(result, field) == {"pending_hit": 1}
+    assert [(p["tool_action"], p["reference_action"], p["result"]) for p in result["action_positions"]] == [
+        (2, None, "pending_hit"),
+        (None, 1, "normalized"),
+        (1, None, "pending_hit"),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("candidates", "reference_names"),
+    [((), (X, Y)), ((X, Y), (X, Y)), ((X, Y), (X,)), ((), (Y, X))],
+    ids=["第二次名字写错", "第二次名字待确认", "多出的部署名字待确认", "第一次名字写错"],
+)
+def test_release_of_a_deploy_that_may_be_someone_else_is_not_evidence(candidates, reference_names):
+    # 草稿两次部署都写塔露拉，其中一次其实是（或者可能是）德克萨斯，技能是那一次部署的单位放的。
+    draft = seen(raw_draft([deploy(X, [5, 3]), deploy(X, [5, 5])], {X: (2, 1)}), RELEASED, deploy=1)
+    if candidates:
+        draft.field("/actions/1/name", *candidates)
+    if reference_names == (Y, X):
+        draft.data["unit_events"][0]["unit"] = "/actions/0"
+    tiles = {X: [5, 3], Y: [5, 5]}
+    truth = raw_reference([deploy(n, tiles[n]) for n in reference_names], dict.fromkeys(reference_names, 1))
+    result = compare(draft.data, truth, PROTOCOL)
+    [row] = [u for u in result["skill_usage"] if u["subject"] == X]
+    assert row["result"] == "silent_error"
+
+
+@pytest.mark.parametrize("pending", [False, True], ids=["名字确定", "名字待确认"])
+def test_releases_of_one_operator_add_up_over_deploys(pending):
+    # 两次部署各放一次，合计 2 次；名字待确认、但和人写作业的部署对应上的，照样算这名干员的。
+    draft = raw_draft([deploy(X, [5, 3]), deploy(X, [5, 5])], {X: (2, 2)})
+    seen(seen(draft, RELEASED), RELEASED, deploy=1)
+    if pending:
+        draft.field("/actions/1/name", X, Y)
+    truth = raw_reference([deploy(X, [5, 3]), deploy(X, [5, 5])], {X: 1})
+    assert compare(draft.data, truth, PROTOCOL)["undetermined"] == 1
+
+
+@pytest.mark.parametrize("events", [(), (RELEASED, RELEASED)], ids=["草稿没有技能事件", "草稿多一次释放"])
+def test_noted_count_the_draft_events_contradict_is_compared_strictly(events):
+    # 只标了放 1 次、没看清有没有放着不用：要靠草稿的技能事件判断，草稿的次数却对不上。两项都标了就不看草稿。
+    draft = seen(raw_draft([deploy(X, [5, 3])], {X: (2, 1)}), *events)
+    truth = raw_reference([deploy(X, [5, 3])], {X: 1})
+    half = compare(draft.data, truth, PROTOCOL, releases={X: (1, None)})
+    assert counts(half, "skill_usage") == {"silent_error": 1} and half["undetermined"] == 0
+    assert compare(draft.data, truth, PROTOCOL, releases={X: (1, False)})["undetermined"] == 1
+
+
 def test_release_labels_reach_the_result_and_the_summary_lists_undetermined(tmp_path):
     labelled = raw_reference([deploy(X, [5, 3])], {X: 1})
     note = {"operator": X, "releases": 1, "unused": False, "reason": "30 秒放了一次，之后没再就绪"}
